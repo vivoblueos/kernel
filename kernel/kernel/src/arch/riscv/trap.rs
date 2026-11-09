@@ -41,9 +41,7 @@ pub(crate) const ECALL: usize = 0xB;
 pub(crate) const MSI: usize = INTERRUPT_MASK | 0x3;
 
 type ContextSwitcher = extern "C" fn(hook: &mut ContextSwitchHookHolder, old_sp: usize) -> usize;
-
-#[cfg_attr(compatible_old_toolchain, naked)]
-#[cfg_attr(not(compatible_old_toolchain), unsafe(naked))]
+#[unsafe(naked)]
 extern "C" fn switch_stack_with_hook(
     hook: &mut ContextSwitchHookHolder,
     old_sp: usize,
@@ -55,12 +53,9 @@ extern "C" fn switch_stack_with_hook(
 }
 
 // trap_handler decides whether nested interrupt is allowed.
-#[cfg_attr(not(compatible_old_toolchain), rustc_align(4))]
-#[cfg_attr(compatible_old_toolchain, repr(align(4)))]
-#[cfg_attr(compatible_old_toolchain, link_section = ".trap.handler")]
-#[cfg_attr(not(compatible_old_toolchain), unsafe(link_section = ".trap.handler"))]
-#[cfg_attr(compatible_old_toolchain, naked)]
-#[cfg_attr(not(compatible_old_toolchain), unsafe(naked))]
+#[rustc_align(4)]
+#[unsafe(link_section = ".trap.handler")]
+#[unsafe(naked)]
 pub(crate) unsafe extern "C" fn trap_entry() {
     core::arch::naked_asm!(
         concat!(
@@ -217,7 +212,23 @@ fn might_switch_context(from: &Context, ra: usize) -> usize {
     if old.preempt_count() != 0 {
         return old_sp;
     }
-    let Some(next) = scheduler::next_preferred_thread(old.priority()) else {
+    // MUST check RETIRED before calling next_preferred_thread(), because
+    // next_preferred_thread() dequeues a thread from the ready queue.  If we
+    // returned after dequeueing, that thread would be orphaned (removed from
+    // the ready queue but never scheduled).
+    //
+    // A thread can reach RETIRED state here when retire_me() sets the state
+    // to RETIRED then a timer/PLIC interrupt fires before the ecall that
+    // performs the actual switch.  Preemption is disabled inside retire_me()
+    // so the preempt_count guard above normally catches this; this check
+    // handles the residual case (e.g. a stale PENDING_SWITCH_CONTEXT bit).
+    // retire_me()'s own ecall will do the cleanup — skip the switch here.
+    if old.state() == thread::RETIRED {
+        return old_sp;
+    }
+    let Some(next) =
+        scheduler::next_preferred_thread(old.priority(), scheduler::PreferMode::StrictHigher)
+    else {
         return old_sp;
     };
     debug_assert_eq!(next.state(), thread::READY);
