@@ -204,7 +204,7 @@ fn switch_current_thread(next: ThreadNode, old_sp: usize) -> usize {
     #[cfg(thread_stats)]
     let cycles = time::current_clock_cycles();
     #[cfg(thread_stats)]
-    next.set_start_cycles(cycles);
+    next.lock().set_start_cycles(cycles);
     let next_id = Thread::id(&next);
     let next_priority = next.priority();
     let next_saved_sp = spin_until_ready_to_run(&next);
@@ -217,7 +217,7 @@ fn switch_current_thread(next: ThreadNode, old_sp: usize) -> usize {
     debug_assert_eq!(ok, Ok(()));
     let mut old = set_current_thread(next);
     #[cfg(thread_stats)]
-    old.increment_cycles(cycles);
+    old.lock().increment_cycles(cycles);
     #[cfg(debugging_scheduler)]
     crate::trace!(
         "Switching from 0x{:x}: {{ SP: 0x{:x} PRI: {} }} to 0x{:x}: {{ SP: 0x{:x} PRI: {} }}",
@@ -272,7 +272,7 @@ pub(crate) extern "C" fn relinquish_me_and_return_next_sp(old_sp: usize) -> usiz
     debug_assert!(!crate::irq::is_in_irq());
     let old = current_thread_ref();
     debug_assert_eq!(old.preempt_count(), 0);
-    let Some(next) = next_preferred_thread(old.priority()) else {
+    let Some(next) = next_preferred_thread(old.priority(), PreferMode::StrictHigher) else {
         #[cfg(debugging_scheduler)]
         crate::trace!("[TH:0x{:x}] keeps running", Thread::id(old));
         return old_sp;
@@ -289,18 +289,46 @@ pub(crate) extern "C" fn relinquish_me_and_return_next_sp(old_sp: usize) -> usiz
 }
 
 pub fn retire_me() -> ! {
-    let retiring = current_thread_ref();
+    let retiring = current_thread();
     #[cfg(procfs)]
     {
         use blueos_infra::no_let_underscore::IgnoreResult;
-        crate::vfs::trace_thread_close(unsafe { Arc::clone_from(retiring) }).ignore_result();
+        crate::vfs::trace_thread_close(retiring.clone()).ignore_result();
     }
+    // Disable local IRQ before releasing mutexes and transitioning the thread
+    // to RETIRED. release_all_mutexes → reset → wake_up_all may wake a
+    // higher-priority waiter, which triggers yield_me_now_or_later. Without
+    // this guard, a timer interrupt could preempt the dying thread
+    // mid-release and re-schedule it, causing transfer_state(RUNNING,
+    // RETIRED) below to race with the re-queued RUNNING state on SMP, or the
+    // assert to fire on UP (for ARM).
+    arch::disable_irq_when_retiring();
+    // Prevent the current thread from being preempted and switched to another
+    // task during release_all_mutexes.
+    retiring.disable_preempt();
+    // Detach this thread's WaitEntry from its blocked host wait_queue and
+    // clear pending_blocker; a leaked Arc<PendRef> otherwise resurfaces as a
+    // slab-misalign free after Thread recycling.
+    Thread::release_pending_blocker(&retiring);
+    // Release every mutex this thread still holds. Without this, a thread
+    // holding a Mutex at exit would strand all waiters.
+    Thread::release_all_mutexes(&retiring);
+    // Compute `next` after the releases: release_all_mutexes may wake a
+    // higher-priority waiter that should become `next` instead of the
+    // previously-highest ready thread.
     let next = next_ready_thread().unwrap_or_else(idle::current_idle_thread);
     debug_assert_eq!(next.state(), thread::READY);
     let mut hooks = ContextSwitchHookHolder::new(next);
-    retiring.disable_preempt();
     let ok = retiring.transfer_state(thread::RUNNING, thread::RETIRED);
     debug_assert_eq!(ok, Ok(()));
+    // Drop the local Arc clone BEFORE switching away. The retired thread's
+    // stack is freed by the next owner without unwinding, so any Arc on this
+    // stack would never run Drop — leaving a stray strong ref that pins the
+    // Thread (and its Stack) forever, leaking ~DEFAULT_STACK_SIZE per retire.
+    // After this drop, the only strong refs left are GlobalQueue and
+    // RUNNING_THREADS, both of which switch_context_with_hook reclaims on the
+    // next thread's stack.
+    drop(retiring);
     arch::switch_context_with_hook(&mut hooks as *mut _);
     unreachable!("Retired thread should not reach here")
 }
@@ -336,7 +364,7 @@ pub fn yield_me() {
 pub fn relinquish_me() {
     debug_assert!(arch::local_irq_enabled());
     let old = current_thread_ref();
-    let Some(next) = next_preferred_thread(old.priority()) else {
+    let Some(next) = next_preferred_thread(old.priority(), PreferMode::SameOrHigher) else {
         return;
     };
     debug_assert_eq!(next.state(), thread::READY);
@@ -412,13 +440,40 @@ pub fn yield_me_now_or_later() {
     if current_thread_ref().preempt_count() != 0 {
         return;
     }
-    arch::pend_switch_context();
+    // Skip the pendsv round-trip only when no same-or-higher-priority thread is
+    // runnable: pendsv is not free, and critical-section exits call this at
+    // high frequency even when the current thread will just resume. We must
+    // yield to same-priority threads too, because arch::pend_switch_context's
+    // non-IRQ path delegates to relinquish_me, which selects with
+    // PreferMode::SameOrHigher. Restricting to strictly-higher priority strands
+    // same-priority runnable threads in the ready queue (round_robin is off),
+    // so their stacks are never freed and stress_barrier leaks ~126 KB and OOMs.
+    match global_scheduler::highest_ready_priority() {
+        Some(p) if p <= current_thread_ref().priority() => arch::pend_switch_context(),
+        _ => {}
+    }
 }
 
 pub fn wake_up_all(mut w: SpinLockGuard<'_, WaitQueue>) -> usize {
     #[cfg(debugging_scheduler)]
     crate::trace!("[TH:0x{:x}] is waking up all threads", current_thread_id());
     let woken = wait_queue::wake_up_all(&mut w);
+    drop(w);
+    if woken > 0 {
+        yield_me_now_or_later();
+    }
+    woken
+}
+
+// wake_up_all, but injects `err` into each woken waiter. Same post-wake yield.
+pub fn wake_up_all_with_error(mut w: SpinLockGuard<'_, WaitQueue>, err: i32) -> usize {
+    #[cfg(debugging_scheduler)]
+    crate::trace!(
+        "[TH:0x{:x}] is waking up all threads with error {}",
+        current_thread_id(),
+        err
+    );
+    let woken = wait_queue::wake_up_all_with_error(&mut w, err);
     drop(w);
     if woken > 0 {
         yield_me_now_or_later();
@@ -452,8 +507,8 @@ pub extern "C" fn schedule() -> ! {
 pub fn current_thread() -> ThreadNode {
     let _guard = DisableInterruptGuard::new();
     let my_id = arch::current_cpu_id();
-    let t = unsafe { RUNNING_THREADS[my_id].assume_init_ref().clone() };
-    t
+
+    unsafe { RUNNING_THREADS[my_id].assume_init_ref().clone() }
 }
 
 #[inline]
