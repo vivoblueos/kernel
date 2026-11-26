@@ -148,7 +148,8 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             let entry = unsafe { slot.read() };
             table = if !P::is_valid(entry) {
                 let next = self.allocate_table()?;
-                unsafe { slot.write(P::table_descriptor(next)) };
+                crate::arch::mmu::publish_frame_contents();
+                unsafe { slot.write_volatile(P::table_descriptor(next)) };
                 next
             } else {
                 P::table_address(entry).ok_or("mapping conflicts with a block descriptor")?
@@ -607,10 +608,11 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 return Err("virtual page is already mapped");
             }
         }
+        crate::arch::mmu::publish_frame_contents();
         for offset in (0..len).step_by(P::PAGE_SIZE) {
             let slot = self.leaf_slot(virt.into_raw() + offset)?;
             unsafe {
-                slot.write(P::get_translate(
+                slot.write_volatile(P::get_translate(
                     phys.into_raw() + offset,
                     attributes,
                     false,

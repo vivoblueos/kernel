@@ -23,7 +23,7 @@ use crate::{
             mapper::{FrameInit, PageMapper},
             FrameAllocator, PageFormat,
         },
-        CachePolicy, MemAttribute, MemFlags, MemType, VirtualAddress,
+        CachePolicy, MemAttribute, MemFlags, MemType, VirtualAddress, MAX_USERSPACE_VADDR,
     },
 };
 use alloc::collections::BTreeMap;
@@ -45,7 +45,7 @@ impl UserStackLayout {
         if size == 0
             || !size.is_multiple_of(page)
             || !top.is_multiple_of(page)
-            || top > (1usize << PageEntry::VIRT_ADDR_BITS)
+            || top > MAX_USERSPACE_VADDR + 1
         {
             return Err(error::code::EINVAL);
         }
@@ -126,8 +126,10 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     }
 
     pub(super) fn manages_vma(&self, start: usize) -> bool {
-        self.user_stack
-            .is_some_and(|layout| start == layout.guard_start() || start == layout.bottom())
+        self.vmas.get(&start).is_some_and(|vma| vma.anonymous)
+            || self
+                .user_stack
+                .is_some_and(|layout| start == layout.guard_start() || start == layout.bottom())
     }
 
     pub(super) fn new(allocator: F) -> Result<Self, error::Error> {
@@ -138,6 +140,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             vmas: BTreeMap::new(),
             mapper,
             user_stack: None,
+            anonymous_pages: alloc::vec::Vec::new(),
         })
     }
 
@@ -257,6 +260,15 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
     /// Release a loaded image range: retire its mappings and drop its VMA.
     pub(super) fn release_image(&mut self, start: usize, len: usize) {
+        // An image handle owns one whole reservation. A stale handle must
+        // never release the backing of a new anonymous VMA at the same VA.
+        if !self
+            .vmas
+            .get(&start)
+            .is_some_and(|vma| !vma.anonymous && vma.len() == len)
+        {
+            return;
+        }
         // SAFETY: the caller exclusively owns this range and serializes the
         // state; tables have never been active.
         unsafe {
@@ -283,6 +295,18 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         len: usize,
         flags: MemFlags,
     ) -> Result<(), error::Error> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
+        let in_image = self
+            .vmas
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, vma)| !vma.anonymous && end <= vma.end());
+        if !in_image {
+            return Err(error::code::EINVAL);
+        }
         // SAFETY: the caller serializes this state and exclusively owns the
         // range; the table is inactive.
         unsafe {
@@ -427,6 +451,16 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
 impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
     fn drop(&mut self) {
+        for addr in self.anonymous_pages.drain(..) {
+            // All threads have switched away before the last owner can drop.
+            unsafe {
+                self.mapper.release_owned_range(
+                    VirtualAddress::new(addr),
+                    PageEntry::PAGE_SIZE,
+                    || {},
+                );
+            }
+        }
         if let Some(layout) = self.user_stack.take() {
             // SAFETY: state destruction has exclusive access, the recorded
             // interval owns all its backing, and tables have never been active.

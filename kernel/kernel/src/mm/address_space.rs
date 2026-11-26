@@ -15,6 +15,8 @@
 extern crate alloc;
 
 #[cfg(paging)]
+mod anonymous;
+#[cfg(paging)]
 mod user_stack;
 #[cfg(paging)]
 pub use user_stack::UserStackLayout;
@@ -32,7 +34,7 @@ use crate::{
         paging::{
             first_fit::FirstFitFrameAllocator, mapper::PageMapper, FrameAllocator, PageFormat,
         },
-        MemAttribute, PhysicalAddress, VirtualAddress,
+        MemAttribute, PhysicalAddress, VirtualAddress, MAX_USERSPACE_VADDR,
     },
 };
 use crate::{error, mm::MemFlags, sync::SpinLock};
@@ -52,6 +54,8 @@ pub struct Vma {
     start: usize,
     end: usize,
     flags: MemFlags,
+    #[cfg(paging)]
+    anonymous: bool,
 }
 
 impl Vma {
@@ -61,7 +65,13 @@ impl Vma {
         if start >= end {
             return Err(error::code::EINVAL);
         }
-        Ok(Self { start, end, flags })
+        Ok(Self {
+            start,
+            end,
+            flags,
+            #[cfg(paging)]
+            anonymous: false,
+        })
     }
 
     pub fn start(&self) -> usize {
@@ -120,6 +130,7 @@ struct AddressSpaceState<F: FrameAllocator> {
     vmas: BTreeMap<usize, Vma>,
     mapper: PageMapper<F>,
     user_stack: Option<UserStackLayout>,
+    anonymous_pages: Vec<usize>,
 }
 
 #[cfg(not(paging))]
@@ -141,9 +152,8 @@ type State = AddressSpaceState;
 
 /// A process's independent virtual address space.
 ///
-/// Paging spaces own inactive page tables and any initialized user-stack backing.
-/// Destruction releases backing before the tables. Hardware activation and TLB
-/// lifetime management must be integrated before installing the root on a CPU.
+/// A paging space owns its page tables, initial user stack and resident anonymous
+/// pages. The scheduler switches away from its root before the last owner drops.
 #[must_use = "dropping an address space releases its inactive mappings and tables"]
 pub struct AddressSpace {
     state: SpinLock<State>,
@@ -330,7 +340,7 @@ impl AddressSpace {
     pub fn user_end(&self) -> usize {
         #[cfg(paging)]
         {
-            1usize << PageEntry::VIRT_ADDR_BITS
+            MAX_USERSPACE_VADDR + 1
         }
         #[cfg(not(paging))]
         {
@@ -551,6 +561,10 @@ impl AddressSpace {
                     return Err(error::code::EEXIST);
                 }
                 state.vmas.insert(start, *vma);
+                if vma.anonymous {
+                    state.copy_anonymous_pages(&parent_state, *vma)?;
+                    continue;
+                }
                 if vma.flags().is_empty() {
                     continue;
                 }
