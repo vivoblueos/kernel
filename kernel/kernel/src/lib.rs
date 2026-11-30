@@ -134,7 +134,7 @@ mod tests {
     };
     #[cfg(use_defmt)]
     use defmt_rtt as _;
-    use spin::Lazy;
+    use spin::LazyLock;
     use thread::{Entry, SystemThreadStorage, Thread, ThreadKind, ThreadNode};
 
     #[used]
@@ -497,7 +497,10 @@ mod tests {
 
     static SEMA_CLEANUP_COUNTER: CleanupCounter = CleanupCounter::new();
     static mut SEMA_COUNTER: usize = 0usize;
-    static SEMA: sync::semaphore::Semaphore = sync::semaphore::Semaphore::new();
+    // Arc-loaded: blocking paths call `arc_self`.
+    static_arc! {
+        SEMA(sync::semaphore::Semaphore, sync::semaphore::Semaphore::new()),
+    }
 
     extern "C" fn test_semaphore() {
         SEMA.acquire_notimeout::<scheduler::InsertToEnd>();
@@ -590,7 +593,7 @@ mod tests {
         MUTEX_CLEANUP.spin_until_eq(l);
     }
 
-    static MQUEUE: Lazy<Arc<sync::mqueue::MessageQueue>> = Lazy::new(|| {
+    static MQUEUE: LazyLock<Arc<sync::mqueue::MessageQueue>> = LazyLock::new(|| {
         Arc::new(
             sync::mqueue::MessageQueue::new(4, 2, ptr::null_mut()).expect("mqueue lazy static"),
         )
@@ -991,7 +994,10 @@ mod tests {
     #[cfg(event_flags)]
     static EVENT_COUNTER: AtomicUsize = AtomicUsize::new(0);
     #[cfg(event_flags)]
-    static EVENT: sync::event_flags::EventFlags = sync::event_flags::EventFlags::new();
+    // Arc-loaded: blocking waits call `arc_self`.
+    static_arc! {
+        EVENT(sync::event_flags::EventFlags, sync::event_flags::EventFlags::new()),
+    }
     #[cfg(event_flags)]
     extern "C" fn test_event_flags() {
         EVENT.wait::<scheduler::InsertToEnd>(

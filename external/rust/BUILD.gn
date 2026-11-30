@@ -100,13 +100,12 @@ cargo_spec("safe-mmio") {
 
 cargo_spec("spin") {
   package = "spin"
-  version = "=0.9.8"
+  version = "=0.12.3"
   default_features = false
   features = [
     "barrier",
-    "lazy",
+    "lazylock",
     "lock_api",
-    "lock_api_crate",
     "mutex",
     "once",
     "rwlock",

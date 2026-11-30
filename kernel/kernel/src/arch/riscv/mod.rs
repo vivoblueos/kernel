@@ -53,7 +53,7 @@ pub(crate) extern "C" fn pend_switch_context() {
     let level = disable_local_irq_save();
     let id = current_cpu_id();
     unsafe { PENDING_SWITCH_CONTEXT[id].set(true) };
-    enable_local_irq_restore(level);
+    unsafe { enable_local_irq_restore(level) };
 }
 
 #[inline]
@@ -62,7 +62,7 @@ pub(crate) extern "C" fn claim_switch_context() -> bool {
     let id = current_cpu_id();
     let ok = unsafe { PENDING_SWITCH_CONTEXT[id].get() };
     unsafe { PENDING_SWITCH_CONTEXT[id].set(false) };
-    enable_local_irq_restore(level);
+    unsafe { enable_local_irq_restore(level) };
     ok
 }
 
@@ -338,8 +338,22 @@ pub(crate) extern "C" fn disable_local_irq() {
     unsafe { core::arch::asm!(clear_mstatus_mie!(), options(nostack)) };
 }
 
+// `retire_me` calls this to bracket the RUNNING -> RETIRED transition, but on
+// RISC-V it is a no-op: closing the IRQ window across a switch is only correct
+// here when disable/enable are paired at the same call site (e.g.
+// suspend_me_until() disables before the switch and re-enables after it
+// returns). retire_me() cannot form such a pair, so the residual re-switch
+// race during the RUNNING->RETIRED transition is instead blocked by the
+// `preempt_count() != 0` early-return in might_switch_context()
+// (arch/riscv/trap.rs) — kernel-b2 relies on disable_preempt for this window.
 #[inline]
-pub(crate) extern "C" fn enable_local_irq() {
+pub extern "C" fn disable_irq_when_retiring() {}
+
+#[inline]
+/// # Safety
+/// No live execution lease may require IRQs to remain masked. Only architecture
+/// entry/exit code may bypass the nesting-aware IRQ guard.
+pub(crate) unsafe extern "C" fn enable_local_irq() {
     unsafe { core::arch::asm!(set_mstatus_mie!(), options(nostack)) };
     compiler_fence(Ordering::SeqCst);
 }
@@ -364,7 +378,9 @@ pub(crate) extern "C" fn disable_local_irq_save() -> usize {
 }
 
 #[inline]
-pub(crate) extern "C" fn enable_local_irq_restore(old: usize) {
+/// # Safety
+/// Restore only a matching mask saved on this CPU, respecting live IRQ guards.
+pub(crate) unsafe extern "C" fn enable_local_irq_restore(old: usize) {
     unsafe {
         core::arch::asm!("csrw mstatus, {old}", old = in(reg) old,
                          options(nostack))
