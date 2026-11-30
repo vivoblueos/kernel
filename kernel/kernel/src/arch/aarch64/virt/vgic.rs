@@ -21,7 +21,6 @@ use aarch64_cpu::{
         ICH_VMCR_EL2,
     },
 };
-use spin::Once;
 use tock_registers::interfaces::{Readable, Writeable};
 
 const MAX_LR: usize = 4;
@@ -35,6 +34,9 @@ const VGICD_SIZE: u64 = 0x0001_0000;
 const VGICR_BASE: u64 = 0x080A_0000;
 const VGICR_SIZE: u64 = 0x00F6_0000;
 const GICR_VCPU_SIZE: u64 = 0x20000;
+
+// Construct the vGIC in static storage so first use fits on a kernel stack.
+static VGIC: Vgic = Vgic::new();
 
 #[derive(Debug, Copy, Clone)]
 pub struct VgicDistributor {
@@ -116,7 +118,7 @@ pub struct Vgic {
 }
 
 impl Vgic {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             dist: SpinLock::new(VgicDistributor::new()),
             redists: [
@@ -129,10 +131,6 @@ impl Vgic {
     }
 }
 
-pub static VGIC: Once<Vgic> = Once::new();
-pub fn init() {
-    VGIC.call_once(Vgic::new);
-}
 // Set mmio to access distributor and redistributor.
 struct MmioAccess {
     addr: u64,
@@ -143,10 +141,7 @@ struct MmioAccess {
 
 #[inline]
 pub fn get_vgic() -> &'static Vgic {
-    #[cfg(test)]
-    VGIC.call_once(Vgic::new);
-
-    VGIC.get().expect("[vGIC] Error: VGIC is not initialized!")
+    &VGIC
 }
 
 impl MmioAccess {
@@ -751,7 +746,6 @@ mod tests {
     #[test]
     fn test_vgic_flush_and_sync_lifecycle() {
         setup_test_env();
-        init();
         let vcpu_id = 0;
 
         // Simulating enabling 27 interrupt
