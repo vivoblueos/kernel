@@ -12,12 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Read-only stages of single-image ELF loading.
-//! Follow `ImageLoader::admit` then `AdmittedImage::inspect` before planning
-//! the memory layout. Neither stage allocates or writes image backing.
+//! Single-image validation, layout, mapping, relocation and runtime finalization.
+//! Follow admit, inspect, plan, allocate, map, decode, relocate, then seal. Planning
+//! scans dynamic tags once from the stable reader; decode reads records from the
+//! mapped image. Map applies segment/hole permissions after all initialization;
+//! relocation validates every write before applying any. Seal prepares the image's
+//! lifecycle plan, synchronizes code and removes RELRO writes.
+//! ELF table parsing and record formats are implemented in `crate::elf`.
+//! Shared relocation and lifecycle algorithms live in `crate::relocation` and
+//! `crate::lifecycle`; this module owns their placement in the loading stages.
 
 mod admit;
+mod allocate;
+mod decode;
 mod image_loader;
 mod inspect;
+mod map;
+mod plan;
+mod relocate;
+mod seal;
 
+pub(crate) use decode::DecodedImage;
 pub(crate) use image_loader::ImageLoader;
+pub(crate) use map::MappedImage;
+pub(crate) use plan::PlannedImage;
+pub(crate) use relocate::RelocatedImage;
+pub(crate) use seal::SealedImage;
