@@ -240,8 +240,23 @@ impl Semaphore {
         self.acquire_timeout::<M>(timeout)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn release(&self) {
+        // A release with no waiters only updates the protected counter.
+        // Leave it untouched on a miss; the owning path rechecks under lock.
+        #[cfg(not(debugging_scheduler))]
+        if unsafe {
+            self.pending.with_irqsave(|queue| {
+                if !queue.is_empty() {
+                    return false;
+                }
+                self.counter.set(self.counter.get() + 1);
+                true
+            })
+        } {
+            return;
+        }
+
         let w = self.pending.lock();
         let old = self.counter.get();
         #[cfg(debugging_scheduler)]

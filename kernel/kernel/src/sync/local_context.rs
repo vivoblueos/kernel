@@ -335,6 +335,18 @@ mod tests {
             });
         }
         assert!(arch::local_irq_enabled());
+
+        let semaphore = crate::sync::Semaphore::new();
+        assert!(semaphore.init(0));
+        let irq = DisableInterruptGuard::new();
+        assert!(defer_if_held());
+        semaphore.release();
+        assert_eq!(semaphore.count(), 1);
+        assert!(!arch::local_irq_enabled());
+        assert!(with_masked_state(|s, _| s.reschedule_pending.get()));
+        drop(irq);
+        assert!(arch::local_irq_enabled());
+        assert!(!with_masked_state(|s, _| s.reschedule_pending.get()));
     }
 
     #[test]
