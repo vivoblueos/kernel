@@ -1,0 +1,311 @@
+// Copyright (c) 2026 vivo Mobile Communication Co., Ltd.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//       http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! CPU-local execution leases. All bookkeeping is protected by the kernel IRQ
+//! mask. No allocation, thread reference counting, or atomic RMW is required.
+use crate::{arch, support::PerCpu, types::NotSend};
+use core::{
+    cell::Cell,
+    sync::atomic::{compiler_fence, Ordering},
+};
+
+const CPUS: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
+#[cfg(not(smp))]
+const _: () = assert!(CPUS == 1, "the local lock backend requires exactly one CPU");
+
+// Each CPU accesses only its own slot with kernel IRQs masked.
+static STATES: PerCpu<CpuState, CPUS> = PerCpu::new([const { CpuState::new() }; CPUS]);
+
+struct CpuState {
+    irq_depth: Cell<usize>,
+    preempt_depth: Cell<usize>,
+    saved_irq_state: Cell<usize>,
+    reschedule_pending: Cell<bool>,
+}
+
+impl CpuState {
+    const fn new() -> Self {
+        Self {
+            irq_depth: Cell::new(0),
+            preempt_depth: Cell::new(0),
+            saved_irq_state: Cell::new(0),
+            reschedule_pending: Cell::new(false),
+        }
+    }
+
+    /// Consume a deferred yield only after the last execution guard is released.
+    #[inline(always)]
+    fn take_pending_reschedule(&self) -> bool {
+        if self.reschedule_pending.get()
+            && self.irq_depth.get() == 0
+            && self.preempt_depth.get() == 0
+        {
+            self.reschedule_pending.set(false);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cold]
+fn invalid_context() -> ! {
+    // Do not enter the ordinary logger or panic handler from an excluded IRQ.
+    core::intrinsics::abort()
+}
+
+#[cfg(cortex_m)]
+#[inline(always)]
+fn admit() {
+    let ipsr: u32;
+    unsafe {
+        core::arch::asm!(
+            "mrs {}, ipsr",
+            out(reg) ipsr,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let exception = ipsr & 0x1ff;
+    if exception != 0 {
+        admit_exception(exception);
+    }
+
+    #[cold]
+    fn admit_exception(exception: u32) {
+        use crate::arch::irq;
+        use cortex_m::peripheral::{scb::SystemHandler, SCB};
+
+        match exception {
+            // SVC is synchronous. Borrow-state/lease updates never invoke SVC
+            // or callbacks. The actual switch gateway separately checks leases.
+            11 | 14 => {}
+            15 => {
+                if unsafe { SCB::get_priority(SystemHandler::SysTick) }
+                    < irq::IRQ_PRIORITY_FOR_SCHEDULER
+                {
+                    invalid_context();
+                }
+            }
+            n if n >= 16 => {
+                if irq::get_irq_priority(irq::IrqNumber::new((n - 16) as u16))
+                    < irq::IRQ_PRIORITY_FOR_SCHEDULER
+                {
+                    invalid_context();
+                }
+            }
+            _ => invalid_context(),
+        }
+    }
+}
+
+/// # Safety
+/// Stay on the current CPU with kernel IRQs masked while accessing this slot.
+#[inline(always)]
+unsafe fn state() -> &'static CpuState {
+    STATES.get(arch::current_cpu_id())
+}
+
+#[inline(always)]
+pub(crate) fn enter_irq() {
+    #[cfg(cortex_m)]
+    admit();
+
+    let old = arch::disable_local_irq_save();
+    // SAFETY: mask established before selecting the CPU slot.
+    let s = unsafe { state() };
+    let depth = s
+        .irq_depth
+        .get()
+        .checked_add(1)
+        .unwrap_or_else(|| invalid_context());
+    s.irq_depth.set(depth);
+    if depth == 1 {
+        s.saved_irq_state.set(old);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn exit_irq() {
+    #[cfg(cortex_m)]
+    admit();
+
+    let s = unsafe { state() };
+    let n = s.irq_depth.get();
+    assert!(n != 0, "unbalanced IRQ lease");
+    s.irq_depth.set(n - 1);
+    if n != 1 {
+        return;
+    }
+    let old = s.saved_irq_state.get();
+    let kick = s.take_pending_reschedule();
+    compiler_fence(Ordering::SeqCst);
+    unsafe { arch::enable_local_irq_restore(old) };
+    if kick {
+        crate::scheduler::yield_me_now_or_later();
+    }
+}
+
+/// Keeps the current CPU in this execution context while permitting kernel IRQs.
+#[derive(Debug)]
+#[must_use]
+pub struct PreemptDisabled(NotSend);
+
+impl PreemptDisabled {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        with_masked_state(|s, _| {
+            s.preempt_depth.set(
+                s.preempt_depth
+                    .get()
+                    .checked_add(1)
+                    .unwrap_or_else(|| invalid_context()),
+            );
+        });
+
+        Self(NotSend)
+    }
+}
+
+impl Drop for PreemptDisabled {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let kick = with_masked_state(|s, _| {
+            let remaining = s
+                .preempt_depth
+                .get()
+                .checked_sub(1)
+                .expect("unbalanced preemption lease");
+            s.preempt_depth.set(remaining);
+            s.take_pending_reschedule()
+        });
+        if kick {
+            crate::scheduler::yield_me_now_or_later();
+        }
+    }
+}
+
+/// Run a bounded operation with this CPU's kernel IRQs masked.
+///
+/// # Safety
+/// The operation must not schedule, enable IRQs, release a pre-existing IRQ
+/// guard, or let a new execution guard escape. The scheduler cannot see this mask.
+#[inline]
+pub(crate) unsafe fn with_saved_irq_flags<R>(f: impl FnOnce(usize) -> R) -> R {
+    #[must_use]
+    struct RestoreFlags(usize);
+
+    impl Drop for RestoreFlags {
+        #[inline]
+        fn drop(&mut self) {
+            // SAFETY: private to this scope, on the CPU that saved the flags.
+            unsafe { arch::enable_local_irq_restore(self.0) };
+        }
+    }
+
+    #[cfg(cortex_m)]
+    admit();
+
+    let flags = RestoreFlags(arch::disable_local_irq_save());
+    f(flags.0)
+}
+
+#[inline]
+fn with_masked_state<R>(f: impl FnOnce(&CpuState, usize) -> R) -> R {
+    // SAFETY: private callers only inspect or update CPU-local scalars.
+    unsafe { with_saved_irq_flags(|old| f(state(), old)) }
+}
+
+/// Whether this CPU has an owning IRQ guard or a preemption guard. A blocking
+/// adapter must check this before temporarily enabling IRQs for a foreign caller.
+#[inline]
+pub fn execution_guard_held() -> bool {
+    with_masked_state(|s, _| s.irq_depth.get() != 0 || s.preempt_depth.get() != 0)
+}
+
+#[inline]
+pub(crate) fn defer_if_held() -> bool {
+    with_masked_state(|s, _| {
+        let held = s.irq_depth.get() != 0 || s.preempt_depth.get() != 0;
+        if held {
+            s.reschedule_pending.set(true);
+        }
+        held
+    })
+}
+
+// An exception return that will unmask interrupts must not invalidate an IRQ
+// proof, including one leaked by a handler. Plain guards permit interrupts.
+#[inline]
+pub(crate) fn assert_irqs_can_enable() {
+    assert!(
+        with_masked_state(|s, _| s.irq_depth.get() == 0),
+        "live IRQ guard at exception return"
+    );
+}
+
+pub(crate) fn assert_can_switch() {
+    assert!(
+        !execution_guard_held(),
+        "cannot switch while an execution lease is held"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::support::DisableInterruptGuard;
+    use blueos_test_macro::test;
+
+    #[test]
+    fn test_scoped_irq_flags_restore() {
+        assert!(arch::local_irq_enabled());
+        // SAFETY: both scopes only inspect the hardware mask and local guard depth.
+        unsafe {
+            with_saved_irq_flags(|_| {
+                assert!(!arch::local_irq_enabled());
+                with_saved_irq_flags(|_| assert!(!arch::local_irq_enabled()));
+                assert!(!arch::local_irq_enabled());
+                assert_eq!(state().irq_depth.get(), 0);
+            });
+        }
+        assert!(arch::local_irq_enabled());
+    }
+
+    #[test]
+    fn test_cpu_local_guard_counts() {
+        assert!(arch::local_irq_enabled());
+        let irq = DisableInterruptGuard::new();
+        let preempt = PreemptDisabled::new();
+        let inner = DisableInterruptGuard::new();
+        drop(irq);
+        assert!(!arch::local_irq_enabled());
+        assert!(defer_if_held());
+        drop(inner);
+        assert!(arch::local_irq_enabled());
+        assert!(with_masked_state(|s, _| s.reschedule_pending.get()));
+        drop(preempt);
+        assert!(!execution_guard_held());
+        assert!(!with_masked_state(|s, _| s.reschedule_pending.get()));
+
+        let irq = DisableInterruptGuard::new();
+        let preempt = PreemptDisabled::new();
+        assert!(defer_if_held());
+        drop(preempt);
+        assert!(!arch::local_irq_enabled());
+        assert!(with_masked_state(|s, _| s.reschedule_pending.get()));
+        drop(irq);
+        assert!(arch::local_irq_enabled());
+        assert!(!with_masked_state(|s, _| s.reschedule_pending.get()));
+    }
+}
