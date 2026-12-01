@@ -247,6 +247,21 @@ impl Semaphore {
 
     #[inline]
     pub fn release(&self) {
+        // SAFETY: only inspect the queue and update the protected counter.
+        // Leave it untouched on a miss; the owning path rechecks under lock.
+        #[cfg(not(debugging_scheduler))]
+        if unsafe {
+            self.state.with_irqsave(|state| {
+                if !state.pending.is_empty() {
+                    return false;
+                }
+                state.counter += 1;
+                true
+            })
+        } {
+            return;
+        }
+
         let mut w = self.state.lock();
         #[cfg(debugging_scheduler)]
         {
