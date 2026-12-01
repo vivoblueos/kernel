@@ -289,6 +289,26 @@ pub(crate) fn assert_irqs_can_enable() {
     );
 }
 
+pub(crate) fn assert_can_suspend(queue_owns_irq: bool) {
+    let ok = with_masked_state(|s, old| {
+        let resume_mask = if queue_owns_irq {
+            s.saved_irq_state.get()
+        } else {
+            old
+        };
+        #[cfg(cortex_m)]
+        let resumes_enabled = resume_mask == 0;
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+        let resumes_enabled = resume_mask & (1 << 3) != 0;
+        #[cfg(target_arch = "aarch64")]
+        let resumes_enabled = resume_mask & (1 << 7) == 0;
+        s.irq_depth.get() == usize::from(queue_owns_irq)
+            && s.preempt_depth.get() == 0
+            && resumes_enabled
+    });
+    assert!(ok, "cannot suspend while other execution leases are held");
+}
+
 pub(crate) fn assert_can_switch() {
     assert!(
         !execution_guard_held(),
