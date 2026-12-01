@@ -18,7 +18,7 @@ use crate::{
     arch::{self, Context},
     signal,
     support::DisableInterruptGuard,
-    sync::{local_context, SpinLockGuard},
+    sync::{local_context, SpinLockIrqGuard},
     thread,
     thread::{Entry, GlobalQueueVisitor, Thread, ThreadNode},
     time,
@@ -411,7 +411,7 @@ pub fn relinquish_me() {
     inner_yield(next);
 }
 
-pub fn suspend_me_for<T>(mut timeout: Tick, wq: Option<SpinLockGuard<'_, T>>) -> bool {
+pub fn suspend_me_for<T>(mut timeout: Tick, wq: Option<SpinLockIrqGuard<'_, T>>) -> bool {
     if timeout != Tick::MAX {
         timeout = Tick::after(timeout);
     }
@@ -422,7 +422,7 @@ pub fn suspend_me_for<T>(mut timeout: Tick, wq: Option<SpinLockGuard<'_, T>>) ->
 // exception, we have to implement waking up the thread via signal. Currently,
 // the timer is detached when the thread is re-scheduled, we have to implement
 // detaching from a waitqueue uniformly.
-pub fn suspend_me_until<T>(deadline: Tick, wq: Option<SpinLockGuard<'_, T>>) -> bool {
+pub fn suspend_me_until<T>(deadline: Tick, wq: Option<SpinLockIrqGuard<'_, T>>) -> bool {
     if unlikely(!is_schedule_ready()) {
         return false;
     }
@@ -432,9 +432,14 @@ pub fn suspend_me_until<T>(deadline: Tick, wq: Option<SpinLockGuard<'_, T>>) -> 
         current_thread_id()
     );
     let old = current_thread_ref();
+    local_context::assert_can_suspend(wq.is_some());
     let current_idle = idle::current_idle_thread_ref();
     debug_assert_ne!(Thread::id(old), Thread::id(current_idle));
-    let next = next_ready_thread().unwrap_or_else(|| unsafe { Arc::clone_from(current_idle) });
+    let next = match &wq {
+        Some(queue) => global_scheduler::next_ready_thread_with(queue.irq_guard()),
+        None => next_ready_thread(),
+    }
+    .unwrap_or_else(|| unsafe { Arc::clone_from(current_idle) });
     debug_assert_eq!(next.state(), thread::READY);
     #[cfg(debugging_scheduler)]
     crate::trace!(
@@ -494,7 +499,7 @@ pub fn yield_me_now_or_later() {
     }
 }
 
-pub fn wake_up_all(mut w: SpinLockGuard<'_, WaitQueue>) -> usize {
+pub fn wake_up_all(mut w: SpinLockIrqGuard<'_, WaitQueue>) -> usize {
     #[cfg(debugging_scheduler)]
     crate::trace!("[TH:0x{:x}] is waking up all threads", current_thread_id());
     let woken = wait_queue::wake_up_all(&mut w);
@@ -506,7 +511,7 @@ pub fn wake_up_all(mut w: SpinLockGuard<'_, WaitQueue>) -> usize {
 }
 
 // wake_up_all, but injects `err` into each woken waiter. Same post-wake yield.
-pub fn wake_up_all_with_error(mut w: SpinLockGuard<'_, WaitQueue>, err: i32) -> usize {
+pub fn wake_up_all_with_error(mut w: SpinLockIrqGuard<'_, WaitQueue>, err: i32) -> usize {
     #[cfg(debugging_scheduler)]
     crate::trace!(
         "[TH:0x{:x}] is waking up all threads with error {}",
@@ -548,9 +553,13 @@ pub extern "C" fn schedule() -> ! {
 
 #[inline]
 pub fn current_thread() -> ThreadNode {
-    let _guard = DisableInterruptGuard::new();
-    let my_id = arch::current_cpu_id();
+    current_thread_with(&DisableInterruptGuard::new())
+}
 
+#[inline]
+pub(crate) fn current_thread_with(_irq: &DisableInterruptGuard) -> ThreadNode {
+    let my_id = arch::current_cpu_id();
+    // SAFETY: The IRQ guard keeps the current CPU's running thread stable for the clone.
     unsafe { RUNNING_THREADS[my_id].assume_init_ref().clone() }
 }
 
