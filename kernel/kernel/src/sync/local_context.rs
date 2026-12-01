@@ -113,10 +113,41 @@ fn admit() {
     }
 }
 
+/// Called on each CPU after entering the EL1 high mapping, before board init.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn init_el1_cpu_state() {
+    let id = arch::current_cpu_id();
+    if id >= CPUS {
+        invalid_context();
+    }
+    let slot = &raw const STATES.0[id];
+    unsafe {
+        core::arch::asm!(
+            "msr tpidr_el1, {}",
+            "isb",
+            in(reg) slot,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 /// # Safety
 /// Stay on the current CPU with kernel IRQs masked while accessing this slot.
 #[inline(always)]
 unsafe fn state() -> &'static CpuState {
+    // This kernel runs at EL1 or EL2. Testing the upper EL bit keeps the
+    // common EL1 path to a single conditional branch.
+    #[cfg(target_arch = "aarch64")]
+    if core::intrinsics::likely(arch::aarch64::virt::get_current_el() < 2) {
+        let slot: *const CpuState;
+        // Each host CPU installs its own slot at boot and restores it on guest exit.
+        unsafe {
+            core::arch::asm!("mrs {}, tpidr_el1", out(reg) slot, options(nomem, nostack, preserves_flags));
+            return &*slot;
+        }
+    }
+
+    // EL2 uses an identity mapping and TPIDR_EL1 can still belong to the guest.
     &STATES.0[arch::current_cpu_id()]
 }
 
