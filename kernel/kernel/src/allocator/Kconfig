@@ -56,3 +56,12 @@ config ALLOCATOR_BUDDY
         When disabled, the kernel falls back to direct heap management.
         Paging uses its shared frame allocator instead; the independent buddy
         initialization must not manage the same physical pages.
+
+config BUDDY_MAX_ORDER
+    int "Maximum buddy allocation order" if ALLOCATOR_BUDDY
+    range 0 19
+    default 11
+    help
+        Set the largest allocation order supported by the buddy allocator.
+        An order-N allocation contains 2^N pages. With 4 KiB pages, the
+        default order 11 supports allocations up to 8 MiB.

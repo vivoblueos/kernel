@@ -172,65 +172,45 @@ impl KernelAllocator {
 
 /// Initialize the kernel heap.
 ///
-/// # Two-Level Architecture (allocator_buddy enabled)
+/// # Buddy pairing (allocator_buddy enabled)
 ///
-/// 1. **Level 1 — Physical page management**: The buddy allocator is
-///    initialized with the full physical DRAM range. It manages all
-///    physical pages via split/coalesce, providing page-aligned blocks
-///    of power-of-two sizes.
-///
-/// 2. **Level 2 — Small-object allocation**: The slab allocator (or
-///    tlsf/llff fallback) receives its page pool from the buddy allocator.
-///    This keeps small-object allocation fast while physical memory is
-///    centrally managed. The original `__heap_start..__heap_end` range
-///    is used only as a fallback if buddy allocation fails.
+/// The buddy allocator and the small-object heap are initialized over the
+/// **same** address range: buddy builds pass the board's physical DRAM range
+/// and the untranslated kernel-virtual equivalent is handed to the heap.
+/// Buddy owns every page in that range and is the only source of backing
+/// pages, while the small-object heap uses the same window to index its
+/// per-page metadata. Keeping the two windows identical guarantees that every
+/// page buddy can return has an in-range metadata slot.
 ///
 /// # FDT / DTB Note
 /// The physical memory range is currently hard-coded per board via
 /// `PHYS_DRAM_BASE` and `PHYS_DRAM_SIZE`. This should be replaced with
 /// FDT/DTB dynamic detection in a future update.
-///
-/// TODO: support slab initialization based on buddy allocator
 #[cfg(not(paging))]
 pub fn init_heap(start: *mut u8, end: *mut u8) {
+    let start_addr = start as usize;
+    let size = (end as usize)
+        .checked_sub(start_addr)
+        .filter(|size| *size != 0)
+        .expect("invalid kernel heap range");
+
     #[cfg(allocator_buddy)]
-    {
-        // Level 1: Initialize buddy allocator to manage all physical memory.
-        let phys_dram_base = crate::boards::PHYS_DRAM_BASE as usize;
-        let phys_dram_size = crate::boards::PHYS_DRAM_SIZE as usize;
-        unsafe {
-            BUDDY_ALLOC.init(phys_dram_base, phys_dram_base + phys_dram_size);
-        }
+    let start_addr = {
+        let end_addr = start_addr
+            .checked_add(size)
+            .expect("physical DRAM range overflows usize");
 
-        // Level 2: Allocate page pool for small-object allocator from buddy.
-        assert!(end > start);
-        let pool_size = end as usize - start as usize;
-        let order = buddy::order_of_size(pool_size);
-        if let Some(pool_phys_addr) = BUDDY_ALLOC.alloc_pages_phys_addr(order) {
-            unsafe {
-                HEAP.init(
-                    kernel_phys_to_virt(PhysicalAddress::new(pool_phys_addr)).into_raw(),
-                    pool_size,
-                );
-            }
-        } else {
-            // Fallback: use original heap range if buddy allocation fails.
-            unsafe {
-                HEAP.init(start as usize, pool_size);
-            }
-        }
-    }
+        // SAFETY: The caller transfers exclusive ownership of this physical
+        // DRAM range and invokes this exactly once before concurrent use.
+        unsafe { BUDDY_ALLOC.init(start_addr, end_addr) };
+        kernel_phys_to_virt(PhysicalAddress::new(start_addr)).into_raw()
+    };
 
-    #[cfg(not(allocator_buddy))]
-    {
-        let start_addr = start as usize;
-        let size = (end as usize)
-            .checked_sub(start_addr)
-            .filter(|size| *size != 0)
-            .expect("invalid kernel heap range");
-        unsafe {
-            HEAP.init(start_addr, size);
-        }
+    // SAFETY: the heap receives the same range buddy owns and obtains all
+    // backing pages exclusively through BUDDY_ALLOC, so every allocation is
+    // addressable through the metadata window sized below.
+    unsafe {
+        HEAP.init(start_addr, size);
     }
 }
 
@@ -527,19 +507,43 @@ mod tests {
     #[cfg(not(paging))]
     #[test]
     fn max_free_block_comprehensive() {
-        // Test 1: Basic behavior - check max free block after pool initialization
+        const SIZE: usize = 64 * 1024;
+
         let max_free = get_max_free_block_size();
         assert!(
             max_free > 0,
             "max free block should be positive after pool insert"
         );
 
-        // Max free block decreases on allocation
-        let _boxed = Box::new([0u8; 1024 * 64]);
+        // Allocate straight from the heap rather than `Box::new([0u8; 64K])`:
+        // the array literal is materialized as a stack temporary, and the
+        // unittest runner only has an 8 KiB thread stack.
+        let layout = Layout::from_size_align(SIZE, 1).unwrap();
+        // SAFETY: `layout` has a nonzero size and the global allocator returns
+        // either null or a block valid for `layout`.
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        assert!(!ptr.is_null(), "64 KiB allocation should succeed");
+
+        // The tail of the block must be usable, i.e. the whole payload was
+        // really handed out. SAFETY: `ptr` points to a live `SIZE`-sized block.
+        unsafe { ptr.add(SIZE - 1).write(0xA5) };
+        // SAFETY: the byte written above is still owned by `ptr`.
+        let tail = unsafe { ptr.add(SIZE - 1).read() };
+
         let after = get_max_free_block_size();
+        // SAFETY: `ptr` was returned by the allocator for `layout` above and
+        // has not been deallocated since.
+        unsafe { alloc::alloc::dealloc(ptr, layout) };
+        let restored = get_max_free_block_size();
+
+        assert_eq!(tail, 0xA5, "the full payload must be readable and writable");
         assert!(
             after <= max_free,
-            "max free block should decrease after allocation"
+            "max free block should not grow on allocation: {max_free} -> {after}"
+        );
+        assert!(
+            restored >= after,
+            "max free block should recover after dealloc: {after} -> {restored}"
         );
     }
 
