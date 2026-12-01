@@ -264,7 +264,6 @@ pub struct VcpuManager {
     pub host_cntp_ctl: u64,
     pub host_cntp_cval: u64,
     pub host_tpidr_el0: u64,
-    pub host_tpidr_el1: u64,
     pub host_tpidrro_el0: u64,
     pub host_sp_el0: u64,
 }
@@ -292,7 +291,6 @@ impl VcpuManager {
             host_cntp_ctl: 0,
             host_cntp_cval: 0,
             host_tpidr_el0: 0,
-            host_tpidr_el1: 0,
             host_tpidrro_el0: 0,
             host_sp_el0: 0,
         }
