@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{SpinLock, SpinLockGuard};
+use super::{SpinLockIrq, SpinLockIrqGuard};
 use crate::{
     error::code,
     irq, scheduler,
@@ -32,8 +32,8 @@ type SemaNode = <SemaList as GenericList>::Node;
 #[derive(Debug)]
 pub struct Semaphore {
     counter: Cell<Uint>,
-    // We let the Spinlock protect the whole semaphore.
-    pending: SpinLock<WaitQueue>,
+    // We let the SpinLockIrq protect the whole semaphore.
+    pending: SpinLockIrq<WaitQueue>,
     // Self-referential intrusive node, mirroring `Mutex::mutex_node`, so that a
     // `&Semaphore` on a wait path can reconstruct the owning `Arc<Semaphore>`
     // via `SemaList::clone_from`. This is the handle `release_pending_blocker`
@@ -46,7 +46,7 @@ impl Semaphore {
     pub const fn new() -> Self {
         Self {
             counter: Cell::new(1),
-            pending: SpinLock::new(WaitQueue::new()),
+            pending: SpinLockIrq::new(WaitQueue::new()),
             sema_node: SemaNode::new(),
         }
     }
@@ -77,18 +77,18 @@ impl Semaphore {
     }
 
     pub fn init(&self, counter: Uint) -> bool {
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         self.counter.set(counter);
         w.init()
     }
 
     pub fn count(&self) -> Uint {
-        let _w = self.pending.irqsave_lock();
-        self.counter.get()
+        // SAFETY: only read the counter under its protecting lock.
+        unsafe { self.pending.with_irqsave(|_| self.counter.get()) }
     }
 
-    pub fn wait_queue(&self) -> SpinLockGuard<'_, WaitQueue> {
-        self.pending.irqsave_lock()
+    pub fn wait_queue(&self) -> SpinLockIrqGuard<'_, WaitQueue> {
+        self.pending.lock()
     }
 
     #[inline(always)]
@@ -100,7 +100,7 @@ impl Semaphore {
     }
 
     pub fn try_acquire_nowait(&self) -> bool {
-        let Some(w) = self.pending.try_irqsave_lock() else {
+        let Some(w) = self.pending.try_lock() else {
             return false;
         };
         let old = self.counter.get();
@@ -116,7 +116,14 @@ impl Semaphore {
         M: InsertModeTrait,
     {
         debug_assert!(!irq::is_in_irq());
-        let mut w = self.pending.irqsave_lock();
+        let w = self.pending.lock();
+        self.acquire_notimeout_slow::<M>(w)
+    }
+
+    fn acquire_notimeout_slow<'a, M>(&'a self, mut w: SpinLockIrqGuard<'a, WaitQueue>) -> bool
+    where
+        M: InsertModeTrait,
+    {
         loop {
             let old = self.counter.get();
             #[cfg(debugging_scheduler)]
@@ -134,7 +141,7 @@ impl Semaphore {
                 return true;
             }
             with_iou!(|borrowed_wait_entry| {
-                let this_thread = scheduler::current_thread();
+                let this_thread = scheduler::current_thread_with(w.irq_guard());
                 let mut wait_entry = WaitEntry::new(this_thread.clone());
                 borrowed_wait_entry =
                     wait_queue::insert(w.deref_mut(), &mut wait_entry, M::MODE).unwrap();
@@ -146,11 +153,11 @@ impl Semaphore {
                     .replace_pending_blocker(Some(Arc::new(PendRef::Sema(self.arc_self()))));
                 let timeout = scheduler::suspend_me_for(Tick::MAX, Some(w));
                 debug_assert!(!timeout);
-                w = self.pending.irqsave_lock();
+                w = self.pending.lock();
                 borrowed_wait_entry = w.pop(borrowed_wait_entry).unwrap();
                 let _old = this_thread.replace_pending_blocker(None);
                 // ERESET injected by reset()/delete()? Bail out.
-                if this_thread.take_wait_error() != 0 {
+                if wait_entry.thread.take_wait_error() != 0 {
                     return false;
                 }
             });
@@ -162,7 +169,7 @@ impl Semaphore {
         M: InsertModeTrait,
     {
         debug_assert!(!irq::is_in_irq());
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         let mut start = Tick::now();
         loop {
             let old = self.counter.get();
@@ -185,7 +192,7 @@ impl Semaphore {
             }
             let timeout;
             with_iou!(|borrowed_wait_entry| {
-                let this_thread = scheduler::current_thread();
+                let this_thread = scheduler::current_thread_with(w.irq_guard());
                 let mut wait_entry = WaitEntry::new(this_thread.clone());
                 borrowed_wait_entry =
                     wait_queue::insert(w.deref_mut(), &mut wait_entry, M::MODE).unwrap();
@@ -194,11 +201,11 @@ impl Semaphore {
                 let _old = this_thread
                     .replace_pending_blocker(Some(Arc::new(PendRef::Sema(self.arc_self()))));
                 timeout = scheduler::suspend_me_for(ticks, Some(w));
-                w = self.pending.irqsave_lock();
+                w = self.pending.lock();
                 borrowed_wait_entry = w.pop(borrowed_wait_entry).unwrap();
                 let _old = this_thread.replace_pending_blocker(None);
                 // ERESET injected by reset()/delete()? Bail out.
-                if this_thread.take_wait_error() != 0 {
+                if wait_entry.thread.take_wait_error() != 0 {
                     return false;
                 }
             });
@@ -225,7 +232,7 @@ impl Semaphore {
 
     #[inline]
     pub fn release(&self) {
-        let w = self.pending.irqsave_lock();
+        let w = self.pending.lock();
         let old = self.counter.get();
         #[cfg(debugging_scheduler)]
         {
@@ -245,11 +252,10 @@ impl Semaphore {
 
     #[cold]
     #[inline(never)]
-    fn wake_waiter(w: SpinLockGuard<'_, WaitQueue>) {
+    fn wake_waiter(w: SpinLockIrqGuard<'_, WaitQueue>) {
         let mut woken = false;
         for next in w.iter() {
-            let t = next.thread.clone();
-            if scheduler::queue_ready_thread(thread::SUSPENDED, t).is_ok() {
+            if scheduler::wake_suspended_thread_with(&next.thread, w.irq_guard()).is_ok() {
                 woken = true;
                 break;
             }
@@ -271,7 +277,7 @@ impl Semaphore {
     }
 
     pub fn reset(&self) -> usize {
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         self.counter.set(0);
         // reset() does NOT yield (unlike delete()) — asymmetry is intentional.
         let woken = wait_queue::wake_up_all_with_error(w.deref_mut(), code::ERESET.to_errno());
@@ -282,7 +288,7 @@ impl Semaphore {
     /// Wake all waiters with ERESET and yield. Call before dropping the Arc;
     /// unlike `reset()`, yields so woken waiters run before return.
     pub fn delete(&self) {
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         self.counter.set(0);
         let _woken = wait_queue::wake_up_all_with_error(w.deref_mut(), code::ERESET.to_errno());
         drop(w);
@@ -618,7 +624,7 @@ mod tests {
 
         // Make sure two workers consumed the initial permits and the other
         // two are suspended in the semaphore wait queue.
-        while semaphore.pending.irqsave_lock().iter().count() != 2 {
+        while semaphore.pending.lock().iter().count() != 2 {
             scheduler::yield_me();
         }
 
