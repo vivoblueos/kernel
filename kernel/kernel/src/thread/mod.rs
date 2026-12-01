@@ -606,7 +606,7 @@ impl Thread {
         if let Some(p) = th.pending_blocker() {
             match &*p {
                 PendRef::Mutex(m) => Self::detach_wait_entry(&mut m.waitqueue_guard(), th),
-                PendRef::Sema(s) => Self::detach_wait_entry(&mut s.wait_queue(), th),
+                PendRef::Sema(s) => s.with_wait_queue(|queue| Self::detach_wait_entry(queue, th)),
                 #[cfg(event_flags)]
                 PendRef::Event(e) => Self::detach_wait_entry(&mut e.wait_queue(), th),
                 PendRef::Mq { mq, dir } => {
