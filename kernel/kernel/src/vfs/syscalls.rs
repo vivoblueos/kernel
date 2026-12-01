@@ -62,14 +62,14 @@ macro_rules! current_fd {
             Some(p) => p,
             None => return $err,
         };
-        let $guard = _fd_proc.fd_manager().irqsave_lock();
+        let $guard = _fd_proc.fd_manager().lock();
     };
     (mut $guard:ident, err: $err:expr_2021) => {
         let _fd_proc = match crate::process::current_process() {
             Some(p) => p,
             None => return $err,
         };
-        let mut $guard = _fd_proc.fd_manager().irqsave_lock();
+        let mut $guard = _fd_proc.fd_manager().lock();
     };
 }
 pub(crate) use current_fd;
