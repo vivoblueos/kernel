@@ -26,7 +26,7 @@ use crate::{
         mqueue::MessageQueue,
         mutex::{MutexList, MutexListIterator},
         semaphore::Semaphore,
-        ISpinLock, Mutex, SpinLock, SpinLockGuard, SpinLockWriteGuard,
+        ISpinLock, Mutex, RwSpinLockGuard, SpinLockIrq, SpinLockIrqGuard,
     },
     thread::builder::GlobalQueue,
     time::Tick,
@@ -337,7 +337,7 @@ pub struct Thread {
     // - Iterate over acquired mutexes
     // - Lock mutex's spinlock
     // - Check mutex's pending queue
-    acquired_mutexes: SpinLock<MutexList>,
+    acquired_mutexes: SpinLockIrq<MutexList>,
     signal_context: Option<Box<SignalContext>>,
     // A weak reference to the process this thread belongs to. Kernel/system
     // threads that are not owned by any process carry a dangling `Weak`
@@ -402,7 +402,7 @@ impl Thread {
 
     // FIXME: rustc miscompiles it if not inlined.
     #[inline]
-    pub fn lock(&self) -> SpinLockGuard<'_, Self> {
+    pub fn lock(&self) -> RwSpinLockGuard<'_, Self> {
         self.lock.irqsave_lock()
     }
 
@@ -541,25 +541,25 @@ impl Thread {
 
     #[inline]
     pub fn add_acquired_mutex(&self, mu: Arc<Mutex>) -> bool {
-        self.acquired_mutexes.irqsave_write().push_back(mu)
+        self.acquired_mutexes.lock().push_back(mu)
     }
 
     #[inline]
     pub fn remove_acquired_mutex(&self, mu: &Arc<Mutex>) -> bool {
         self.acquired_mutexes
-            .irqsave_write()
+            .lock()
             .remove_if(|e| core::ptr::eq(Arc::as_ptr(mu), e))
             .is_some()
     }
 
     #[inline]
     pub fn has_acquired_mutex(&self) -> bool {
-        !self.acquired_mutexes.irqsave_read().is_empty()
+        !self.acquired_mutexes.lock().is_empty()
     }
 
     #[inline]
-    pub fn acquired_mutexes_mut(&self) -> SpinLockWriteGuard<'_, MutexList> {
-        self.acquired_mutexes.irqsave_write()
+    pub fn acquired_mutexes_mut(&self) -> SpinLockIrqGuard<'_, MutexList> {
+        self.acquired_mutexes.lock()
     }
 
     #[inline]
@@ -650,7 +650,7 @@ impl Thread {
             event_flags_mask: 0,
             alien_ptr: None,
             pending_blocker: ArcCas::new(None),
-            acquired_mutexes: SpinLock::new(MutexList::new()),
+            acquired_mutexes: SpinLockIrq::new(MutexList::new()),
             signal_context: None,
             #[cfg(enable_process)]
             process: Weak::new(),
@@ -820,7 +820,7 @@ impl Thread {
         // TODO: Stack sanity check.
         let maybe_sp = self.stack.top() as usize
             - (core::mem::size_of::<arch::Context>() + core::mem::align_of::<arch::Context>());
-        self.acquired_mutexes.irqsave_write().init();
+        self.acquired_mutexes.lock().init();
 
         let region = Region {
             base: maybe_sp,
