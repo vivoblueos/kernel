@@ -15,7 +15,7 @@
 //! Ordinary Rust main linked with the production initial-stack CRT and librs.
 extern crate librs;
 
-use blueos_header::startup::auxv;
+use blueos_header::{startup::auxv, thread::DEFAULT_STACK_SIZE};
 use std::{
     cell::RefCell,
     ffi::{c_char, c_int, CStr},
@@ -67,7 +67,8 @@ fn main() -> ExitCode {
     assert_eq!(std::env::var("MODE").unwrap(), "rust-std");
     let answer = thread::Builder::new()
         .name("elf-worker".into())
-        .stack_size(64 * 1024)
+        // Match the default stack size used by librs pthreads.
+        .stack_size(DEFAULT_STACK_SIZE)
         .spawn(|| {
             LOCAL.with(|slot| *slot.borrow_mut() = Some(ThreadLocal));
             let mut values = Vec::new();

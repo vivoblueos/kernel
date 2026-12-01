@@ -14,6 +14,7 @@
 
 use alloc::{boxed::Box, sync::Arc};
 use blueos::{
+    config::DEFAULT_STACK_SIZE,
     loader::{
         Application, ApplicationExit, ApplicationState, StartupArguments, StartupError,
         StartupStorage,
@@ -59,7 +60,7 @@ fn prepare(
 
 #[test]
 fn test_startup_standard_stack_round_trip() {
-    let storage = prepare(16 * 1024, 4096).unwrap();
+    let storage = prepare(DEFAULT_STACK_SIZE, 4096).unwrap();
     let sp = storage.initial_sp();
     let storage = Box::new(storage);
     assert_eq!(storage.initial_sp(), sp);
@@ -149,18 +150,18 @@ fn test_startup_rejects_insufficient_stack_and_invalid_page_size() {
         Err(StartupError::StackTooSmall)
     ));
     assert!(matches!(
-        prepare(16 * 1024, 0),
+        prepare(DEFAULT_STACK_SIZE, 0),
         Err(StartupError::InvalidPageSize)
     ));
     assert!(matches!(
-        prepare(16 * 1024, 3),
+        prepare(DEFAULT_STACK_SIZE, 3),
         Err(StartupError::InvalidPageSize)
     ));
 }
 
 #[test]
 fn test_startup_enters_independent_elf_in_rtos_thread() {
-    let storage = prepare(16 * 1024, 4096).unwrap();
+    let storage = prepare(DEFAULT_STACK_SIZE, 4096).unwrap();
     // argv[1] is writable application argument storage. Keep the ThreadNode
     // alive after retirement so its original stack allocation stays mapped.
     let result = storage.initial_words()[2] as *const c_char;
@@ -226,7 +227,7 @@ fn check_runtime(mode: &CStr) {
     // The loader validates plans but libc executes them exactly once.
     let storage = StartupStorage::new(
         image,
-        Stack::from_size(32 * 1024).unwrap(),
+        Stack::from_size(DEFAULT_STACK_SIZE).unwrap(),
         StartupArguments {
             argv: &[mode, c"...............................", c""],
             envp: &[c"MODE=test"],
@@ -301,7 +302,7 @@ fn test_static_pie_crt_runs_rust_std_main_and_thread() {
     let image = blueos::loader::load_image(super::runner::FileReader::open(path).unwrap()).unwrap();
     let storage = StartupStorage::new(
         image,
-        Stack::from_size(64 * 1024).unwrap(),
+        Stack::from_size(DEFAULT_STACK_SIZE).unwrap(),
         StartupArguments {
             argv: &[c"rust-std-probe", c"..............................."],
             envp: &[c"MODE=rust-std"],
