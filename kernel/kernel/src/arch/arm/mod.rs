@@ -581,11 +581,11 @@ pub unsafe extern "C" fn enable_local_irq() {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub extern "C" fn disable_local_irq() {
     unsafe {
         core::arch::asm!(
-            "msr basepri, {}",
+            "msr basepri_max, {}",
             "isb",
             in(reg) DISABLE_LOCAL_IRQ_BASEPRI,
             options(nostack),
@@ -613,7 +613,7 @@ pub extern "C" fn disable_local_irq_save() -> usize {
             concat!(
                 "
                 mrs {old}, basepri
-                msr basepri, {val}
+                msr basepri_max, {val}
                 isb
                 ",
             ),
