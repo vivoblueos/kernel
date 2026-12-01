@@ -312,15 +312,13 @@ mod tests {
         (ts.tv_sec as i128) * (NANOSECONDS_PER_SECOND as i128) + (ts.tv_nsec as i128)
     }
 
-    fn assert_ts_close(actual: &timespec, expected: &timespec, tolerance_ns: i128) {
-        let delta = ts_to_ns(actual) - ts_to_ns(expected);
-        let delta = if delta < 0 { -delta } else { delta };
-        assert!(
-            delta <= tolerance_ns,
-            "timespec mismatch: delta_ns={} tol_ns={}",
-            delta,
-            tolerance_ns
-        );
+    fn read_clock(clock_id: clockid_t) -> timespec {
+        let mut ts = timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        assert_eq!(unsafe { clock_gettime(clock_id, &mut ts) }, 0);
+        ts
     }
 
     fn assert_elapsed_at_least(before: &timespec, after: &timespec, min_ns: i128) {
@@ -339,20 +337,27 @@ mod tests {
             tv_sec: 1_700_000_000,
             tv_nsec: 123_456_789,
         };
-        unsafe {
-            assert_eq!(clock_settime(CLOCK_REALTIME, &epoch as *const timespec), 0);
+        let start = read_clock(CLOCK_MONOTONIC);
+        assert_eq!(unsafe { clock_settime(CLOCK_REALTIME, &epoch) }, 0);
+        let got = read_clock(CLOCK_REALTIME);
+        let end = read_clock(CLOCK_MONOTONIC);
 
-            let mut got = timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            assert_eq!(clock_gettime(CLOCK_REALTIME, &mut got as *mut timespec), 0);
-            // tick based approximation +/- 1 ticks
-            assert_ts_close(&got, &epoch, 20_000_000); // 20ms
-            let sec = time(core::ptr::null_mut());
-            assert!(sec >= epoch.tv_sec);
-            assert!(sec <= epoch.tv_sec + 1);
-        }
+        // The monotonic interval encloses both setting and reading CLOCK_REALTIME.
+        let elapsed_ns = ts_to_ns(&end) - ts_to_ns(&start);
+        let delta_ns = ts_to_ns(&got) - ts_to_ns(&epoch);
+        assert!(
+            (0..=elapsed_ns).contains(&delta_ns),
+            "realtime advanced by {delta_ns} ns within a {elapsed_ns} ns interval"
+        );
+
+        let sec = unsafe { time(core::ptr::null_mut()) };
+        let after = read_clock(CLOCK_REALTIME);
+        assert!(
+            (got.tv_sec..=after.tv_sec).contains(&sec),
+            "time() returned {sec}, expected {}..={}",
+            got.tv_sec,
+            after.tv_sec
+        );
     }
 
     #[test]
