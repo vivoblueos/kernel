@@ -20,6 +20,7 @@ use crate::{
     boot::_start,
     scheduler,
     support::{sideeffect, Region, RegionalObjectBuilder},
+    sync::local_context,
     syscalls::{dispatch_syscall, Context as ScContext},
 };
 pub(crate) use hardfault::handle_hardfault;
@@ -456,8 +457,11 @@ pub extern "C" fn bk_debug_syscall(ctx: &Context) -> usize {
 }
 
 extern "C" fn handle_syscall(ctx: &Context) -> usize {
+    local_context::assert_can_switch();
     if ctx.r7 == NR_DEBUG_SYSCALL {
-        return bk_debug_syscall(ctx);
+        let sp = bk_debug_syscall(ctx);
+        local_context::assert_irqs_can_enable();
+        return sp;
     }
     if ctx.r7 == NR_SWITCH {
         return handle_svc_switch(ctx);
