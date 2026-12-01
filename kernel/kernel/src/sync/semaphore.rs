@@ -111,15 +111,25 @@ impl Semaphore {
         true
     }
 
+    #[inline(always)]
     pub fn acquire_notimeout<M>(&self) -> bool
     where
         M: InsertModeTrait,
     {
         debug_assert!(!irq::is_in_irq());
         let w = self.pending.lock();
+        let old = self.counter.get();
+        if old != 0 {
+            self.counter.set(old - 1);
+            return true;
+        }
         self.acquire_notimeout_slow::<M>(w)
     }
 
+    // Keep wait-entry/timer setup out of the uncontended path's stack frame.
+    // The existing payload borrow and IRQ lease are passed in, never reacquired.
+    #[cold]
+    #[inline(never)]
     fn acquire_notimeout_slow<'a, M>(&'a self, mut w: SpinLockIrqGuard<'a, WaitQueue>) -> bool
     where
         M: InsertModeTrait,
