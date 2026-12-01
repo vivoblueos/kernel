@@ -18,7 +18,7 @@ use crate::{
     arch::{self, Context},
     signal,
     support::DisableInterruptGuard,
-    sync::SpinLockGuard,
+    sync::{local_context, SpinLockGuard},
     thread,
     thread::{Entry, GlobalQueueVisitor, Thread, ThreadNode},
     time,
@@ -301,6 +301,9 @@ fn cleanup_retired_thread(old: &mut ThreadNode) {
 
 // It's usually used in cortex-m's pendsv handler.
 pub(crate) extern "C" fn relinquish_me_and_return_next_sp(old_sp: usize) -> usize {
+    if local_context::defer_if_held() {
+        return old_sp;
+    }
     debug_assert_eq!(old_sp % core::mem::align_of::<Context>(), 0);
     debug_assert!(!arch::local_irq_enabled());
     debug_assert!(!crate::irq::is_in_irq());
@@ -323,6 +326,7 @@ pub(crate) extern "C" fn relinquish_me_and_return_next_sp(old_sp: usize) -> usiz
 }
 
 pub fn retire_me() -> ! {
+    local_context::assert_can_switch();
     let retiring = current_thread();
     #[cfg(procfs)]
     {
@@ -384,6 +388,7 @@ fn inner_yield(next: ThreadNode) {
 }
 
 pub fn yield_me() {
+    local_context::assert_can_switch();
     // We don't allow thread yielding with irq disabled.
     // The scheduler assumes every thread should be resumed with local
     // irq enabled.
@@ -396,6 +401,7 @@ pub fn yield_me() {
 }
 
 pub fn relinquish_me() {
+    local_context::assert_can_switch();
     debug_assert!(arch::local_irq_enabled());
     let old = current_thread_ref();
     let Some(next) = next_preferred_thread(old.priority(), PreferMode::SameOrHigher) else {
@@ -471,7 +477,7 @@ pub fn yield_me_now_or_later() {
     if unlikely(!is_schedule_ready()) {
         return;
     }
-    if current_thread_ref().preempt_count() != 0 {
+    if local_context::defer_if_held() || current_thread_ref().preempt_count() != 0 {
         return;
     }
     // Skip the pendsv round-trip only when no same-or-higher-priority thread is
@@ -529,6 +535,7 @@ pub fn wait_and_then_start_schedule() {
 // Entry of system idle threads.
 pub extern "C" fn schedule() -> ! {
     READY_CORES.fetch_add(1, Ordering::Relaxed);
+    local_context::assert_can_switch();
     unsafe { arch::enable_local_irq() };
     debug_assert!(arch::local_irq_enabled());
     loop {
