@@ -87,6 +87,8 @@ fn init_pin_states<P: blueos_hal::pinctrl::AlterFuncPin>(pin_states: &[&P]) {
 }
 
 extern "C" fn init() {
+    #[cfg(target_arch = "aarch64")]
+    crate::sync::local_context::init_el1_cpu_state();
     boards::init();
     #[cfg(not(paging))]
     init_heap();
