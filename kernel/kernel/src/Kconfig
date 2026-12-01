@@ -21,6 +21,18 @@ config USE_KERNEL_BOOT
     default y
     bool "Use kernel default boot"
 
+config ENABLE_PROCESS
+    bool "Enable process support"
+    default y if PAGING
+    default n
+    help
+      Give each built-in application a process and, when VFS is enabled,
+      its own file descriptor table. Disable to run applications as threads
+      with one shared file descriptor table.
+
+config USER_MODE
+    def_bool ENABLE_PROCESS && AARCH64 && PAGING
+
 config ENABLE_SYSCALL
     default y
     bool "Enable support for syscall"

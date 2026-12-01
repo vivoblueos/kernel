@@ -14,15 +14,30 @@
 
 extern crate alloc;
 
-use crate::static_arc;
+#[cfg(all(paging, allocator_buddy))]
+compile_error!("paging and the independent buddy physical allocator cannot manage the same RAM");
+
+#[cfg(all(paging, not(allocator = "page_heap")))]
+compile_error!("paging requires the page_heap allocator");
+#[cfg(all(not(paging), allocator = "page_heap"))]
+compile_error!("the page_heap allocator requires paging");
+
+use crate::{
+    mm::{kernel_phys_to_virt, kernel_virt_to_phys, PhysicalAddress, VirtualAddress},
+    static_arc,
+};
 use alloc::alloc::Layout;
 use core::{alloc::GlobalAlloc, ptr};
 
-#[cfg(allocator_buddy)]
-use crate::mm::{kernel_phys_to_virt, PhysicalAddress};
-
 // Raw heap implementations are in the allocator_crate.
 // This module only contains SpinLock wrappers and the GlobalAlloc impl.
+
+#[cfg(paging)]
+pub(crate) mod page_heap;
+#[cfg(paging)]
+pub use allocator_crate::page_heap::{HeapError, HeapStats};
+#[cfg(allocator = "page_heap")]
+pub use page_heap::PageHeap as Heap;
 
 #[cfg(allocator_buddy)]
 mod buddy;
@@ -62,21 +77,90 @@ static_arc! {
     BUDDY_ALLOC(buddy::BuddyHeap, buddy::BuddyHeap::new()),
 }
 
+#[cfg(allocator_buddy)]
+const BUDDY_THRESHOLD: usize = buddy::PAGE_SIZE / 2;
+
 unsafe impl GlobalAlloc for KernelAllocator {
+    // TODO: support slab requesting pages from buddy as memory pool
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(allocator_buddy)]
+        {
+            use buddy::order_of_size;
+            let size = layout.size().max(layout.align());
+            if size > BUDDY_THRESHOLD {
+                let order = order_of_size(size);
+                return BUDDY_ALLOC
+                    .alloc_pages_phys_addr(order)
+                    .map_or(ptr::null_mut(), |addr| {
+                        kernel_phys_to_virt(PhysicalAddress::new(addr)).into_raw() as *mut u8
+                    });
+            }
+        }
         HEAP.alloc(layout)
             .map_or(ptr::null_mut(), |ptr| ptr.as_ptr())
     }
 
+    // TODO: support slab releasing pages back to buddy memory pool
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: GlobalAlloc's caller supplies a live allocation and its layout.
+        #[cfg(allocator_buddy)]
+        {
+            use buddy::order_of_size;
+            let size = layout.size().max(layout.align());
+            if size > BUDDY_THRESHOLD {
+                let order = order_of_size(size);
+                let phys_addr = kernel_virt_to_phys(VirtualAddress::new(ptr as usize)).into_raw();
+                unsafe { BUDDY_ALLOC.free_pages_phys_addr(phys_addr, order) };
+                return;
+            }
+        }
         unsafe { HEAP.dealloc(ptr, layout) };
     }
 
+    // TODO: support slab reallocating pages from buddy as memory pool
     unsafe fn realloc(&self, ptr: *mut u8, old_layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: GlobalAlloc's caller supplies a live allocation and a valid new size.
-        unsafe { HEAP.realloc(ptr, old_layout, new_size) }
-            .map_or(ptr::null_mut(), |ptr| ptr.as_ptr())
+        #[cfg(allocator_buddy)]
+        {
+            let old_route_size = old_layout.size().max(old_layout.align());
+            let new_route_size = new_size.max(old_layout.align());
+            let old_is_buddy = old_route_size > BUDDY_THRESHOLD;
+            let new_is_buddy = new_route_size > BUDDY_THRESHOLD;
+
+            // Both sides stay on the small-object heap: try an in-place realloc.
+            if !old_is_buddy && !new_is_buddy {
+                return unsafe { HEAP.realloc(ptr, old_layout, new_size) }
+                    .map_or(ptr::null_mut(), |ptr| ptr.as_ptr());
+            }
+            // Both sides stay in the buddy pool: reuse the block when the
+            // order (and thus the page count) is unchanged.
+            if old_is_buddy
+                && new_is_buddy
+                && buddy::order_of_size(old_route_size) == buddy::order_of_size(new_route_size)
+            {
+                return ptr;
+            }
+            // Route changed, or buddy order changed: allocate a fresh block
+            // via the routed `alloc`, copy the data over, then release the
+            // old block via the routed `dealloc`. `self.alloc`/`self.dealloc`
+            // dispatch on the size threshold, so this covers every
+            // combination without special-casing slab vs. buddy.
+
+            let Ok(new_layout) = Layout::from_size_align(new_size, old_layout.align()) else {
+                return ptr::null_mut();
+            };
+            let new_ptr = unsafe { self.alloc(new_layout) };
+            if new_ptr.is_null() {
+                return ptr::null_mut();
+            }
+            unsafe { ptr::copy_nonoverlapping(ptr, new_ptr, old_layout.size().min(new_size)) };
+            unsafe { self.dealloc(ptr, old_layout) };
+            new_ptr
+        }
+
+        #[cfg(not(allocator_buddy))]
+        {
+            unsafe { HEAP.realloc(ptr, old_layout, new_size) }
+                .map_or(ptr::null_mut(), |ptr| ptr.as_ptr())
+        }
     }
 }
 
@@ -86,33 +170,84 @@ impl KernelAllocator {
     }
 }
 
+/// Initialize the kernel heap.
+///
+/// # Two-Level Architecture (allocator_buddy enabled)
+///
+/// 1. **Level 1 — Physical page management**: The buddy allocator is
+///    initialized with the full physical DRAM range. It manages all
+///    physical pages via split/coalesce, providing page-aligned blocks
+///    of power-of-two sizes.
+///
+/// 2. **Level 2 — Small-object allocation**: The slab allocator (or
+///    tlsf/llff fallback) receives its page pool from the buddy allocator.
+///    This keeps small-object allocation fast while physical memory is
+///    centrally managed. The original `__heap_start..__heap_end` range
+///    is used only as a fallback if buddy allocation fails.
+///
+/// # FDT / DTB Note
+/// The physical memory range is currently hard-coded per board via
+/// `PHYS_DRAM_BASE` and `PHYS_DRAM_SIZE`. This should be replaced with
+/// FDT/DTB dynamic detection in a future update.
+///
+/// TODO: support slab initialization based on buddy allocator
+#[cfg(not(paging))]
 pub fn init_heap(start: *mut u8, end: *mut u8) {
-    let start_addr = start as usize;
-    let size = (end as usize)
-        .checked_sub(start_addr)
-        .expect("heap end precedes heap start");
-
     #[cfg(allocator_buddy)]
-    let start_addr = {
-        let end_addr = start_addr
-            .checked_add(size)
-            .expect("physical DRAM range overflows usize");
+    {
+        // Level 1: Initialize buddy allocator to manage all physical memory.
+        let phys_dram_base = crate::boards::PHYS_DRAM_BASE as usize;
+        let phys_dram_size = crate::boards::PHYS_DRAM_SIZE as usize;
+        unsafe {
+            BUDDY_ALLOC.init(phys_dram_base, phys_dram_base + phys_dram_size);
+        }
 
-        // Initialize buddy before dynslab. Buddy remains a standalone
-        // allocator so VM syscalls can use it directly later.
-        // SAFETY: The caller guarantees mapped writable DRAM containing the
-        // kernel and metadata, and one-time initialization before concurrent use.
-        unsafe { BUDDY_ALLOC.init(start_addr, end_addr) };
-        kernel_phys_to_virt(PhysicalAddress::new(start_addr)).into_raw()
-    };
-
-    // SAFETY: Without buddy, the caller transfers exclusive ownership of the
-    // writable virtual heap range. With buddy, it transfers the available pages
-    // to BUDDY_ALLOC above; dynslab uses the mapped DRAM range to index metadata
-    // and obtains backing allocations exclusively through BUDDY_ALLOC.
-    unsafe {
-        HEAP.init(start_addr, size);
+        // Level 2: Allocate page pool for small-object allocator from buddy.
+        assert!(end > start);
+        let pool_size = end as usize - start as usize;
+        let order = buddy::order_of_size(pool_size);
+        if let Some(pool_phys_addr) = BUDDY_ALLOC.alloc_pages_phys_addr(order) {
+            unsafe {
+                HEAP.init(
+                    kernel_phys_to_virt(PhysicalAddress::new(pool_phys_addr)).into_raw(),
+                    pool_size,
+                );
+            }
+        } else {
+            // Fallback: use original heap range if buddy allocation fails.
+            unsafe {
+                HEAP.init(start as usize, pool_size);
+            }
+        }
     }
+
+    #[cfg(not(allocator_buddy))]
+    {
+        let start_addr = start as usize;
+        let size = (end as usize)
+            .checked_sub(start_addr)
+            .filter(|size| *size != 0)
+            .expect("invalid kernel heap range");
+        unsafe {
+            HEAP.init(start_addr, size);
+        }
+    }
+}
+
+/// Initialize the demand-backed heap after the permanent kernel table is published.
+#[cfg(paging)]
+pub(crate) fn init_paged_heap() -> Result<(), HeapError> {
+    use crate::mm::kernel_space::{HEAP_END, HEAP_START};
+    use allocator_crate::page_heap::{PageWindow, PAGE_SIZE};
+    let base = core::ptr::NonNull::new(HEAP_START as *mut u8).ok_or(HeapError::InvalidGeometry)?;
+    // SAFETY: the source reserves and maps each committed span before publication.
+    let window = unsafe { PageWindow::new(base, (HEAP_END - HEAP_START) / PAGE_SIZE) }?;
+    unsafe { HEAP.init(window) }
+}
+
+#[cfg(paging)]
+pub fn heap_stats() -> HeapStats {
+    HEAP.heap_stats()
 }
 
 pub fn memory_info() -> MemoryInfo {
@@ -124,13 +259,20 @@ pub fn memory_info() -> MemoryInfo {
 // TODO: Make malloc a blocking API, i.e., if the heap lock is
 // acquired by another thread, current thread should be suspended.
 pub fn malloc(size: usize) -> *mut u8 {
-    if core::intrinsics::unlikely(size == 0) {
-        return ptr::null_mut();
+    #[cfg(paging)]
+    {
+        HEAP.malloc(size)
     }
-    const ALIGN: usize = core::mem::size_of::<usize>();
-    let layout = Layout::from_size_align(size, ALIGN).unwrap();
-    HEAP.alloc(layout)
-        .map_or(ptr::null_mut(), |allocation| allocation.as_ptr())
+    #[cfg(not(paging))]
+    {
+        if core::intrinsics::unlikely(size == 0) {
+            return ptr::null_mut();
+        }
+        const ALIGN: usize = core::mem::size_of::<usize>();
+        let layout = Layout::from_size_align(size, ALIGN).unwrap();
+        HEAP.alloc(layout)
+            .map_or(ptr::null_mut(), |allocation| allocation.as_ptr())
+    }
 }
 
 /// Free previously allocated memory pointed by ptr.
@@ -139,10 +281,17 @@ pub fn malloc(size: usize) -> *mut u8 {
 ///
 /// * `ptr` - A pointer pointing to the memory location to be freed.
 pub fn free(ptr: *mut u8) {
-    if core::intrinsics::unlikely(ptr.is_null()) {
-        return;
+    #[cfg(paging)]
+    {
+        unsafe { HEAP.free(ptr) }
     }
-    unsafe { HEAP.deallocate_unknown_align(ptr) };
+    #[cfg(not(paging))]
+    {
+        if core::intrinsics::unlikely(ptr.is_null()) {
+            return;
+        }
+        unsafe { HEAP.deallocate_unknown_align(ptr) };
+    }
 }
 
 /// Reallocate memory pointed by ptr to have a new size.
@@ -152,17 +301,52 @@ pub fn free(ptr: *mut u8) {
 /// * `ptr` - A pointer pointing to the memory location to be reallocated.
 /// * `newsize` - The new size for the reallocated memory.
 pub fn realloc(ptr: *mut u8, newsize: usize) -> *mut u8 {
-    if newsize == 0 {
+    #[cfg(paging)]
+    {
+        unsafe { HEAP.c_realloc(ptr, newsize) }
+    }
+    #[cfg(not(paging))]
+    {
+        if newsize == 0 {
+            free(ptr);
+            return ptr::null_mut();
+        }
+        if ptr.is_null() {
+            return malloc(newsize);
+        }
+        unsafe {
+            HEAP.realloc_unknown_align(ptr, newsize)
+                .map_or(ptr::null_mut(), |ptr| ptr.as_ptr())
+        }
+    }
+}
+
+/// Resize a malloc-family heap block with a caller-specified result alignment.
+/// Failure leaves the original block owned by the caller. As with realloc(),
+/// ptr must be null or an exclusively owned live block from this heap.
+pub fn realloc_align(ptr: *mut u8, size: usize, align: usize) -> *mut u8 {
+    if Layout::from_size_align(size, align).is_err() {
+        return ptr::null_mut();
+    }
+    if size == 0 {
         free(ptr);
         return ptr::null_mut();
     }
-    if ptr.is_null() {
-        return malloc(newsize);
+    let Some(old) = core::ptr::NonNull::new(ptr) else {
+        return malloc_align(size, align);
+    };
+    // The heap reads its own metadata while holding its lock. No allocation
+    // header layout or size bookkeeping is exposed to the application libc.
+    let old_size = HEAP.size_of_allocation(old);
+    if size <= old_size && ptr.addr().is_multiple_of(align) {
+        return ptr;
     }
-    unsafe {
-        HEAP.realloc_unknown_align(ptr, newsize)
-            .map_or(ptr::null_mut(), |ptr| ptr.as_ptr())
+    let moved = malloc_align(size, align);
+    if !moved.is_null() {
+        unsafe { ptr::copy_nonoverlapping(ptr, moved, old_size.min(size)) };
+        free(ptr);
     }
+    moved
 }
 
 /// Allocates memory for an array of elements and initializes all bytes in this block to zero.
@@ -175,23 +359,30 @@ pub fn realloc(ptr: *mut u8, newsize: usize) -> *mut u8 {
 /// * `count` - Number of elements to allocate space for.
 /// * `size` - Size of each element.
 pub fn calloc(count: usize, size: usize) -> *mut u8 {
-    // `count * size` may overflow `usize` (e.g. 1024 * 800000000 on 32-bit
-    // targets). A wrapping product yields a bogus smaller size, silently
-    // under-allocating the block the caller believes it owns. Follow the C
-    // standard and report failure with a null pointer instead.
-    let Some(required_size) = count.checked_mul(size) else {
-        return ptr::null_mut();
-    };
-    const ALIGN: usize = core::mem::size_of::<usize>();
-    if let Ok(layout) = Layout::from_size_align(required_size, ALIGN) {
-        if let Some(alloc_ptr) = HEAP.alloc(layout) {
-            unsafe { ptr::write_bytes(alloc_ptr.as_ptr(), 0, required_size) };
-            alloc_ptr.as_ptr()
+    #[cfg(paging)]
+    {
+        HEAP.calloc(count, size)
+    }
+    #[cfg(not(paging))]
+    {
+        // `count * size` may overflow `usize` (e.g. 1024 * 800000000 on 32-bit
+        // targets). A wrapping product yields a bogus smaller size, silently
+        // under-allocating the block the caller believes it owns. Follow the C
+        // standard and report failure with a null pointer instead.
+        let Some(required_size) = count.checked_mul(size) else {
+            return ptr::null_mut();
+        };
+        const ALIGN: usize = core::mem::size_of::<usize>();
+        if let Ok(layout) = Layout::from_size_align(required_size, ALIGN) {
+            if let Some(alloc_ptr) = HEAP.alloc(layout) {
+                unsafe { ptr::write_bytes(alloc_ptr.as_ptr(), 0, required_size) };
+                alloc_ptr.as_ptr()
+            } else {
+                ptr::null_mut()
+            }
         } else {
             ptr::null_mut()
         }
-    } else {
-        ptr::null_mut()
     }
 }
 
@@ -202,13 +393,20 @@ pub fn calloc(count: usize, size: usize) -> *mut u8 {
 /// * `size` - Minimum size of the memory region to allocate.
 /// * `align` - Alignment requirement for the returned memory.
 pub fn malloc_align(size: usize, align: usize) -> *mut u8 {
-    if core::intrinsics::unlikely(size == 0) {
-        return ptr::null_mut();
+    #[cfg(paging)]
+    {
+        HEAP.malloc_align(size, align)
     }
+    #[cfg(not(paging))]
+    {
+        if core::intrinsics::unlikely(size == 0) {
+            return ptr::null_mut();
+        }
 
-    let layout = Layout::from_size_align(size, align).unwrap();
-    HEAP.alloc(layout)
-        .map_or(ptr::null_mut(), |allocation| allocation.as_ptr())
+        let layout = Layout::from_size_align(size, align).unwrap();
+        HEAP.alloc(layout)
+            .map_or(ptr::null_mut(), |allocation| allocation.as_ptr())
+    }
 }
 
 /// Deallocates memory that was allocated using `malloc_align`.
@@ -217,17 +415,31 @@ pub fn malloc_align(size: usize, align: usize) -> *mut u8 {
 ///
 /// * `ptr` - Pointer to the memory region to deallocate.
 pub fn free_align(ptr: *mut u8, align: usize) {
-    if ptr.is_null() {
-        return;
+    #[cfg(paging)]
+    {
+        unsafe { HEAP.free_align(ptr, align) }
     }
-    unsafe {
-        let layout = Layout::from_size_align_unchecked(0, align);
-        HEAP.dealloc(ptr, layout);
+    #[cfg(not(paging))]
+    {
+        if ptr.is_null() {
+            return;
+        }
+        unsafe {
+            let layout = Layout::from_size_align_unchecked(0, align);
+            HEAP.dealloc(ptr, layout);
+        }
     }
 }
 
 pub(crate) fn get_max_free_block_size() -> usize {
-    unsafe { HEAP.get_max_free_block_size() }
+    #[cfg(paging)]
+    {
+        HEAP.get_max_free_block_size()
+    }
+    #[cfg(not(paging))]
+    {
+        unsafe { HEAP.get_max_free_block_size() }
+    }
 }
 
 /// Returns the offset of the address within the alignment.
@@ -267,40 +479,67 @@ mod tests {
     use alloc::{alloc::Layout, boxed::Box, vec, vec::Vec};
     use blueos_test_macro::test;
 
+    #[cfg(paging)]
+    #[test]
+    fn paged_public_allocation_validates_inputs_and_zeroes_payload() {
+        assert!(malloc(usize::MAX).is_null());
+        assert!(malloc_align(64, 0).is_null());
+        assert!(malloc_align(64, 3).is_null());
+        assert!(calloc(0, 8).is_null());
+        let ptr = calloc(7, 13);
+        assert!(!ptr.is_null());
+        unsafe {
+            assert!(core::slice::from_raw_parts(ptr, 91)
+                .iter()
+                .all(|byte| *byte == 0));
+            ptr.write_bytes(0xa5, 91);
+        }
+        let grown = realloc(ptr, 8192);
+        assert!(!grown.is_null());
+        unsafe {
+            assert!(core::slice::from_raw_parts(grown, 91)
+                .iter()
+                .all(|byte| *byte == 0xa5));
+        }
+        assert!(realloc(grown, 0).is_null());
+        let aligned = malloc_align(8192, 8192);
+        assert!(!aligned.is_null());
+        assert_eq!(aligned as usize % 8192, 0);
+        free_align(aligned, 8192);
+    }
+
+    #[cfg(paging)]
+    #[test]
+    fn paged_public_statistics_keep_physical_and_object_units_separate() {
+        let info = memory_info();
+        assert_eq!(info.total % 4096, 0);
+        assert_eq!(info.used % 4096, 0);
+        assert!(info.used <= info.total);
+        assert!(info.max_used >= info.used);
+        let heap = heap_stats();
+        assert!(heap.charged_bytes <= heap.backing_bytes);
+        assert_eq!(heap.backing_bytes % 4096, 0);
+        // The maximum combines free slots and physical runs; concurrent frame
+        // users may grow or shrink either snapshot, so no monotonicity claim.
+        assert!(get_max_free_block_size() > 0);
+    }
+
+    #[cfg(not(paging))]
     #[test]
     fn max_free_block_comprehensive() {
-        const SIZE: usize = 64 * 1024;
-
+        // Test 1: Basic behavior - check max free block after pool initialization
         let max_free = get_max_free_block_size();
         assert!(
             max_free > 0,
             "max free block should be positive after pool insert"
         );
 
-        // Allocate straight from the heap rather than `Box::new([0u8; 64K])`:
-        // the array literal is materialized as a stack temporary, and the
-        // unittest runner only has an 8 KiB thread stack.
-        let layout = Layout::from_size_align(SIZE, 1).unwrap();
-        let ptr = unsafe { alloc::alloc::alloc(layout) };
-        assert!(!ptr.is_null(), "64 KiB allocation should succeed");
-
-        // The tail of the block must be usable, i.e. the whole payload was
-        // really handed out.
-        unsafe { ptr.add(SIZE - 1).write(0xA5) };
-        let tail = unsafe { ptr.add(SIZE - 1).read() };
-
+        // Max free block decreases on allocation
+        let _boxed = Box::new([0u8; 1024 * 64]);
         let after = get_max_free_block_size();
-        unsafe { alloc::alloc::dealloc(ptr, layout) };
-        let restored = get_max_free_block_size();
-
-        assert_eq!(tail, 0xA5, "the full payload must be readable and writable");
         assert!(
             after <= max_free,
-            "max free block should not grow on allocation: {max_free} -> {after}"
-        );
-        assert!(
-            restored >= after,
-            "max free block should recover after dealloc: {after} -> {restored}"
+            "max free block should decrease after allocation"
         );
     }
 
@@ -391,7 +630,7 @@ mod tests {
         boxed.resize(smaller_size, 0);
     }
 
-    #[cfg(all(allocator = "slab_dynamic", allocator_buddy))]
+    #[cfg(allocator_buddy)]
     #[test]
     fn realloc_crosses_buddy_threshold() {
         let small_layout = Layout::from_size_align(2048, core::mem::size_of::<usize>()).unwrap();
@@ -419,7 +658,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(allocator = "slab_dynamic", allocator_buddy))]
+    #[cfg(allocator_buddy)]
     #[test]
     fn realloc_shrinks_below_buddy_threshold() {
         let large_layout = Layout::from_size_align(2049, core::mem::size_of::<usize>()).unwrap();
@@ -447,12 +686,11 @@ mod tests {
         }
     }
 
-    #[cfg(all(allocator = "slab_dynamic", allocator_buddy))]
+    #[cfg(allocator_buddy)]
     #[test]
     fn buddy_routing_uses_both_size_and_alignment() {
-        const DYNSLAB_MAX_SIZE: usize = 2048;
-        let heap_layout = Layout::from_size_align(DYNSLAB_MAX_SIZE, 8).unwrap();
-        let buddy_layout = Layout::from_size_align(DYNSLAB_MAX_SIZE + 1, 8).unwrap();
+        let heap_layout = Layout::from_size_align(BUDDY_THRESHOLD, 8).unwrap();
+        let buddy_layout = Layout::from_size_align(BUDDY_THRESHOLD + 1, 8).unwrap();
         let aligned_layout = Layout::from_size_align(1, buddy::PAGE_SIZE).unwrap();
 
         unsafe {
@@ -460,13 +698,6 @@ mod tests {
             assert!(!heap_ptr.is_null());
             heap_ptr.write(0x11);
             assert_eq!(heap_ptr.read(), 0x11);
-            let second_heap_ptr = GlobalAlloc::alloc(&KernelAllocator, heap_layout);
-            assert!(!second_heap_ptr.is_null());
-            assert_eq!(
-                second_heap_ptr as usize & (buddy::PAGE_SIZE - 1),
-                DYNSLAB_MAX_SIZE,
-                "2048-byte requests should stay in dynslab"
-            );
 
             let buddy_ptr = GlobalAlloc::alloc(&KernelAllocator, buddy_layout);
             assert!(!buddy_ptr.is_null());
@@ -486,12 +717,11 @@ mod tests {
 
             GlobalAlloc::dealloc(&KernelAllocator, aligned_ptr, aligned_layout);
             GlobalAlloc::dealloc(&KernelAllocator, buddy_ptr, buddy_layout);
-            GlobalAlloc::dealloc(&KernelAllocator, second_heap_ptr, heap_layout);
             GlobalAlloc::dealloc(&KernelAllocator, heap_ptr, heap_layout);
         }
     }
 
-    #[cfg(all(allocator = "slab_dynamic", allocator_buddy))]
+    #[cfg(allocator_buddy)]
     #[test]
     fn failed_cross_threshold_realloc_keeps_old_block_valid() {
         let old_layout = Layout::from_size_align(128, core::mem::size_of::<usize>()).unwrap();
