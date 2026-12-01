@@ -554,17 +554,22 @@ pub fn current_thread() -> ThreadNode {
 
 #[inline]
 pub fn current_thread_ref() -> &'static Thread {
-    let _guard = DisableInterruptGuard::new();
-    let my_id = arch::current_cpu_id();
-    unsafe { RUNNING_THREADS[my_id].assume_init_ref() }
+    // SAFETY: only read the current running-thread slot under the mask.
+    unsafe {
+        local_context::with_saved_irq_flags(|_| -> &'static Thread {
+            RUNNING_THREADS[arch::current_cpu_id()].assume_init_ref()
+        })
+    }
 }
 
 #[inline]
 pub fn current_thread_id() -> usize {
-    let _guard = DisableInterruptGuard::new();
-    let my_id = arch::current_cpu_id();
-    let t = unsafe { RUNNING_THREADS[my_id].assume_init_ref() };
-    Thread::id(t)
+    // SAFETY: only read the ID while the current running-thread slot is stable.
+    unsafe {
+        local_context::with_saved_irq_flags(|_| {
+            Thread::id(RUNNING_THREADS[arch::current_cpu_id()].assume_init_ref())
+        })
+    }
 }
 
 pub(crate) fn need_reschedule_at(moment: Tick) -> bool {
