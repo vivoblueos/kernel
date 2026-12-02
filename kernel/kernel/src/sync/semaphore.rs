@@ -526,6 +526,57 @@ mod tests {
         assert_eq!(semaphore.count(), 0);
     }
 
+    #[cfg(target_board = "qemu_mps2_an385")]
+    #[test]
+    fn test_semaphore_irq_wakes_waiter() {
+        use crate::{arch::irq, boards::config::GPIO0_7_IRQn};
+        use core::sync::atomic::AtomicBool;
+        use cortex_m::peripheral::NVIC;
+
+        crate::static_arc! {
+            SEMAPHORE(Semaphore, Semaphore::new()),
+        }
+        static RELEASED_IN_IRQ: AtomicBool = AtomicBool::new(false);
+
+        // GPIO0 pin 7 (IRQ 31) is unused on the AN385 test board.
+        struct ReleaseFromIrq;
+        #[blueos_macro::interrupt(no = 31)]
+        static HANDLER: ReleaseFromIrq = ReleaseFromIrq;
+
+        impl blueos_hal::isr::IsrDesc for ReleaseFromIrq {
+            fn service_isr(&self) {
+                let _trace = crate::irq::IrqTrace::new(GPIO0_7_IRQn);
+                SEMAPHORE.release();
+                RELEASED_IN_IRQ.store(irq::is_irq_active(GPIO0_7_IRQn), Ordering::Release);
+            }
+        }
+
+        assert!(SEMAPHORE.init(0));
+        assert!(!irq::is_irq_enabled(GPIO0_7_IRQn));
+        let priority = irq::get_irq_priority(GPIO0_7_IRQn);
+        irq::enable_irq_with_priority(GPIO0_7_IRQn, irq::Priority::Normal);
+
+        let waiter = scheduler::current_thread();
+        let deadline = Tick::after(Tick(100));
+        thread::spawn(move || {
+            while !deadline.is_elapsed() {
+                if waiter.state() == thread::SUSPENDED && !SEMAPHORE.pending.lock().is_empty() {
+                    NVIC::pend(GPIO0_7_IRQn);
+                    break;
+                }
+                scheduler::suspend_me_for::<()>(Tick(1), None);
+            }
+        })
+        .unwrap();
+
+        let acquired = SEMAPHORE.acquire_timeout::<InsertToEnd>(Tick(100));
+        irq::disable_irq(GPIO0_7_IRQn);
+        irq::set_irq_priority(GPIO0_7_IRQn, priority);
+        assert!(acquired);
+        assert!(RELEASED_IN_IRQ.load(Ordering::Acquire));
+        assert_eq!(SEMAPHORE.count(), 0);
+    }
+
     #[test]
     fn test_semaphore_acquire_release_cycle() {
         let semaphore = Semaphore::create();
