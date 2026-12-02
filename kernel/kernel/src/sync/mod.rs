@@ -19,6 +19,8 @@ pub use delay::KernelDelay;
 pub mod mqueue;
 pub mod mutex;
 pub mod posix_mqueue;
+#[cfg(kernel_async)]
+pub mod rcu;
 pub mod semaphore;
 pub mod spinlock;
 pub use mqueue::MessageQueue;
