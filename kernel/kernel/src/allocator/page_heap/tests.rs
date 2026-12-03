@@ -87,8 +87,13 @@ unsafe impl PageSource for CountingSource {
         }
         Some(span)
     }
+    /// # Safety
+    /// The heap must have detached the span and stopped all payload users, as
+    /// required by `VmapSource::release`; this wrapper forwards that contract.
     unsafe fn release(&self, span: PageSpan) {
         self.assert_unlocked();
+        // SAFETY: the caller upholds the same contract for `VmapSource::release`
+        // (exclusive, detached span), which this wrapper only forwards.
         unsafe {
             self.inner.release(span);
         }
@@ -117,10 +122,16 @@ impl KernelFixture {
     fn new() -> Self {
         let base = crate::mm::kernel_space::HEAP_START;
         let pages = (crate::mm::kernel_space::HEAP_END - base) / PAGE_SIZE;
+        // SAFETY: `base` is `HEAP_START`, the start of the kernel's reserved heap
+        // VA range, and the window claims exactly the `HEAP_START..HEAP_END`
+        // pages that the direct map keeps valid for the fixture's lifetime.
         let window =
             unsafe { PageWindow::new(NonNull::new(base as *mut u8).unwrap(), pages) }.unwrap();
         let heap = Arc::new(PageHeap::with_source(CountingSource::new()));
         *heap.source.probe.irqsave_lock() = Some(Arc::downgrade(&heap));
+        // SAFETY: the heap is exclusively owned here (strong count 1) and the
+        // source is a fresh `CountingSource` that owns every page it hands out,
+        // so `init` can install the window without aliasing another heap.
         unsafe {
             heap.init(window).unwrap();
         }
@@ -163,15 +174,20 @@ fn concurrent_refill_returns_redundant_candidate_while_objects_are_live() {
         crate::thread::spawn(move || {
             let layout = Layout::from_size_align(64, 8).unwrap();
             let object = heap.alloc(layout).unwrap();
+            // SAFETY: `object` is a live 64-byte allocation owned by this worker;
+            // the write covers exactly its usable size.
             unsafe { object.as_ptr().write_bytes(0x31 + worker as u8, 64) };
             addresses[worker].store(object.as_ptr().addr(), Ordering::Release);
             wait_until(|| release.load(Ordering::Acquire));
             for offset in 0..64 {
+                // SAFETY: `object` is still live and `offset < 64` stays in bounds.
                 assert_eq!(
                     unsafe { object.as_ptr().add(offset).read() },
                     0x31 + worker as u8
                 );
             }
+            // SAFETY: `object` came from `heap.alloc(layout)` and is freed here
+            // once; no other handle can reach it after this call.
             unsafe { heap.dealloc(object.as_ptr(), layout) };
             // Completion must not race fixture teardown or its Arc assertion.
             drop(heap);

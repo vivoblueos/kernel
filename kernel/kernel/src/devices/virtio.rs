@@ -113,6 +113,11 @@ unsafe impl Hal for VirtioHal {
                 .alloc_frames(pages)
                 .unwrap_or_else(|| handle_alloc_error(layout));
             let ptr = kernel_phys_to_virt(physical).into_raw() as *mut u8;
+            // SAFETY: `physical` is a run of `pages` frames exclusively allocated
+            // by the frame allocator above, so nothing else references the range;
+            // `kernel_phys_to_virt` yields the direct-map VA for it, and
+            // `layout.size() == pages * PAGE_SIZE` bytes stay within the run. The
+            // zeroes initialize the buffer before it is handed to the driver.
             unsafe {
                 ptr.write_bytes(0, layout.size());
             }

@@ -219,6 +219,7 @@ fn run_storage_with(
 
 fn check_runtime(mode: &CStr) {
     // Each image statically contains an independent copy of librs globals.
+    // SAFETY: the linker defines this symbol as a live NUL-terminated host path.
     let path = unsafe { CStr::from_ptr(RUNTIME_TEST_ELF_PATH) };
     let image = blueos::loader::load_image(super::runner::FileReader::open(path).unwrap()).unwrap();
     assert_eq!(image.lifecycle().preinit().len(), 1);
@@ -250,8 +251,13 @@ fn check_runtime(mode: &CStr) {
             }
             assert_eq!(application.member_count(), 2);
             assert_eq!(application.exit_status(), None);
+            // SAFETY: `result` points into the retained initial-stack argument
+            // buffer that the runtime app treats as a writable event log.
             assert_eq!(unsafe { CStr::from_ptr(result) }, c"PIABM");
             // The child cannot finish until main has entered cooperative exit.
+            // SAFETY: offset 29 is the gate byte inside that same buffer; both
+            // this test and the runtime app access it through `AtomicU8`, it is
+            // naturally aligned there, and the stack stays mapped until cleanup.
             unsafe { AtomicU8::from_ptr(result.cast_mut().cast::<u8>().add(29)) }
                 .store(b'G', Ordering::Release);
         }
@@ -267,9 +273,12 @@ fn check_runtime(mode: &CStr) {
     } else {
         c"PIABM231cYXFT"
     };
+    // SAFETY: `result` is the retained initial-stack argument buffer and the
+    // fixture writes a NUL-terminated event string there before exit.
     assert_eq!(unsafe { CStr::from_ptr(result) }, expected);
     // The fixture counts its allocator, including libc/pthread/emutls metadata.
     // Its final free publishes zero before the image is unmapped by cleanup.
+    // SAFETY: offset 30 is a single initialized byte in that retained buffer.
     assert_eq!(unsafe { result.cast::<u8>().add(30).read() }, 0);
     drop(thread);
 }
@@ -298,6 +307,7 @@ fn test_application_waits_for_detached_child_before_fini() {
 
 #[test]
 fn test_static_pie_crt_runs_rust_std_main_and_thread() {
+    // SAFETY: the linker defines this symbol as a live NUL-terminated host path.
     let path = unsafe { CStr::from_ptr(STD_TEST_ELF_PATH) };
     let image = blueos::loader::load_image(super::runner::FileReader::open(path).unwrap()).unwrap();
     let storage = StartupStorage::new(
@@ -316,6 +326,8 @@ fn test_static_pie_crt_runs_rust_std_main_and_thread() {
     let (thread, status) = run_storage(storage);
     assert_eq!(status, ApplicationExit::Code(37));
     // Real Rust lang_start/main, a std thread's TLS destructor, then libc fini.
+    // SAFETY: `result` is the retained initial-stack argument buffer, which the
+    // std app fills with a NUL-terminated event string before exit.
     assert_eq!(unsafe { CStr::from_ptr(result) }, c"IMTDRF");
     drop(thread);
 }

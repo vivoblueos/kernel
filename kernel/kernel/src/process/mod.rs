@@ -400,13 +400,14 @@ impl Process {
     pub fn replace_address_space(&self, new: Arc<AddressSpace>) -> Arc<AddressSpace> {
         let _irq = crate::support::DisableInterruptGuard::new();
         // SAFETY: `self` is pinned behind its owning `Arc<Process>` (storage is
-        // never moved or dropped — see the `Send/Sync` impl). The `&self`
-        // reference's address is therefore the address of the `Process` inside
-        // the `Arc` allocation, so casting it to `*mut Process` yields a valid
-        // pinned place. Under the irqsave guard with no sibling threads
-        // (caller's contract), no other access to `self.address_space` is live,
-        // so this `&mut` aliases nothing — the same in-place mutation pattern
-        // used by `Process::new`/`fork` during construction.
+        // never moved or dropped — see the `Send/Sync` impl), so casting the
+        // `&self` address to `*mut Process` yields the same valid pinned place
+        // and the `&mut` borrow remains well-formed. Forming it is sound only
+        // while no other CPU concurrently touches `self.address_space`: the
+        // irqsave guard masks interrupts on this CPU alone, so callers (e.g. the
+        // `execve` path) must additionally guarantee that no sibling thread can
+        // reach `address_space()` (as `scheduler::thread_as_root` does) for the
+        // duration of this swap.
         let this = unsafe { (self as *const Process).cast_mut().as_mut().unwrap() };
         core::mem::replace(&mut this.address_space, new)
     }

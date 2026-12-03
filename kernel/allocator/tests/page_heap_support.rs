@@ -26,6 +26,8 @@ struct TestMemory {
 
 impl TestMemory {
     fn new(layout: Layout) -> Self {
+        // SAFETY: `layout` is a valid, non-zero allocation layout; `alloc_zeroed`
+        // returns null only on OOM, which the test treats as fatal.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).unwrap();
         Self { ptr, layout }
     }
@@ -33,6 +35,8 @@ impl TestMemory {
 
 impl Drop for TestMemory {
     fn drop(&mut self) {
+        // SAFETY: `ptr` was returned by `alloc_zeroed` for this exact `layout`
+        // and is freed exactly once here.
         unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
     }
 }
@@ -53,7 +57,11 @@ impl Fixture {
     pub fn new(pages: usize) -> Self {
         let arena = TestMemory::new(Layout::from_size_align(pages * PAGE_SIZE, 65536).unwrap());
         let metadata = Vec::new();
+        // SAFETY: `arena.ptr` covers `pages` 64 KiB-aligned zeroed pages, so the
+        // window's provenance spans exactly the claimed range.
         let window = unsafe { PageWindow::new(arena.ptr, pages) }.unwrap();
+        // SAFETY: the window is the fixture's exclusively owned backing store
+        // and stays alive in `Self::arena` for the heap's lifetime.
         let heap = unsafe { PageHeap::new(window) }.unwrap();
         Self {
             heap,
@@ -80,11 +88,16 @@ impl Fixture {
         let span = self.window.span(first, pages).unwrap();
         let metadata = TestMemory::new(Layout::new::<Area>());
         let node = metadata.ptr.cast::<Area>();
+        // SAFETY: `metadata` is a fresh `Area`-sized allocation that is aligned
+        // for `Area`; writing the descriptor initializes it exactly once before
+        // it is pushed into `self.metadata` (kept alive for the fixture).
         unsafe {
             node.as_ptr()
                 .write(Area::new(span.start().as_ptr().addr(), pages).unwrap());
         }
         self.metadata.push(metadata);
+        // SAFETY: `node` points to the live `Area` just written and the span
+        // geometry matches the descriptor's `start`/`pages`.
         Some(unsafe { span.with_area(node) }.unwrap())
     }
 

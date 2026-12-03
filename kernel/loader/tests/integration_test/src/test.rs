@@ -92,6 +92,7 @@ mod test_elf_loader {
     #[cfg(all(not(debug_assertions), not(paging)))]
     #[test]
     fn test_load_elf_and_run() {
+        // SAFETY: the linker provides this live NUL-terminated host fixture path.
         let bytes = read_all(unsafe { LOADER_TEST_ELF_PATH }).unwrap();
         let _pinned = blueos::support::DisableInterruptGuard::new();
         let image =
@@ -110,6 +111,7 @@ mod test_elf_loader {
     #[cfg(not(paging))]
     #[test]
     fn test_load_elf_in_unowned_rtos_thread() {
+        // SAFETY: the linker provides this live NUL-terminated host fixture path.
         let bytes = read_all(unsafe { LOADER_TEST_ELF_PATH }).unwrap();
         run_in_unowned_thread(move || {
             let _pinned = blueos::support::DisableInterruptGuard::new();
@@ -164,6 +166,7 @@ mod test_elf_loader {
         // Copy the host fixture into target tmpfs in small chunks. The ELF
         // reader under test then reads the target file directly, without
         // keeping a second complete input buffer or allocating a descriptor.
+        // SAFETY: the linker provides this live NUL-terminated host fixture path.
         let mut source =
             semihosting::fs::File::open(unsafe { CStr::from_ptr(LOADER_TEST_ELF_PATH) })
                 .expect("open host ELF fixture");
@@ -211,6 +214,7 @@ mod test_elf_loader {
     #[cfg(not(paging))]
     #[test]
     fn test_load_elf_from_file_and_run() {
+        // SAFETY: the linker provides this live NUL-terminated host fixture path.
         let input = open(unsafe { LOADER_TEST_ELF_PATH });
         let _pinned = blueos::support::DisableInterruptGuard::new();
         let image =
@@ -225,6 +229,7 @@ mod test_elf_loader {
 
     #[test]
     fn test_invalid_entry() {
+        // SAFETY: the linker provides this live NUL-terminated fixture path.
         let input = open(unsafe { INVALID_ENTRY_ELF_PATH });
         let _pinned = blueos::support::DisableInterruptGuard::new();
         assert!(blueos::loader::load_image(input).is_err());
@@ -232,6 +237,7 @@ mod test_elf_loader {
 
     #[test]
     fn test_invalid_magic() {
+        // SAFETY: the linker provides this live NUL-terminated fixture path.
         let input = open(unsafe { INVALID_MAGIC_ELF_PATH });
         let _pinned = blueos::support::DisableInterruptGuard::new();
         assert!(blueos::loader::load_image(input).is_err());
@@ -239,6 +245,7 @@ mod test_elf_loader {
 
     #[test]
     fn test_invalid_segment_size() {
+        // SAFETY: the linker provides this live NUL-terminated fixture path.
         let input = open(unsafe { INVALID_SEGMENT_SIZE_ELF_PATH });
         let _pinned = blueos::support::DisableInterruptGuard::new();
         assert!(blueos::loader::load_image(input).is_err());
@@ -332,6 +339,7 @@ mod test_elf_loader {
     #[cfg(all(loader_test_exec, not(paging)))]
     #[test]
     fn test_exec_rejects_unregistered_addresses() {
+        // SAFETY: the linker provides this live NUL-terminated host fixture path.
         let mut bytes = read_all(unsafe { LOADER_TEST_ELF_PATH }).unwrap();
         let delta = u32::try_from(TEST_REGION_END - TEST_REGION_START).unwrap();
         // e_entry is at offset 24 in both ELF32 and ELF64.
@@ -356,6 +364,7 @@ mod test_elf_loader {
     #[cfg(all(loader_test_exec, not(paging)))]
     #[test]
     fn test_exec_rejects_out_of_range_without_writing() {
+        // SAFETY: the linker provides this live NUL-terminated host fixture path.
         let mut bytes = read_all(unsafe { LOADER_TEST_ELF_PATH }).unwrap();
         let header = *exec_load_headers(&bytes).last().unwrap();
         let memsz_off = exec_pmemsz_off(&bytes);
@@ -363,12 +372,18 @@ mod test_elf_loader {
             .checked_add(u32::try_from(TEST_REGION_END - TEST_REGION_START).unwrap())
             .unwrap();
         set_exec_word(&mut bytes, header + memsz_off, size);
+        // SAFETY: this non-paging test runs after the fixed EXEC window at
+        // `TEST_REGION_START` is identity-mapped readable memory, the address is
+        // 4-byte aligned, and no other thread writes the fixed region while the
+        // probe is held.
         let before = unsafe { (TEST_REGION_START as *const u32).read_volatile() };
         let error = blueos::loader::load_image(SliceElfReader::new(&bytes))
             .err()
             .expect("crossing the window boundary must fail");
         assert_eq!(error.stage(), Some(loader::error::LoadStage::Allocate));
         assert_eq!(error.kind(), loader::error::LoadErrorKind::OutOfBounds);
+        // SAFETY: same mapped, aligned, unshared fixed-word read as above; the
+        // comparison asserts the failed load did not write the region.
         let after = unsafe { (TEST_REGION_START as *const u32).read_volatile() };
         assert_eq!(after, before);
     }
@@ -377,6 +392,7 @@ mod test_elf_loader {
     #[cfg(all(loader_test_exec, not(paging)))]
     #[test]
     fn test_exec_releases_fixed_region_after_image_drop() {
+        // SAFETY: the linker provides this live NUL-terminated host fixture path.
         let bytes = read_all(unsafe { LOADER_TEST_ELF_PATH }).unwrap();
         let _pinned = blueos::support::DisableInterruptGuard::new();
         let image =

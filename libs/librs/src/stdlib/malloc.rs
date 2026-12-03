@@ -42,9 +42,14 @@ pub unsafe extern "C" fn posix_memalign(
         return ENOMEM;
     }
     if size == 0 {
+        // SAFETY: the `# Safety` contract above guarantees `output` is a valid
+        // writable pointer slot; it was also checked non-null at entry.
         unsafe { output.write(ptr::null_mut()) };
         return 0;
     }
+    // SAFETY: `output` is a valid exclusive pointer slot per the contract, and
+    // `size`/`align` were validated for the kernel allocator, which writes the
+    // new block's address through `output`.
     if bk_syscall!(AllocMem, output, size, align) != 0 {
         return ENOMEM;
     }
@@ -68,6 +73,8 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
 /// and eventually released using this allocator family.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn malloc(size: size_t) -> *mut c_void {
+    // SAFETY: forwarding the caller's contract; `MALLOC_ALIGNMENT` is a power of
+    // two, so `memalign` needs no additional precondition beyond `size`.
     unsafe { memalign(MALLOC_ALIGNMENT, size) }
 }
 
@@ -81,8 +88,13 @@ pub unsafe extern "C" fn calloc(count: size_t, size: size_t) -> *mut c_void {
         ERRNO.set(ENOMEM);
         return ptr::null_mut();
     };
+    // SAFETY: `total` is the checked product, so this forwards a valid size to
+    // `malloc`, whose returned block owns `total` bytes onward.
     let block = unsafe { malloc(total) };
     if !block.is_null() {
+        // SAFETY: `malloc(total)` returned a live block of at least `total`
+        // bytes, and the null check above excludes the failure case; zeroing
+        // the whole block stays in bounds.
         unsafe { ptr::write_bytes(block.cast::<u8>(), 0, total) };
     }
     block
@@ -99,6 +111,9 @@ pub unsafe extern "C" fn memalign(align: size_t, size: size_t) -> *mut c_void {
         return ptr::null_mut();
     }
     let mut block = ptr::null_mut();
+    // SAFETY: `block` is a live, exclusive stack slot; `align` was checked to be
+    // a power of two, and the max with a pointer size keeps it valid for
+    // `posix_memalign`, which only writes through the slot.
     let rc = unsafe { posix_memalign(&raw mut block, align.max(size_of::<*mut c_void>()), size) };
     if rc != 0 {
         ERRNO.set(rc);
@@ -115,6 +130,9 @@ pub unsafe extern "C" fn memalign(align: size_t, size: size_t) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn realloc(ptr: *mut c_void, size: size_t) -> *mut c_void {
     let mut moved = ptr::null_mut();
+    // SAFETY: `ptr` satisfies the `# Safety` contract above (null or an
+    // exclusively owned live base), `moved` is a writable slot, and the kernel
+    // preserves the old allocation when the resize fails.
     if bk_syscall!(ReallocMem, &raw mut moved, ptr, size, MALLOC_ALIGNMENT) != 0 {
         ERRNO.set(ENOMEM);
     }

@@ -32,7 +32,9 @@ fn event(byte: u8) {
     assert!(offset < 31);
     let result = RESULT.load(Ordering::Acquire);
     assert!(!result.is_null());
-    // The test supplies a writable argument retained through application exit.
+    // SAFETY: `RESULT` is the writable argument buffer supplied by the test and
+    // retained through application exit; `offset < 31` (asserted above) and the
+    // extra terminator keep both writes within that buffer.
     unsafe {
         result.add(offset).write(byte);
         result.add(offset + 1).write(0);
@@ -40,6 +42,12 @@ fn event(byte: u8) {
 }
 
 unsafe extern "C" fn init(argc: c_int, argv: *mut *mut c_char, envp: *mut *mut c_char) {
+    // SAFETY: the CRT calls this `.init_array` entry with the initial-stack
+    // `argc`/`argv`/`envp` it built from the kernel payload, so they are valid
+    // and NUL-terminated for the whole call; `argv` has `argc` readable entries
+    // (`argc == 2` asserted below) and both pointer arrays are compared, not
+    // dereferenced beyond their extent. `RESULT.store` records a value derived
+    // from those live pointers for the `event` path.
     unsafe {
         assert_eq!(argc, 2);
         assert_eq!(CStr::from_ptr(argv.read()), c"rust-std-probe");

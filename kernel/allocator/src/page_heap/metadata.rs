@@ -72,25 +72,51 @@ impl Area {
             payload: UnsafeCell::new(None),
         })
     }
+    /// # Safety
+    /// The caller owns the object index lock (or otherwise has exclusive access
+    /// to `self`), so reading `kind` cannot race with `set_kind`.
     pub(crate) unsafe fn kind(&self) -> Kind {
+        // SAFETY: the caller guarantees exclusive access to the `UnsafeCell`.
         unsafe { *self.kind.get() }
     }
+
+    /// # Safety
+    /// The caller owns the object index lock (or otherwise has exclusive access
+    /// to `self`), so writing `kind` cannot race with `kind`/`set_kind`.
     pub(crate) unsafe fn set_kind(&self, kind: Kind) {
+        // SAFETY: the caller guarantees exclusive access to the `UnsafeCell`.
         unsafe { *self.kind.get() = kind; }
     }
+
     /// Whether the object heap has detached this descriptor.
     ///
     /// # Safety
     /// Caller owns the allocation or holds the object index lock.
     pub unsafe fn detached(&self) -> bool {
+        // SAFETY: the caller owns the link slot, so inspecting it cannot race
+        // with a concurrent detach/attach.
         unsafe { !self.links[0].is_linked() }
     }
+
+    /// # Safety
+    /// The caller holds the object index lock and passes a pointer whose
+    /// provenance covers the pages described by this area.
     pub(crate) unsafe fn attach(&self, start: NonNull<u8>) {
+        // SAFETY: exclusive access is guaranteed by the caller's index lock.
         unsafe { *self.payload.get() = Some(start); }
     }
+
+    /// # Safety
+    /// `node` must point to a live `Area` that has been `attach`ed (payload
+    /// present), and the caller must hold the object index lock so the payload
+    /// cannot be cleared concurrently.
     pub(crate) unsafe fn span(node: NonNull<Self>) -> PageSpan {
+        // SAFETY: the caller guarantees `node` points to a live `Area`, hence
+        // `as_ref` is valid and `area.end >= area.start`.
         let area = unsafe { node.as_ref() };
         PageSpan {
+            // SAFETY: the caller guarantees the payload is `Some`; exclusive
+            // access via the index lock rules out a concurrent clear.
             start: unsafe { (*area.payload.get()).expect("attached payload provenance") },
             pages: (area.end - area.start) / PAGE_SIZE,
             area: Some(node),
@@ -99,7 +125,12 @@ impl Area {
 }
 // Each index and the kind field have a distinct external owner/lock. Ranges
 // stay immutable until both indices have detached the descriptor.
+// SAFETY: `Area`'s `UnsafeCell` fields are only accessed while holding the
+// owning index lock (see each method's contract), so moving the descriptor
+// between threads transfers that exclusive access safely.
 unsafe impl Send for Area {}
+// SAFETY: shared access is only ever materialized under an index lock, and the
+// `UnsafeCell` fields are never read outside those critical sections.
 unsafe impl Sync for Area {}
 
 /// Non-overlapping intervals indexed by start address. Lookup, insertion and
@@ -126,10 +157,13 @@ impl<const I: usize> AreaIndex<I> {
     /// Caller keeps nodes and ranges stable until removal, serializes this
     /// index, and retains backing for every shared reference to a linked node.
     pub unsafe fn insert(&mut self, node: NonNull<Area>) -> Result<(), HeapError> {
+        // SAFETY: the caller keeps `node` live and stable until removal.
         let area = unsafe { node.as_ref() };
         if self.overlaps(area.start, area.end) {
             return Err(HeapError::Conflict);
         }
+        // SAFETY: the caller retains backing and serializes the index; linked
+        // nodes stay stable until removal, as required by `AvlTree::insert`.
         unsafe {
             self.tree
                 .insert(node, |a, b| a.start.cmp(&b.start))

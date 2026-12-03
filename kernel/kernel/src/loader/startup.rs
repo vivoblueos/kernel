@@ -133,12 +133,18 @@ impl<A: ImageMapping> StartupStorage<A> {
         frame[0] = args.argv.len();
         let mut index = 1;
         for string in args.argv {
+            // SAFETY: `bytes` above budgets every argv string, so this move of the
+            // cursor stays inside the reserved payload, below the word frame and
+            // disjoint from fields already written.
             frame[index] = unsafe { copy_string(&mut payload, string) };
             index += 1;
         }
         frame[index] = 0;
         index += 1;
         for string in args.envp {
+            // SAFETY: `bytes` above budgets every envp string, so this move of the
+            // cursor stays inside the reserved payload, below the word frame and
+            // disjoint from fields already written.
             frame[index] = unsafe { copy_string(&mut payload, string) };
             index += 1;
         }
@@ -157,6 +163,9 @@ impl<A: ImageMapping> StartupStorage<A> {
         push(auxv::AT_BASE, 0);
         push(auxv::AT_PAGESZ, args.page_size);
         if let Some(name) = args.execfn {
+            // SAFETY: `bytes` above budgets the execfn string, so this move of the
+            // cursor stays inside the reserved payload and disjoint from the
+            // already-written word frame.
             push(auxv::AT_EXECFN, unsafe { copy_string(&mut payload, name) });
         }
         if let Some(random) = args.random {

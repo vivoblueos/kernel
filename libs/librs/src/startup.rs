@@ -133,6 +133,13 @@ impl<'a> StartupInfo<'a> {
     }
 }
 
+/// Read the `index`-th word of the initial stack frame at `sp`.
+///
+/// # Safety
+/// `sp` must point to an initialized frame allocation, and `index` must select a
+/// word within that same allocation; otherwise the read touches memory outside
+/// the frame (UB). The arithmetic is checked here, but the extent is the
+/// caller's contract.
 unsafe fn word_at(sp: *const usize, index: usize) -> Option<usize> {
     let bytes = index.checked_add(1)?.checked_mul(size_of::<usize>())?;
     if bytes > isize::MAX as usize {

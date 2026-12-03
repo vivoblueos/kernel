@@ -46,6 +46,11 @@ static mut ARGV: [*const u8; 2] = [core::ptr::null(); 2];
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    // SAFETY: `_start` runs once on the single initial thread before any other
+    // code in this image, so the `static mut ARGV` write has no concurrent
+    // accessor. All arguments point into `static` storage with stable addresses
+    // that remain valid until `Execve` swaps the address space, `ARGV` is
+    // NUL-terminated (`[ptr, null]`), and the syscall only reads them.
     unsafe {
         ARGV[0] = addr_of!(ARGV0) as *const u8;
         let path = addr_of!(PATH) as *const u8;

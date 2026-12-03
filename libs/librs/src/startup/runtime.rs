@@ -201,6 +201,13 @@ pub unsafe extern "C" fn exit(status: c_int) -> ! {
     unreachable!("ApplicationFinishExit returned")
 }
 
+/// Run the relocated constructors in `[start, end)`.
+///
+/// # Safety
+/// `start..end` must be the linker-supplied `.init_array` range: readable,
+/// contiguous, relaxed to pointer width, fully relocated, and containing only
+/// valid `Init` function pointers (or the zero/`-1` empty slots). `argc`, `argv`
+/// and `envp` must be valid for every callback this range invokes.
 unsafe fn run_init_array(
     start: *const u8,
     end: *const u8,
@@ -220,6 +227,14 @@ unsafe fn run_init_array(
     }
 }
 
+/// Run the destructors in the linker's `.fini_array`, then `_fini`.
+///
+/// # Safety
+/// The linker must have produced a readable, contiguous, fully relocated
+/// `.fini_array` in `[__fini_array_start, __fini_array_end)` whose entries are
+/// valid `Fini` callbacks (or zero/`-1` empty slots), and `_fini` must be a
+/// valid function pointer or null. The current thread must be the one allowed
+/// to run finalization.
 unsafe extern "C" fn call_fini() {
     let start = &raw const __fini_array_start;
     let mut end = (&raw const __fini_array_end).cast::<usize>();

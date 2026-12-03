@@ -87,13 +87,21 @@ impl VmapState {
         let start = {
             let mut areas = self.areas.irqsave_lock();
             let start = areas.find_gap(HEAP_START, HEAP_END, bytes, request.align)?;
+            // SAFETY: `mapping` points to the slot exclusively reserved by
+            // `pending` (the pool bitmap marks it occupied), so overwriting its
+            // `area` field initializes metadata no other thread can observe; the
+            // areas index lock is held, which serializes every publication.
             unsafe {
                 (*mapping).area = Area::new(start, request.pages).unwrap();
-                areas
-                    .insert(NonNull::new_unchecked(core::ptr::addr_of_mut!(
-                        (*mapping).area
-                    )))
-                    .ok()?;
+                // SAFETY: `addr_of_mut!` never creates a reference, and the
+                // resulting pointer points at the just-initialized `area` field
+                // of the slot `pending` exclusively owns; it stays stable (the
+                // slot is never moved) until `release` removes it.
+                let node = NonNull::new_unchecked(core::ptr::addr_of_mut!((*mapping).area));
+                // SAFETY: the areas index is locked and the node's range was
+                // checked against `find_gap`, so insertion cannot alias another
+                // live descriptor; `pending.reserved` tracks the rollback.
+                areas.insert(node).ok()?;
             }
             pending.reserved = true;
             start
@@ -115,6 +123,9 @@ fn acquire_metadata(
         let head = state.pool.irqsave_lock();
         let mut page = *head;
         while page != 0 {
+            // SAFETY: every non-zero entry in the pool list is a kernel-VA
+            // pointer to an allocated, initialized `PoolPage` frame; the pool
+            // lock is held, so this thread has exclusive access to the header.
             let header = unsafe { &mut *(page as *mut PoolPage) };
             if let Some(slot) = (0..SLOTS).find(|i| header.occupied & (1u64 << i) == 0) {
                 header.occupied |= 1u64 << slot;
@@ -129,6 +140,9 @@ fn acquire_metadata(
     let frame = allocator.alloc_frame()?;
     let page = kernel_phys_to_virt(frame).into_raw();
     let mut head = state.pool.irqsave_lock();
+    // SAFETY: `page` is the kernel-VA address of a freshly allocated frame that
+    // nothing else references yet; the pool lock is held, so writing the header
+    // and linking it into the list cannot race with another CPU.
     unsafe {
         (page as *mut PoolPage).write(PoolPage {
             next: *head,
@@ -142,26 +156,43 @@ fn acquire_metadata(
     *head = page;
     Some(((page + SLOT_OFFSET) as *mut Mapping, page))
 }
+/// Release the metadata slot at `mapping`, freeing its pool page when empty.
+///
+/// # Safety
+/// `mapping` must point to a live `Mapping` slot from this state's pool that
+/// the caller exclusively owns, and must have been removed from every index
+/// that referenced its `Area`.
 unsafe fn release_metadata(
     state: &VmapState,
     allocator: &FirstFitFrameAllocator,
     mapping: *mut Mapping,
 ) {
+    // SAFETY: the caller guarantees `mapping` is a live slot whose `pool` field
+    // was initialized by `MappingReservation::new`.
     let page = unsafe { (*mapping).pool };
     let slot = (mapping as usize - page - SLOT_OFFSET) / size_of::<Mapping>();
     let empty = {
         let mut head = state.pool.irqsave_lock();
+        // SAFETY: `page` is the pool page header that owns this slot; the pool
+        // lock is held, so this thread has exclusive access to it.
         let h = unsafe { &mut *(page as *mut PoolPage) };
         assert!(slot < SLOTS && h.occupied & (1u64 << slot) != 0);
+        // SAFETY: the caller transfers exclusive ownership of the slot, and the
+        // bitmap proves it is still occupied, so dropping its `Mapping` once is
+        // sound.
         unsafe { core::ptr::drop_in_place(mapping); }
         h.occupied &= !(1u64 << slot);
         if h.occupied == 0 {
             if h.prev == 0 {
                 *head = h.next;
             } else {
+                // SAFETY: a non-zero `prev` is a live pool page header, and the
+                // pool lock serializes list updates.
                 unsafe { (*(h.prev as *mut PoolPage)).next = h.next; }
             }
             if h.next != 0 {
+                // SAFETY: a non-zero `next` is a live pool page header, and the
+                // pool lock serializes list updates.
                 unsafe { (*(h.next as *mut PoolPage)).prev = h.prev; }
             }
             true
@@ -170,6 +201,10 @@ unsafe fn release_metadata(
         }
     };
     if empty {
+        // SAFETY: `page` was allocated by `alloc_first_frame` for this pool, is
+        // no longer linked or referenced, and the kernel direct map makes
+        // `page - KERNEL_VIRT_OFFSET` the matching physical address; the frame
+        // allocator is only called outside the pool lock.
         unsafe {
             allocator
                 .free_frame(PhysicalAddress::new(page - KERNEL_VIRT_OFFSET))
@@ -197,6 +232,9 @@ impl<'a> MappingReservation<'a> {
         let (mapping, pool) = acquire_metadata(state, allocator)?;
         // Initialize even before finding a gap, so metadata-only rollback has
         // a fully initialized value and never needs another allocation.
+        // SAFETY: `acquire_metadata` returned a slot it just marked occupied, so
+        // this thread exclusively owns it and writes it exactly once; `pool`
+        // records the owning page header.
         unsafe {
             mapping.write(Mapping {
                 area: Area::new(HEAP_START, 1).unwrap(),
@@ -214,9 +252,17 @@ impl<'a> MappingReservation<'a> {
     }
     fn commit(mut self) -> Option<PageSpan> {
         let mapping = self.node?;
+        // SAFETY: `mapping` is this reservation's live slot (it still holds the
+        // exclusive bitmap claim), and `addr_of_mut!` does not form a reference;
+        // the `area` field was initialized in `new` and never moves.
         let area =
             unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*mapping.as_ptr()).area)) };
+        // SAFETY: `area` points at the initialized `Area` inside the slot this
+        // reservation owns and no other thread can mutate it.
         let start = unsafe { area.as_ref().start };
+        // SAFETY: `start` is the reserved VA range base, the slot's `Area`
+        // describes exactly `self.pages` pages there, and it stays alive until
+        // `release`; the reservation owns the mapping exclusively.
         let span = unsafe {
             PageSpan::new(NonNull::new(start as *mut u8)?, self.pages)
                 .ok()?
@@ -232,8 +278,12 @@ impl Drop for MappingReservation<'_> {
         let Some(node) = self.node else {
             return;
         };
+        // SAFETY: `node` is this reservation's live slot, initialized in `new`
+        // and not yet released, so reading its `start` is valid.
         let start = unsafe { node.as_ref().area.start };
         if self.mapped {
+            // SAFETY: `mapped` is set only after `map_heap` succeeded for exactly
+            // this range, so unmapping it here is balanced with that mapping.
             unsafe {
                 KernelAddressSpace::get()
                     .unwrap()
@@ -241,8 +291,12 @@ impl Drop for MappingReservation<'_> {
             };
         }
         if self.reserved {
+            // The index entry is removed before the descriptor is destroyed so no
+            // tree can retain a dangling link.
             assert!(self.state.areas.irqsave_lock().remove(start).is_some());
         }
+        // SAFETY: `node` is the slot this reservation still exclusively owns and
+        // it has already been removed from every index above.
         unsafe {
             release_metadata(self.state, self.allocator, node.as_ptr());
         }
@@ -266,9 +320,19 @@ unsafe impl PageSource for VmapSource {
         )
     }
 
+    /// # Safety
+    /// The heap must have detached the span and stopped all payload users; the
+    /// descriptor stays in the areas index until it is removed below, so no CPU
+    /// can hold a stale VA mapping.
     unsafe fn release(&self, span: PageSpan) {
         let node = span.area().expect("mapped span descriptor");
+        // SAFETY: `node` is the live descriptor indexed for this span; the object
+        // heap has detached it, so reading its link slot cannot race with a
+        // concurrent detach.
         assert!(unsafe { node.as_ref().detached() }, "object heap still owns mapping");
+        // SAFETY: `allocate` mapped exactly this span through `map_heap`, and the
+        // heap's release contract guarantees no CPU is using the range anymore,
+        // so unmapping it here is balanced.
         unsafe {
             KernelAddressSpace::get()
                 .expect("kernel space")
@@ -280,6 +344,9 @@ unsafe impl PageSource for VmapSource {
                 .remove(span.start().as_ptr().addr()),
             Some(node)
         );
+        // SAFETY: `node` is the descriptor removed from the index above, it is
+        // this call's exclusively owned metadata slot, and nothing references its
+        // links anymore.
         unsafe {
             release_metadata(
                 &VMAP,

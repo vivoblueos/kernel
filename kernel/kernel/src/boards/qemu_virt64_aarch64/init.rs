@@ -57,6 +57,12 @@ pub(crate) fn init() {
         {
             use crate::mm::kernel_space::KernelAddressSpace;
             let space = KernelAddressSpace::get().expect("kernel address space not initialized");
+            // SAFETY: `space` is the live kernel address space initialized in
+            // stage 1; its root table is retained by the address space for the
+            // kernel's lifetime and is not concurrently modified here (boot runs
+            // on the primary core with interrupts still masked by the staging
+            // sequence), and it already maps the kernel code, stacks and device
+            // MMIO used after the switch.
             unsafe { crate::arch::mmu::activate_kernel_table(space.root_address()) };
         }
         arch::vector::init();
