@@ -57,6 +57,13 @@ build_rust("loader_test_app") {
   testonly = true
   crate_type = "bin"
   sources = [ "src/main.rs" ]
+
+  # The integration test calls this image's entry as an ordinary
+  # `extern "C" fn() -> u32` and asserts the returned value, so the entry must
+  # `ret` instead of exiting the calling (test runner) thread through
+  # `NR::ExitThread`. The `boot_exec_app` twin below keeps the syscall exit
+  # required by the forged first user context.
+  cfgs = [ "loader_test_exec" ]
   deps = [
     "//kernel/header:blueos_header",
     "//kernel/scal:blueos_scal_swi",
