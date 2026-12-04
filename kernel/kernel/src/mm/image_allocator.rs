@@ -40,8 +40,8 @@ use crate::mm::{address_space::AddressSpace, MemFlags};
 use blueos_loader::{
     error::{ErrorContext, LoadErrorKind},
     memory::{
-        AllocationOffset, ImageAllocator, ImageLayout, ImageMapping, MemoryPermissions,
-        Placement, ProtectionLevel, TargetAddress,
+        AllocationOffset, ImageAllocator, ImageLayout, ImageMapping, MemoryPermissions, Placement,
+        ProtectionLevel, TargetAddress,
     },
     LoadError, LoadResult,
 };
@@ -140,21 +140,18 @@ impl AddressSpaceImageMapping {
 
     /// Resolve `[base + offset, base + offset + len)` to a kernel VA, after
     /// bounds-checking the offset/length against the allocation.
-    fn translate_offset(
-        &self,
-        offset: AllocationOffset,
-        len: u64,
-    ) -> Result<usize, LoadError> {
+    fn translate_offset(&self, offset: AllocationOffset, len: u64) -> Result<usize, LoadError> {
         let end = offset
             .value()
             .checked_add(len)
             .filter(|end| *end <= self.len)
             .ok_or_else(|| memory_access_error(self, offset, len))?;
         let base = self.raw_base()?;
-        let start = usize::try_from(offset.value())
-            .map_err(|_| memory_access_error(self, offset, len))?;
+        let start =
+            usize::try_from(offset.value()).map_err(|_| memory_access_error(self, offset, len))?;
         let _end = usize::try_from(end).map_err(|_| memory_access_error(self, offset, len))?;
-        base.checked_add(start).ok_or(memory_access_error(self, offset, len))
+        base.checked_add(start)
+            .ok_or(memory_access_error(self, offset, len))
     }
 }
 
@@ -214,7 +211,13 @@ impl ImageMapping for AddressSpaceImageMapping {
         let count = usize::try_from(len).map_err(|_| memory_access_error(self, offset, len))?;
         let flags = to_mem_flags(permissions);
         self.aspace.protect_image(start, count, flags).map_err(|e| {
-            log::warn!("protect_image({:#x}, {}, {:?}): {:?}", start, count, flags, e);
+            log::warn!(
+                "protect_image({:#x}, {}, {:?}): {:?}",
+                start,
+                count,
+                flags,
+                e
+            );
             memory_access_error(self, offset, len)
         })
     }

@@ -144,7 +144,7 @@ def main():
         default=False)
     parser.add_argument("--prebuilt_block_img",
                         help="Use a pre-populated block image verbatim "
-                             "(no dd); content placed at build time survives",
+                        "(no dd); content placed at build time survives",
                         default="")
     parser.add_argument("--block_size",
                         help="Specify block image size",

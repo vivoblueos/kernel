@@ -147,7 +147,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
         // SAFETY: children (if any) are linked nodes owned by the same caller.
         let h = (1 + unsafe { Self::height(left) }.max(unsafe { Self::height(right) })) as u8;
         // SAFETY: exclusive access to this node's link.
-        unsafe { (*links).height = h; }
+        unsafe {
+            (*links).height = h;
+        }
     }
 
     /// # Safety
@@ -163,13 +165,21 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
         // SAFETY: exclusive link access as guaranteed by the caller.
         let moved = unsafe { (*top_links).left };
         // SAFETY: exclusive link access; rewiring only touches the two links.
-        unsafe { (*links).right = moved; }
+        unsafe {
+            (*links).right = moved;
+        }
         // SAFETY: same exclusive-access contract.
-        unsafe { (*top_links).left = Some(node); }
+        unsafe {
+            (*top_links).left = Some(node);
+        }
         // SAFETY: both nodes remain live and exclusively owned by the caller.
-        unsafe { Self::update(node); }
+        unsafe {
+            Self::update(node);
+        }
         // SAFETY: same.
-        unsafe { Self::update(top); }
+        unsafe {
+            Self::update(top);
+        }
         top
     }
 
@@ -186,13 +196,21 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
         // SAFETY: exclusive link access as guaranteed by the caller.
         let moved = unsafe { (*top_links).right };
         // SAFETY: exclusive link access; rewiring only touches the two links.
-        unsafe { (*links).left = moved; }
+        unsafe {
+            (*links).left = moved;
+        }
         // SAFETY: same exclusive-access contract.
-        unsafe { (*top_links).right = Some(node); }
+        unsafe {
+            (*top_links).right = Some(node);
+        }
         // SAFETY: both nodes remain live and exclusively owned by the caller.
-        unsafe { Self::update(node); }
+        unsafe {
+            Self::update(node);
+        }
         // SAFETY: same.
-        unsafe { Self::update(top); }
+        unsafe {
+            Self::update(top);
+        }
         top
     }
 
@@ -201,7 +219,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
     /// the caller; any linked children are also live and readable.
     unsafe fn balance(node: NonNull<T>) -> NonNull<T> {
         // SAFETY: `node` is live and exclusively owned; update refreshes height.
-        unsafe { Self::update(node); }
+        unsafe {
+            Self::update(node);
+        }
         // SAFETY: `node` is live with an initialized link.
         let links = unsafe { Self::links(node) };
         // SAFETY: children are live linked nodes owned by the caller.
@@ -219,7 +239,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
                 // SAFETY: `child` is live with a linked right child.
                 let rotated = unsafe { Self::rotate_left(child) };
                 // SAFETY: exclusive link access on `node`.
-                unsafe { (*links).left = Some(rotated); }
+                unsafe {
+                    (*links).left = Some(rotated);
+                }
             }
             // SAFETY: `node` is live with a linked left child.
             return unsafe { Self::rotate_right(node) };
@@ -236,7 +258,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
                 // SAFETY: `child` is live with a linked left child.
                 let rotated = unsafe { Self::rotate_right(child) };
                 // SAFETY: exclusive link access on `node`.
-                unsafe { (*links).right = Some(rotated); }
+                unsafe {
+                    (*links).right = Some(rotated);
+                }
             }
             // SAFETY: `node` is live with a linked right child.
             return unsafe { Self::rotate_left(node) };
@@ -274,7 +298,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
                 // SAFETY: `node` is a live, unlinked node per `insert`.
                 let links = unsafe { AvlTree::<T, A>::links(node) };
                 // SAFETY: exclusive link access; this is the node being added.
-                unsafe { (*links).height = 1; }
+                unsafe {
+                    (*links).height = 1;
+                }
                 return Ok(node);
             };
             // SAFETY: `root` is a live linked node on the search path.
@@ -290,7 +316,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
                     // SAFETY: recursion upholds the same live/exclusive contract.
                     let next = unsafe { add::<T, A, F>(child, node, compare)? };
                     // SAFETY: exclusive link access on `root`.
-                    unsafe { (*links).left = Some(next); }
+                    unsafe {
+                        (*links).left = Some(next);
+                    }
                 }
                 Ordering::Greater => {
                     // SAFETY: the right child (if any) is a live linked node.
@@ -298,7 +326,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
                     // SAFETY: recursion upholds the same live/exclusive contract.
                     let next = unsafe { add::<T, A, F>(child, node, compare)? };
                     // SAFETY: exclusive link access on `root`.
-                    unsafe { (*links).right = Some(next); }
+                    unsafe {
+                        (*links).right = Some(next);
+                    }
                 }
                 Ordering::Equal => return Err(InsertError::DuplicateKey),
             }
@@ -354,7 +384,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
                 // SAFETY: `left` is a live linked subtree under the same contract.
                 let (left, found) = unsafe { minimum::<T, A>(left) };
                 // SAFETY: exclusive link access on `node`.
-                unsafe { (*links).left = left; }
+                unsafe {
+                    (*links).left = left;
+                }
                 // SAFETY: `node` remains live with an exclusively owned subtree.
                 (Some(unsafe { AvlTree::<T, A>::balance(node) }), found)
             } else {
@@ -386,7 +418,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
                     // SAFETY: recursion upholds the live/exclusive contract.
                     let next = unsafe { take::<T, A, F>(child, compare, found) };
                     // SAFETY: exclusive link access on `root`.
-                    unsafe { (*links).left = next; }
+                    unsafe {
+                        (*links).left = next;
+                    }
                 }
                 Ordering::Greater => {
                     // SAFETY: the right child (if any) is a live linked node.
@@ -394,7 +428,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
                     // SAFETY: recursion upholds the live/exclusive contract.
                     let next = unsafe { take::<T, A, F>(child, compare, found) };
                     // SAFETY: exclusive link access on `root`.
-                    unsafe { (*links).right = next; }
+                    unsafe {
+                        (*links).right = next;
+                    }
                 }
                 Ordering::Equal => {
                     *found = Some(root);
@@ -403,7 +439,9 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
                     let (left, right) = (unsafe { (*links).left }, unsafe { (*links).right });
                     // SAFETY: `root` is live and now detached; overwriting its
                     // link resets it to the unlinked state for reuse.
-                    unsafe { links.write(Links::new()); }
+                    unsafe {
+                        links.write(Links::new());
+                    }
                     return match (left, right) {
                         (None, right) => right,
                         (left, None) => left,
@@ -413,9 +451,13 @@ impl<T, A: Adapter<T>> AvlTree<T, A> {
                             // SAFETY: `top` is a live linked node.
                             let top_links = unsafe { AvlTree::<T, A>::links(top) };
                             // SAFETY: exclusive link access on `top`.
-                            unsafe { (*top_links).left = left; }
+                            unsafe {
+                                (*top_links).left = left;
+                            }
                             // SAFETY: same exclusive-access contract.
-                            unsafe { (*top_links).right = right; }
+                            unsafe {
+                                (*top_links).right = right;
+                            }
                             // SAFETY: `top` remains live and exclusively owned.
                             Some(unsafe { AvlTree::<T, A>::balance(top) })
                         }

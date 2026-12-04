@@ -243,9 +243,8 @@ impl PageHeap {
         }
         for i in 0..slots {
             let expected = if i + 1 == slots { END } else { i + 1 };
-            if unsafe {
-                ptr::read(slot(span, geometry(class)?.0, class.size(), i).cast::<usize>())
-            } != expected
+            if unsafe { ptr::read(slot(span, geometry(class)?.0, class.size(), i).cast::<usize>()) }
+                != expected
             {
                 return Err(HeapError::CorruptMetadata);
             }
@@ -384,7 +383,9 @@ impl PageHeap {
                 node.as_ref().set_kind(Kind::Empty);
             }
         } else if was_full {
-            unsafe { self.link(index, class, h); }
+            unsafe {
+                self.link(index, class, h);
+            }
         }
         self.stats = stats;
         Ok(if empty {

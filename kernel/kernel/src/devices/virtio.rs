@@ -176,8 +176,7 @@ unsafe impl Hal for VirtioHal {
             physical
         }
         #[cfg(not(paging))]
-        kernel_virt_to_phys(VirtualAddress::new(buffer.as_ptr() as *mut u8 as usize))
-            .into_raw()
+        kernel_virt_to_phys(VirtualAddress::new(buffer.as_ptr() as *mut u8 as usize)).into_raw()
     }
 
     unsafe fn unshare(paddr: PhysAddr, buffer: NonNull<[u8]>, direction: BufferDirection) {
@@ -200,7 +199,9 @@ unsafe impl Hal for VirtioHal {
                     );
                 }
             }
-            unsafe { Self::dma_dealloc(paddr, bounce, len.div_ceil(PAGE_SIZE)); }
+            unsafe {
+                Self::dma_dealloc(paddr, bounce, len.div_ceil(PAGE_SIZE));
+            }
         }
     }
 }

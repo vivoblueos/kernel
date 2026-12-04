@@ -20,8 +20,7 @@ use crate::{
     arch::Context,
     config,
     config::DEFAULT_STACK_SIZE,
-    debug,
-    scheduler,
+    debug, scheduler,
     support::{Region, RegionalObjectBuilder, Storage},
     sync::{
         mqueue::MessageQueue,
@@ -95,7 +94,10 @@ pub enum Entry {
     /// the scheduler switch path; the forged `arch::Context` carries the
     /// privilege level. No kernel-side run wrapper is used.
     #[cfg(user_mode)]
-    User { pc: usize, sp: usize },
+    User {
+        pc: usize,
+        sp: usize,
+    },
 }
 
 impl core::fmt::Debug for Entry {

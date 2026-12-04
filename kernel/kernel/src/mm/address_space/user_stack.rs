@@ -307,11 +307,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     /// The page table is the live permission authority: a `translate` succeeds
     /// only while a leaf is valid, so a NONE-revoked range correctly rejects
     /// reads even though the backing PFN is retained.
-    pub(super) fn read_image(
-        &self,
-        source: usize,
-        bytes: &mut [u8],
-    ) -> Result<(), error::Error> {
+    pub(super) fn read_image(&self, source: usize, bytes: &mut [u8]) -> Result<(), error::Error> {
         self.validate_image_read(source, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
@@ -374,11 +370,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
     /// Validate every destination page before an image write. The caller holds
     /// the state lock across this check and the copy, so mappings cannot vanish.
-    fn validate_image_write(
-        &self,
-        destination: usize,
-        len: usize,
-    ) -> Result<(), error::Error> {
+    fn validate_image_write(&self, destination: usize, len: usize) -> Result<(), error::Error> {
         if len == 0 {
             return Ok(());
         }
@@ -409,11 +401,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     /// The VMA must cover the range and be a user image mapping; the page table
     /// is the live permission authority, so a valid leaf (`translate` succeeds)
     /// is required on every page — a NONE-revoked page correctly fails here.
-    fn validate_image_read(
-        &self,
-        source: usize,
-        len: usize,
-    ) -> Result<(), error::Error> {
+    fn validate_image_read(&self, source: usize, len: usize) -> Result<(), error::Error> {
         if len == 0 {
             return Ok(());
         }

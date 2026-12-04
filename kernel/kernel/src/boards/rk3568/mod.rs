@@ -35,8 +35,7 @@ pub(crate) fn init() {
             crate::boot::init_frames(&regions);
             crate::mm::kernel_space::init_kernel_space(&regions)
                 .expect("failed to initialize kernel address space");
-            crate::allocator::init_paged_heap()
-                .expect("failed to initialize page heap");
+            crate::allocator::init_paged_heap().expect("failed to initialize page heap");
         }
         #[cfg(not(paging))]
         crate::boot::init_heap();

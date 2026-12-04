@@ -116,7 +116,11 @@ if (_loader_backend_enabled) {
 # `EXEC_APP_ELF_PATH` rustenv var (read by `env!` in `boot.rs` to feed
 # `include_bytes!`). `boot_exec_app` is the non-testonly twin of
 # `loader_test_app`; `blueos` is not testonly, so it cannot depend on the
-# testonly original. Defined before both `kernel_unittest` and `blueos` so each
+# testonly original. The two twins differ in exit style: `boot_exec_app` (this
+# one) exits through `NR::ExitThread` because its context has no valid LR,
+# while `loader_test_app` is compiled with `loader_test_exec` so its entry
+# returns a `u32` to the loader integration test. Defined before both
+# `kernel_unittest` and `blueos` so each
 # can graft the ELF path into its rustenv under the same gate.
 _exec_app_embed_enabled = board == "qemu_virt64_aarch64"
 if (_exec_app_embed_enabled) {
@@ -269,10 +273,12 @@ cbindgen("rust_wrapper") {
 # `exe` points at the non-testonly `boot_exec_app` twin rather than the
 # testonly `loader_test_app`: `gen_fat_image` does not forward `testonly` from
 # its invoker, so `user_app_fat` is non-testonly and GN forbids it from
-# depending on a testonly producer. `boot_exec_app` is byte-identical to
-# `loader_test_app` (same main.rs/linker/rustflags), so the shipped image is
-# unchanged. `exe_dst` decouples the runtime name (`/fat/exec_app.elf`) from
-# the build target name.
+# depending on a testonly producer. The two targets build the same
+# main.rs/linker/rustflags, but `loader_test_app` additionally sets
+# `loader_test_exec` so its entry returns instead of exiting the calling test
+# thread (see `exec_app/BUILD.gn`); `boot_exec_app` keeps the `NR::ExitThread`
+# exit required by the forged first user context. `exe_dst` decouples the
+# runtime name (`/fat/exec_app.elf`) from the build target name.
 if (board == "qemu_virt64_aarch64") {
   gen_fat_image("user_app_fat") {
     exe = "//kernel/loader/tests/inputs/exec_app:boot_exec_app"
@@ -280,8 +286,9 @@ if (board == "qemu_virt64_aarch64") {
     files = [
       {
         src = get_label_info(
-                   "//kernel/loader/tests/inputs/exec_launcher:exec_launcher",
-                   "root_out_dir") + "/bin/exec_launcher"
+                  "//kernel/loader/tests/inputs/exec_launcher:exec_launcher",
+                  "root_out_dir") + "/bin/exec_launcher"
+
         # FAT16 requires 8.3 names; `exec_launcher.elf` exceeds the 8-char base.
         # The launcher is never opened by name from the kernel (it is embedded
         # via `include_bytes!`), so the on-image name only needs to be unique.
@@ -289,6 +296,7 @@ if (board == "qemu_virt64_aarch64") {
       },
     ]
     deps = [ "//kernel/loader/tests/inputs/exec_launcher:exec_launcher" ]
+
     # FAT16 needs >= 4085 data clusters (rust-fatfs derives FatType from the
     # cluster count, ignoring the BPB FilSysType string). At 4096-byte clusters
     # a 4MiB image has only 1023 clusters -> read as FAT12 -> the 16-bit FAT

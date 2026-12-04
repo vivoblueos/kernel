@@ -13,7 +13,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 """Build a pre-populated FAT16 image for the QEMU virtio block device.
 
 The kernel's `FatFileSystem::new` (`vfs/fatfs.rs`) only falls back to
@@ -46,7 +45,6 @@ import pathlib
 import struct
 import sys
 
-
 SECTOR_SIZE = 512
 CLUSTER_SIZE = 4096
 SECTORS_PER_CLUSTER = CLUSTER_SIZE // SECTOR_SIZE  # 8
@@ -59,21 +57,26 @@ FAT_EOC = 0xFFF8  # end-of-cluster chain marker (FAT16)
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Build a populated FAT16 image for the QEMU block device")
-    parser.add_argument("--output", required=True,
+    parser.add_argument("--output",
+                        required=True,
                         help="Path to the FAT image to produce")
-    parser.add_argument("--size", default="32MiB",
+    parser.add_argument("--size",
+                        default="32MiB",
                         help="Image size, e.g. 32MiB, 8MiB, 512K (bytes). "
-                             "Must hold the FAT + root dir + all file data "
-                             "AND keep the cluster count >= 4085 so the "
-                             "volume is genuinely FAT16 (a too-small image "
-                             "is silently read as FAT12 and the 16-bit FAT "
-                             "entries are misdecoded).")
-    parser.add_argument("--volume-label", default="BLUEOS",
+                        "Must hold the FAT + root dir + all file data "
+                        "AND keep the cluster count >= 4085 so the "
+                        "volume is genuinely FAT16 (a too-small image "
+                        "is silently read as FAT12 and the 16-bit FAT "
+                        "entries are misdecoded).")
+    parser.add_argument("--volume-label",
+                        default="BLUEOS",
                         help="11-byte (padded) volume label")
-    parser.add_argument("files", nargs="*", metavar="SRC=DST",
+    parser.add_argument("files",
+                        nargs="*",
+                        metavar="SRC=DST",
                         help="Files to place at the image root. "
-                             "Each argument is `src_path=dest_name` "
-                             "(dest_name is an 8.3 name placed at the root).")
+                        "Each argument is `src_path=dest_name` "
+                        "(dest_name is an 8.3 name placed at the root).")
     return parser.parse_args()
 
 
@@ -82,9 +85,14 @@ def parse_size(text):
     if not text:
         raise ValueError("empty size")
     units = {
-        "": 1, "B": 1,
-        "K": 1024, "KB": 1024, "KiB": 1024,
-        "M": 1024 * 1024, "MB": 1024 * 1024, "MiB": 1024 * 1024,
+        "": 1,
+        "B": 1,
+        "K": 1024,
+        "KB": 1024,
+        "KiB": 1024,
+        "M": 1024 * 1024,
+        "MB": 1024 * 1024,
+        "MiB": 1024 * 1024,
     }
     number = ""
     idx = 0
@@ -114,16 +122,14 @@ def parse_file_specs(specs):
     parsed = []
     for spec in specs:
         if "=" not in spec:
-            raise ValueError(
-                f"file spec must be SRC=DST, got {spec!r}")
+            raise ValueError(f"file spec must be SRC=DST, got {spec!r}")
         src, dst = spec.split("=", 1)
         src = src.strip()
         dst = dst.strip()
         if not src or not dst:
             raise ValueError(f"empty src or dst in {spec!r}")
         if "/" in dst or "\\" in dst:
-            raise ValueError(
-                f"dest must be a flat root entry, got {dst!r}")
+            raise ValueError(f"dest must be a flat root entry, got {dst!r}")
         # Validate 8.3: NAME.EXT, NAME ≤ 8 chars, EXT ≤ 3 chars.
         if "." in dst:
             base, _, ext = dst.partition(".")
@@ -133,8 +139,7 @@ def parse_file_specs(specs):
             raise ValueError(
                 f"dest must be valid 8.3 (base ≤ 8, ext ≤ 3): {dst!r}")
         if not all(c.isalnum() or c in "_-." for c in dst):
-            raise ValueError(
-                f"dest contains invalid characters: {dst!r}")
+            raise ValueError(f"dest contains invalid characters: {dst!r}")
         parsed.append((src, dst))
     return parsed
 
@@ -161,18 +166,13 @@ def build_image(output_path, image_bytes, label, files):
     # filled quickly once the vfs test creates a directory tree, so give it
     # real headroom. The cost is one sector per 16 entries (16 KiB here).
     root_entries = 512
-    root_dir_sectors = (
-        (root_entries * 32) + (SECTOR_SIZE - 1)
-    ) // SECTOR_SIZE
+    root_dir_sectors = ((root_entries * 32) + (SECTOR_SIZE - 1)) // SECTOR_SIZE
 
     # Cluster count assuming zero data first, to size the FAT, then recompute
     # with the FAT size fixed (one iteration converges for these magnitudes).
     def cluster_count(fat_sectors):
-        first_data_sector = (
-            reserved_sectors
-            + num_fats * fat_sectors
-            + root_dir_sectors
-        )
+        first_data_sector = (reserved_sectors + num_fats * fat_sectors +
+                             root_dir_sectors)
         data_sectors = total_sectors - first_data_sector
         return data_sectors // SECTORS_PER_CLUSTER
 
@@ -209,11 +209,8 @@ def build_image(output_path, image_bytes, label, files):
             f"{FAT16_MIN_CLUSTERS * CLUSTER_SIZE} bytes of data area; raise "
             f"--size (e.g. 32MiB).")
 
-    first_data_sector = (
-        reserved_sectors
-        + num_fats * fat_sectors
-        + root_dir_sectors
-    )
+    first_data_sector = (reserved_sectors + num_fats * fat_sectors +
+                         root_dir_sectors)
 
     # Lay out the image as a bytearray.
     image = bytearray(image_bytes)
@@ -224,30 +221,30 @@ def build_image(output_path, image_bytes, label, files):
     # OEM name (8 bytes)
     image[3:11] = b"MSWIN4.1"
     # BPB:
-    struct.pack_into("<H", image, 11, SECTOR_SIZE)             # BytsPerSec
-    image[13] = SECTORS_PER_CLUSTER                            # SecPerClus
-    struct.pack_into("<H", image, 14, reserved_sectors)        # RsvdSecCnt
-    image[16] = num_fats                                       # NumFATs
-    struct.pack_into("<H", image, 17, root_entries)            # RootEntCnt
+    struct.pack_into("<H", image, 11, SECTOR_SIZE)  # BytsPerSec
+    image[13] = SECTORS_PER_CLUSTER  # SecPerClus
+    struct.pack_into("<H", image, 14, reserved_sectors)  # RsvdSecCnt
+    image[16] = num_fats  # NumFATs
+    struct.pack_into("<H", image, 17, root_entries)  # RootEntCnt
     if total_sectors < 0x10000:
-        struct.pack_into("<H", image, 19, total_sectors)       # TotSec16
-        struct.pack_into("<I", image, 32, 0)                   # TotSec32
+        struct.pack_into("<H", image, 19, total_sectors)  # TotSec16
+        struct.pack_into("<I", image, 32, 0)  # TotSec32
     else:
         struct.pack_into("<H", image, 19, 0)
-        struct.pack_into("<I", image, 32, total_sectors)       # TotSec32
-    image[21] = 0xF8                                           # Media (fixed)
-    struct.pack_into("<H", image, 22, fat_sectors)             # FATSz16
-    struct.pack_into("<H", image, 24, 63)                      # SecPerTrk
-    struct.pack_into("<H", image, 26, 255)                     # NumHeads
-    struct.pack_into("<I", image, 28, 0)                       # HiddSec
+        struct.pack_into("<I", image, 32, total_sectors)  # TotSec32
+    image[21] = 0xF8  # Media (fixed)
+    struct.pack_into("<H", image, 22, fat_sectors)  # FATSz16
+    struct.pack_into("<H", image, 24, 63)  # SecPerTrk
+    struct.pack_into("<H", image, 26, 255)  # NumHeads
+    struct.pack_into("<I", image, 28, 0)  # HiddSec
     # Extended BPB (FAT16):
-    image[36] = 0x80                                           # DrvNum
-    image[37] = 0                                              # Reserved1
-    image[38] = 0x29                                           # BootSig
-    struct.pack_into("<I", image, 39, 0x12345678)              # VolID
+    image[36] = 0x80  # DrvNum
+    image[37] = 0  # Reserved1
+    image[38] = 0x29  # BootSig
+    struct.pack_into("<I", image, 39, 0x12345678)  # VolID
     vol_label = label.encode("ascii", "replace")[:11]
     image[43:43 + 11] = vol_label.ljust(11, b" ")
-    image[54:62] = b"FAT16   "                                  # FilSysType
+    image[54:62] = b"FAT16   "  # FilSysType
     # Boot signature.
     image[510] = 0x55
     image[511] = 0xAA
@@ -256,8 +253,8 @@ def build_image(output_path, image_bytes, label, files):
     fat_start = reserved_sectors * SECTOR_SIZE
     # Entry 0: media byte + 0xFF (low 8 bits = media, rest = 0xFF).
     fat = bytearray(fat_sectors * SECTOR_SIZE)
-    struct.pack_into("<H", fat, 0, 0xFF00 | 0xF8)   # media descriptor pattern
-    struct.pack_into("<H", fat, 2, FAT_EOC)         # entry 1: reserved EOC
+    struct.pack_into("<H", fat, 0, 0xFF00 | 0xF8)  # media descriptor pattern
+    struct.pack_into("<H", fat, 2, FAT_EOC)  # entry 1: reserved EOC
 
     next_cluster = 2  # first usable data cluster
 
@@ -293,13 +290,12 @@ def build_image(output_path, image_bytes, label, files):
                 cur = next_cluster + i
                 nxt = next_cluster + i + 1
                 is_last = (i == n_clusters - 1)
-                struct.pack_into(
-                    "<H", fat, cur * 2,
-                    FAT_EOC if is_last else nxt)
+                struct.pack_into("<H", fat, cur * 2,
+                                 FAT_EOC if is_last else nxt)
                 # Write the cluster's bytes into the data region.
-                cluster_byte = (
-                    (first_data_sector + (cur - 2) * SECTORS_PER_CLUSTER)
-                    * SECTOR_SIZE)
+                cluster_byte = ((first_data_sector +
+                                 (cur - 2) * SECTORS_PER_CLUSTER) *
+                                SECTOR_SIZE)
                 chunk = data[i * CLUSTER_SIZE:(i + 1) * CLUSTER_SIZE]
                 image[cluster_byte:cluster_byte + len(chunk)] = chunk
             next_cluster += n_clusters
@@ -342,13 +338,13 @@ def build_image(output_path, image_bytes, label, files):
         e[8:11] = ext_field
         e[11] = 0x20  # ATTR_ARCHIVE
         e[12] = ntres_base_lower | ntres_ext_lower  # NTRes (lowercase bits)
-        e[13] = 0     # CrtTimeTenth
-        struct.pack_into("<H", e, 14, fat_time)   # CrtTime
-        struct.pack_into("<H", e, 16, fat_date)   # CrtDate
-        struct.pack_into("<H", e, 18, fat_date)   # LstAccDate
+        e[13] = 0  # CrtTimeTenth
+        struct.pack_into("<H", e, 14, fat_time)  # CrtTime
+        struct.pack_into("<H", e, 16, fat_date)  # CrtDate
+        struct.pack_into("<H", e, 18, fat_date)  # LstAccDate
         struct.pack_into("<H", e, 20, ((fat_time >> 11) & 0x1F))  # FstClusHI
-        struct.pack_into("<H", e, 22, fat_time)   # WrtTime
-        struct.pack_into("<H", e, 24, fat_date)   # WrtDate
+        struct.pack_into("<H", e, 22, fat_time)  # WrtTime
+        struct.pack_into("<H", e, 24, fat_date)  # WrtDate
         struct.pack_into("<H", e, 26, first_cluster & 0xFFFF)  # FstClusLO
         struct.pack_into("<I", e, 28, len(data))  # FileSize
         root[root_slot * 32:root_slot * 32 + 32] = e
@@ -372,7 +368,7 @@ def main():
     files = parse_file_specs(args.files)
     if not files:
         print("warning: no files given; image will be an empty FAT16 volume",
-          file=sys.stderr)
+              file=sys.stderr)
     build_image(args.output, image_bytes, args.volume_label, files)
     return 0
 

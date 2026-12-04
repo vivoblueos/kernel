@@ -71,7 +71,11 @@ impl<'a> VfsElfReader<'a> {
         );
         LoadError::new(
             LoadErrorKind::Io,
-            ErrorContext::FileRange { offset, len, file_len },
+            ErrorContext::FileRange {
+                offset,
+                len,
+                file_len,
+            },
         )
     }
 }
@@ -99,13 +103,21 @@ impl ElfReader for VfsElfReader<'_> {
         let end = offset.checked_add(len).ok_or_else(|| {
             LoadError::new(
                 LoadErrorKind::IntegerOverflow,
-                ErrorContext::FileRange { offset, len, file_len },
+                ErrorContext::FileRange {
+                    offset,
+                    len,
+                    file_len,
+                },
             )
         })?;
         if end > file_len {
             return Err(LoadError::new(
                 LoadErrorKind::OutOfBounds,
-                ErrorContext::FileRange { offset, len, file_len },
+                ErrorContext::FileRange {
+                    offset,
+                    len,
+                    file_len,
+                },
             ));
         }
 
@@ -113,8 +125,8 @@ impl ElfReader for VfsElfReader<'_> {
         // `dst` is filled or EOF (ENODATA). We have already bounds-checked
         // against `file_len`, so EOF inside the call is an I/O error rather
         // than a benign short read.
-        self.file.read_exact_at(offset, dst).map_err(|err| {
-            Self::io_error(err, offset, len, file_len)
-        })
+        self.file
+            .read_exact_at(offset, dst)
+            .map_err(|err| Self::io_error(err, offset, len, file_len))
     }
 }

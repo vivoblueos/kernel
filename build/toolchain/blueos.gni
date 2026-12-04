@@ -67,9 +67,7 @@ template("gen_fat_image") {
         assert(defined(entry.src), "gen_fat_image: each file needs `src`")
         assert(defined(entry.dst), "gen_fat_image: each file needs `dst`")
         inputs += [ entry.src ]
-        file_args += [
-          rebase_path(entry.src) + "=" + entry.dst,
-        ]
+        file_args += [ rebase_path(entry.src) + "=" + entry.dst ]
       }
     }
 
@@ -104,13 +102,13 @@ template("gen_fat_image") {
     }
 
     args = [
-      "--output",
-      rebase_path(_img_path),
-      "--size",
-      _size,
-      "--volume-label",
-      _label,
-    ] + file_args
+             "--output",
+             rebase_path(_img_path),
+             "--size",
+             _size,
+             "--volume-label",
+             _label,
+           ] + file_args
 
     outputs = [ _img_path ]
   }
@@ -258,6 +256,7 @@ template("gen_qemu_runner") {
 
   action(target_name) {
     script = "//build/scripts/gen_qemu_runner.py"
+
     # `inputs` may be forwarded from the invoker by
     # `forward_variables_from` above; otherwise default to empty so the
     # `prebuilt_block_img` block below can use `inputs +=` without hitting an
@@ -299,6 +298,7 @@ template("gen_qemu_runner") {
         _block_img_path,
       ]
     }
+
     # A pre-populated block image produced by another target (e.g.
     # `gen_fat_image`). Unlike `block_img` (which the runner script creates
     # empty via `dd` at launch time), this path is a build artifact already on
@@ -306,6 +306,7 @@ template("gen_qemu_runner") {
     # `/fat/exec_app.elf`) survives to boot.
     if (defined(prebuilt_block_img)) {
       _pb_label = prebuilt_block_img
+
       # `gen_fat_image` declares its single output as
       # `${target_gen_dir}/${target_name}.img` (gen/, not obj/). Resolve the
       # path with the same key so `inputs` matches the producer's declared

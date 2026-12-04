@@ -180,7 +180,9 @@ unsafe fn release_metadata(
         // SAFETY: the caller transfers exclusive ownership of the slot, and the
         // bitmap proves it is still occupied, so dropping its `Mapping` once is
         // sound.
-        unsafe { core::ptr::drop_in_place(mapping); }
+        unsafe {
+            core::ptr::drop_in_place(mapping);
+        }
         h.occupied &= !(1u64 << slot);
         if h.occupied == 0 {
             if h.prev == 0 {
@@ -188,12 +190,16 @@ unsafe fn release_metadata(
             } else {
                 // SAFETY: a non-zero `prev` is a live pool page header, and the
                 // pool lock serializes list updates.
-                unsafe { (*(h.prev as *mut PoolPage)).next = h.next; }
+                unsafe {
+                    (*(h.prev as *mut PoolPage)).next = h.next;
+                }
             }
             if h.next != 0 {
                 // SAFETY: a non-zero `next` is a live pool page header, and the
                 // pool lock serializes list updates.
-                unsafe { (*(h.next as *mut PoolPage)).prev = h.prev; }
+                unsafe {
+                    (*(h.next as *mut PoolPage)).prev = h.prev;
+                }
             }
             true
         } else {
@@ -329,7 +335,10 @@ unsafe impl PageSource for VmapSource {
         // SAFETY: `node` is the live descriptor indexed for this span; the object
         // heap has detached it, so reading its link slot cannot race with a
         // concurrent detach.
-        assert!(unsafe { node.as_ref().detached() }, "object heap still owns mapping");
+        assert!(
+            unsafe { node.as_ref().detached() },
+            "object heap still owns mapping"
+        );
         // SAFETY: `allocate` mapped exactly this span through `map_heap`, and the
         // heap's release contract guarantees no CPU is using the range anymore,
         // so unmapping it here is balanced.

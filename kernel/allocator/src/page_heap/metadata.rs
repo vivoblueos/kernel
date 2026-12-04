@@ -85,7 +85,9 @@ impl Area {
     /// to `self`), so writing `kind` cannot race with `kind`/`set_kind`.
     pub(crate) unsafe fn set_kind(&self, kind: Kind) {
         // SAFETY: the caller guarantees exclusive access to the `UnsafeCell`.
-        unsafe { *self.kind.get() = kind; }
+        unsafe {
+            *self.kind.get() = kind;
+        }
     }
 
     /// Whether the object heap has detached this descriptor.
@@ -103,7 +105,9 @@ impl Area {
     /// provenance covers the pages described by this area.
     pub(crate) unsafe fn attach(&self, start: NonNull<u8>) {
         // SAFETY: exclusive access is guaranteed by the caller's index lock.
-        unsafe { *self.payload.get() = Some(start); }
+        unsafe {
+            *self.payload.get() = Some(start);
+        }
     }
 
     /// # Safety

@@ -103,9 +103,9 @@ impl CodeCache for Aarch64CodeCache {
                 // active per path 3); `DC CVAU` is a side-effecting register
                 // operation with no soundness precondition beyond mapping.
                 unsafe { clean_d_cache_line(line_start as usize) };
-                line_start = line_start
-                    .checked_add(d_line as u64)
-                    .ok_or_else(|| LoadError::new(LoadErrorKind::IntegerOverflow, ErrorContext::None))?;
+                line_start = line_start.checked_add(d_line as u64).ok_or_else(|| {
+                    LoadError::new(LoadErrorKind::IntegerOverflow, ErrorContext::None)
+                })?;
             }
         }
 
