@@ -42,12 +42,16 @@ fn verify(tree: &Tree, expected: &BTreeSet<usize>) {
         upper: Option<usize>,
     ) -> usize {
         let Some(node) = node else { return 0 };
-        let key = node.as_ref().key;
+        // SAFETY: `node` comes from `Tree::root` or a live node's links, so it
+        // points at a node owned by this tree.
+        let key = unsafe { node.as_ref() }.key;
         assert!(lower.is_none_or(|lower| lower < key));
         assert!(upper.is_none_or(|upper| key < upper));
-        let links = Tree::links(node).read();
-        let left = walk(links.left, lower, Some(key));
-        let right = walk(links.right, Some(key), upper);
+        // SAFETY: `node` is live (see above); `links` reads its inline link
+        // storage, which is not mutated concurrently through `&Tree`.
+        let links = unsafe { Tree::links(node).read() };
+        let left = unsafe { walk(links.left, lower, Some(key)) };
+        let right = unsafe { walk(links.right, Some(key), upper) };
         assert!(left.abs_diff(right) <= 1, "unbalanced node {key}");
         assert_eq!(links.height as usize, 1 + left.max(right));
         links.height as usize
