@@ -17,23 +17,20 @@ import("//build/templates/build_template.gni")
 import("//build/toolchain/blueos.gni")
 import("//kernel/scal/features.gni")
 
-_loader_unittest_boards = [
-  "qemu_riscv32",
-  "qemu_riscv64",
-  "qemu_virt64_aarch64",
-]
-_loader_unittest_enabled = !coverage && !profile &&
-                           filter_include(_loader_unittest_boards, [ board ]) !=
-                           [] && syscall_mode != "linux_abi"
+# Keep execution checks within the profiles published by this crate. Both the
+# integration test and the unit test image are booted under the board QEMU.
+_loader_execution_enabled = board_toolchain_info.current_cpu == "riscv32" ||
+                            board_toolchain_info.current_cpu == "riscv64" ||
+                            board_toolchain_info.current_cpu == "aarch64"
 
 group("check_loader") {
   testonly = true
   deps = []
-  if (syscall_mode != "linux_abi") {
-    deps += [ "tests:run_loader_integration_test" ]
-  }
-  if (_loader_unittest_enabled) {
+  if (_loader_execution_enabled) {
     deps += [ ":run_loader_unittest" ]
+  }
+  if (_loader_execution_enabled && syscall_mode != "linux_abi") {
+    deps += [ "tests:run_loader_integration_test" ]
   }
 }
 
@@ -56,18 +53,14 @@ if (coverage || profile) {
 build_rust("blueos_loader") {
   crate_type = "rlib"
   sources = [ "src/lib.rs" ]
-  deps = [
-    "//external/rust:goblin",
-    "//kernel/infra:blueos_infra",
-    "//libs/librs",
-  ]
+  deps = [ "//external/rust:goblin" ]
 }
 
 run_clippy("blueos_loader_clippy") {
   deps = [ ":blueos_loader" ]
 }
 
-if (_loader_unittest_enabled) {
+if (_loader_execution_enabled) {
   build_rust("loader_unittest") {
     testonly = true
     crate_type = "bin"
@@ -76,29 +69,45 @@ if (_loader_unittest_enabled) {
     deps = [
       "//external/rust:goblin",
       "//external/rust:semihosting",
-      "//kernel/infra:blueos_infra",
       "//kernel/rsrt",
       "//libs/librs",
     ]
 
-    if (board == "qemu_virt64_aarch64") {
-      deps += [ "//build/boards/qemu_virt64_aarch64:default_linker_script" ]
-    }
+    # Some boards generate their linker script; take the dependency from the
+    # board so the generated input has a path from this target.
+    deps += filter_include(board_deps,
+                           [ "//build/boards/${board}:default_linker_script" ])
     configs += [ "//build/boards/${board}:kernel_config" ]
     rustflags = [ "--test" ]
     linker_script = default_linker_script
     proc_macro_deps = [ "//kernel/test_harness:blueos_test_macro" ]
   }
 
-  gen_qemu_runner("loader_unittest_runner") {
-    testonly = true
-    img = ":loader_unittest"
-    qemu = qemu_exe
-    machine = qemu_machine
-    semihosting = true
-    qemu_args = qemu_extra_args
-    block_img = "loader_unittest_block.img"
-    block_args = qemu_block_args
+  if (defined(qemu_use_esp32_loader) && qemu_use_esp32_loader) {
+    gen_esp32_qemu_runner("loader_unittest_runner") {
+      testonly = true
+      elf = ":loader_unittest"
+      chip = "${chip}"
+      bootloader = qemu_esp32_bootloader_bin
+      partition_table = qemu_esp32_partition_table_bin
+      qemu = qemu_exe
+      machine = qemu_machine
+      semihosting = true
+      qemu_args = qemu_extra_args
+      net_args = qemu_net_args
+      block_args = qemu_block_args
+    }
+  } else {
+    gen_qemu_runner("loader_unittest_runner") {
+      testonly = true
+      img = ":loader_unittest"
+      qemu = qemu_exe
+      machine = qemu_machine
+      semihosting = true
+      qemu_args = qemu_extra_args
+      block_img = "loader_unittest_block.img"
+      block_args = qemu_block_args
+    }
   }
 
   run_qemu_check("run_loader_unittest") {
@@ -116,11 +125,11 @@ if (_loader_unittest_enabled) {
 group("check_loader_by_clippy") {
   testonly = true
   deps = [ ":blueos_loader_clippy" ]
-  if (syscall_mode != "linux_abi") {
-    deps += [ "tests/integration_test:loader_integration_test_clippy" ]
-  }
-  if (_loader_unittest_enabled) {
+  if (_loader_execution_enabled) {
     deps += [ ":loader_unittest_clippy" ]
+  }
+  if (_loader_execution_enabled && syscall_mode != "linux_abi") {
+    deps += [ "tests/integration_test:loader_integration_test_clippy" ]
   }
   if (coverage || profile) {
     deps += [ ":common_cov" ]

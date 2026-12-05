@@ -13,14 +13,25 @@
 // limitations under the License.
 
 pub(crate) mod asm;
+#[cfg(paging)]
+pub(crate) mod cache;
+pub(crate) mod cpu;
 mod exception;
 pub mod irq;
 pub(crate) mod mmu;
+#[cfg(paging)]
+pub(crate) mod page;
 pub(crate) mod psci;
 pub(crate) mod vector;
 pub(crate) mod virt;
 
-use crate::{mm::VirtualAddress, scheduler};
+#[cfg(paging)]
+pub use cache::Aarch64CodeCache;
+
+use crate::{
+    mm::{PhysicalAddress, VirtualAddress},
+    scheduler,
+};
 use aarch64_cpu::{
     asm::wfi,
     registers::{Readable, Writeable, DAIF, MPIDR_EL1, SP},
@@ -33,6 +44,7 @@ use core::{
         atomic::{AtomicU8, Ordering},
     },
 };
+use cpu::{cpu_affinity, cpu_id_from_mpidr};
 use scheduler::ContextSwitchHookHolder;
 
 pub(crate) const NR_SWITCH: usize = !0;
@@ -40,12 +52,20 @@ pub(crate) const NR_SWITCH: usize = !0;
 // Temporary stack used during early boot (before MMU is enabled).
 #[repr(C, align(16))]
 pub struct TempBootStack([u8; 4096]);
-pub static mut TEMP_BOOT_STACK: TempBootStack = TempBootStack([0u8; 4096]);
+#[used]
+#[cfg_attr(compatible_old_toolchain, link_section = ".temp_boot_stack")]
+#[cfg_attr(
+    not(compatible_old_toolchain),
+    unsafe(link_section = ".temp_boot_stack")
+)]
+pub static mut TEMP_BOOT_STACK: [TempBootStack; blueos_kconfig::CONFIG_NUM_CORES as usize] =
+    [const { TempBootStack([0u8; 4096]) }; blueos_kconfig::CONFIG_NUM_CORES as usize];
 
 #[macro_export]
 macro_rules! enter_el1 {
     () => {
-        "
+        concat!(
+            "
         mrs x0, cpacr_el1
         orr x0, x0, #(0x3 << 20)
         msr cpacr_el1, x0
@@ -60,8 +80,9 @@ macro_rules! enter_el1 {
         // We reserve the top 4KB of each core's 16KB chunk for EL2.
         adrp x1, {stack_end}
         add x1, x1, :lo12:{stack_end}
-        mrs x9, mpidr_el1
-        and x9, x9, #0xff
+        ",
+            $crate::aarch64_read_cpu_id!(),
+            "
         lsl x9, x9, #14
         sub x1, x1, x9
         mov sp, x1
@@ -76,10 +97,13 @@ macro_rules! enter_el1 {
         // Enable EL1 MMU while still in EL2.
         adrp x4, {tmp_stack}
         add x4, x4, :lo12:{tmp_stack}
-        add x4, x4, #0x1000
+        ",
+            $crate::aarch64_read_cpu_id!(),
+            "
+        add x9, x9, #1
+        add x4, x4, x9, lsl #12
         mov sp, x4
         bl {init_el1_enable_mmu}
-        bl {init_el1_boot_linearmap}
         mov sp, x19
         // Set EL1 entry and enter.
         ldr x12, ={kernel_virt_start}
@@ -92,11 +116,18 @@ macro_rules! enter_el1 {
         adrp x2, {cont}
         add x2, x2, :lo12:{cont}
         add x2, x2, x12
-        // adr is PC-relative
-        adr x3, {entry}
+        // `adrp`+`:lo12:` instead of `adr` for distance-independence: in
+        // large builds (notably the `kernel_unittest` test binary, whose
+        // monomorphized generics push `_start` and `jump_to_high_va` >1MB
+        // apart) the ±1MB range of `R_AARCH64_ADR_PREL_LO21` overflows.
+        // `adrp` resolves to the same PC-relative physical address as `adr`
+        // (the identity mapping is still live here) but tolerates ±4GB.
+        adrp x3, {entry}
+        add x3, x3, :lo12:{entry}
         msr elr_el2, x3
         eret
         "
+        )
     };
 }
 
@@ -128,9 +159,11 @@ macro_rules! arch_bootstrap {
             entry = sym $crate::arch::aarch64::jump_to_high_va,
             virt_init = sym $crate::arch::aarch64::virt::virt_init,
             init_el1_enable_mmu = sym $crate::arch::aarch64::mmu::init_el1_enable_mmu,
-            init_el1_boot_linearmap = sym $crate::arch::aarch64::mmu::init_el1_boot_linearmap,
             kernel_virt_start = const $crate::arch::aarch64::mmu::KERNEL_VIRT_START,
             tmp_stack = sym $crate::arch::aarch64::TEMP_BOOT_STACK,
+            cpu_affinities = sym $crate::arch::aarch64::cpu::CPU_AFFINITIES,
+            cpu_count = const blueos_kconfig::CONFIG_NUM_CORES,
+            mpidr_mask = const $crate::arch::aarch64::cpu::MPIDR_HWID_BITMASK,
             stack_start = sym $stack_start,
             stack_end = sym $stack_end,
             cont = sym $cont,
@@ -181,6 +214,8 @@ macro_rules! aarch64_save_context {
         str x8, [sp, #{elr}]
         mrs x8, spsr_el1
         str x8, [sp, #{spsr}]
+        mrs x8, sp_el0
+        str x8, [sp, #{sp_el0}]
         stp q0, q1, [sp, #{v0}]
         stp q2, q3, [sp, #{v2}]
         stp q4, q5, [sp, #{v4}]
@@ -200,7 +235,7 @@ macro_rules! aarch64_save_context {
         mrs x8, fpcr
         str x8, [sp, #{fpcr}]
         mrs x8, fpsr
-        str x8, [sp, #{fpsr}]   
+        str x8, [sp, #{fpsr}]
         "
     };
 }
@@ -234,6 +269,15 @@ macro_rules! aarch64_restore_context {
         msr spsr_el1, x9
         ldr x8, [sp, #{elr}]
         msr elr_el1, x8
+        // Returning to EL0 (SPSR.M[3:0] == 0b0000 → bit 2 clear): install the
+        // saved sp_el0 as SP_EL0 before `eret`. EL1 returns (EL1t/EL1h, bit 2
+        // set) keep running on SP_EL1 and skip this write.
+        tbz x9, #2, 1f
+        b 2f
+1:
+        ldr x8, [sp, #{sp_el0}]
+        msr sp_el0, x8
+2:
         ldp x0, x1, [sp, #{x0}]
         ldp x2, x3, [sp, #{x2}]
         ldp x4, x5, [sp, #{x4}]
@@ -289,7 +333,7 @@ pub struct Context {
     pub lr: usize, // x30
     pub elr: usize,
     pub spsr: usize,
-    pub padding: usize,
+    pub sp_el0: usize,
     pub v0: [u64; 2],
     pub v1: [u64; 2],
     pub v2: [u64; 2],
@@ -333,6 +377,21 @@ impl Context {
         self
     }
 
+    /// Forge the first-entry context for a user thread.
+    ///
+    /// `spsr = 0b0000` selects EL0t with IRQ unmasked, so the shared
+    /// trap-return path (`aarch64_restore_context!` + `eret`) drops to EL0 at
+    /// `pc` with `sp_el0` installed as SP_EL0. Kernel threads keep using
+    /// [`Context::init`] (EL1h, SP_EL1); their `sp_el0` stays 0 and is never
+    /// written back, since the restore path only loads SP_EL0 for EL0 returns.
+    #[inline]
+    pub(crate) fn init_user(&mut self, pc: usize, sp: usize) -> &mut Self {
+        self.spsr = 0b0000;
+        self.elr = pc;
+        self.sp_el0 = sp;
+        self
+    }
+
     // We are following C-ABI, since Rust ABI is not stabilized.
     // FIXME: rustc miscompiles it if inlined.
     #[inline(never)]
@@ -360,6 +419,54 @@ impl Context {
     pub(crate) fn set_return_value(&mut self, val: usize) -> &mut Self {
         self.x0 = val;
         self
+    }
+
+    /// Replace the active syscall-return frame with a fresh user image.
+    pub(crate) fn replace_current_user_image(&mut self, entry: usize, stack: usize) {
+        self.init_user(entry, stack);
+        self.x0 = 0;
+        self.x1 = 0;
+        self.x2 = 0;
+        self.x3 = 0;
+        self.x4 = 0;
+        self.x5 = 0;
+        self.x6 = 0;
+        self.x7 = 0;
+        self.x8 = 0;
+        self.x9 = 0;
+        self.x10 = 0;
+        self.x11 = 0;
+        self.x12 = 0;
+        self.x13 = 0;
+        self.x14 = 0;
+        self.x15 = 0;
+        self.x16 = 0;
+        self.x17 = 0;
+        self.x18 = 0;
+        self.x19 = 0;
+        self.x20 = 0;
+        self.x21 = 0;
+        self.x22 = 0;
+        self.x23 = 0;
+        self.x24 = 0;
+        self.x25 = 0;
+        self.x26 = 0;
+        self.x27 = 0;
+        self.x28 = 0;
+        self.fp = 0;
+        self.lr = entry;
+    }
+
+    /// Locate the live EL0 syscall-return frame on the current user thread's
+    /// kernel stack.
+    pub(crate) fn current_el0_svc_frame() -> *mut Context {
+        let current = crate::scheduler::current_thread();
+        let top = current.stack_base() + current.stack_size();
+        let align = core::mem::align_of::<Context>();
+        let size = core::mem::size_of::<Context>();
+        let base = top - (size + align);
+        let padding = (align - base % align) % align;
+        (base + padding) as *mut Context
     }
 }
 
@@ -481,11 +588,10 @@ pub(crate) extern "C" fn jump_to_high_va() -> ! {
 pub(crate) extern "C" fn init() -> ! {
     unsafe {
         core::arch::naked_asm!(
+            crate::aarch64_read_cpu_id!(),
             "
                 // set sp
-                mrs x8, mpidr_el1
-                and x8, x8, #0Xff
-                lsl x8, x8, #14
+                lsl x8, x9, #14
                 sub sp, x1, x8
                 // Code, stack and runtime MMIO now use the TTBR1 high mapping.
                 // Drop the TTBR0 boot identity mapping on every platform.
@@ -497,7 +603,10 @@ pub(crate) extern "C" fn init() -> ! {
                 isb
                 // branch to a far address
                 br x2
-                "
+                ",
+            cpu_affinities = sym cpu::CPU_AFFINITIES,
+            cpu_count = const blueos_kconfig::CONFIG_NUM_CORES,
+            mpidr_mask = const cpu::MPIDR_HWID_BITMASK,
         )
     }
 }
@@ -542,7 +651,35 @@ pub unsafe extern "C" fn enable_local_irq() {
 
 #[inline]
 pub extern "C" fn current_cpu_id() -> usize {
-    MPIDR_EL1.read(MPIDR_EL1::Aff0) as usize
+    cpu_id_from_mpidr(MPIDR_EL1.get() as usize).expect("CPU affinity missing from board topology")
+}
+
+/// Switch this CPU's user address space from the outgoing thread's root to the
+/// incoming thread's root.
+///
+/// Cross-arch entry point: the scheduler calls `arch::switch_user_address_space`
+/// uniformly, and each architecture's top-level module provides this function
+/// via the `pub use <arch>::*` re-export in `arch/mod.rs`. On aarch64 this
+/// delegates to [`mmu::switch_user_address_space`], which owns the TTBR0/TCR/TLB
+/// sequence. `prev`/`next` are the outgoing/incoming thread's roots (`None` for
+/// a kernel/idle thread). This function holds no per-CPU cache — the scheduler
+/// derives both roots from the threads themselves.
+#[inline]
+pub(crate) fn switch_user_address_space(
+    prev: Option<PhysicalAddress>,
+    next: Option<PhysicalAddress>,
+) {
+    #[cfg(paging)]
+    {
+        mmu::switch_user_address_space(prev, next);
+    }
+    // Without paging there are no user address spaces, so both args are always
+    // `None` and there is nothing to switch. The function exists for ABI
+    // uniformity so the scheduler needs no `#[cfg]`.
+    #[cfg(not(paging))]
+    {
+        let _ = (prev, next);
+    }
 }
 
 #[inline(always)]
@@ -586,7 +723,12 @@ pub fn secondary_cpu_setup(psci_base: u32) {
     ))
     .into_raw();
     for i in 1..blueos_kconfig::CONFIG_NUM_CORES {
-        psci::cpu_on(psci_base, i as usize, secondary_entry, 0);
+        let affinity = cpu_affinity(i as usize);
+        let result = psci::cpu_on(psci_base, affinity, secondary_entry, 0);
+        if result != 0 {
+            crate::kearly_println!("[SMP] CPU{}: PSCI CPU_ON failed: {}", i, result);
+            panic!("PSCI CPU_ON failed");
+        }
     }
 }
 #[unsafe(naked)]
@@ -607,19 +749,5 @@ pub(crate) extern "C" fn switch_stack(
 }
 
 pub(crate) extern "C" fn send_ipi(target_core_id: usize) {
-    let aff1 = 0u64;
-    let aff2 = 0u64;
-    let aff3 = 0u64;
-    let target_list = 1u64 << target_core_id;
-    let int_id = 1u64;
-
-    let sgi_val: u64 = (aff3 << 48) | (aff2 << 32) | (int_id << 24) | (aff1 << 16) | (target_list);
-    unsafe {
-        core::arch::asm!(
-            "msr ICC_SGI1R_EL1, {x}",
-            "isb",
-            x = in(reg) sgi_val,
-            options(nomem, nostack)
-        );
-    }
+    irq::send_sgi_to_cpu(irq::IrqNumber::new(1), target_core_id);
 }
