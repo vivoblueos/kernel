@@ -14,9 +14,12 @@
 
 use crate::{
     arch,
-    sync::spinlock::{SpinLock, SpinLockGuard},
+    sync::{
+        local_context,
+        spinlock::{SpinLockIrq, SpinLockIrqGuard},
+    },
     thread::ThreadNode,
-    types::{Arc, ArcList, AtomicUint, IntrusiveAdapter, Uint},
+    types::{Arc, ArcList, AtomicUint, IntrusiveAdapter, NotThreadSafe, Uint},
 };
 pub use blueos_infra::storage::Storage;
 use core::{
@@ -26,43 +29,24 @@ use core::{
     sync::atomic::{compiler_fence, AtomicUsize, Ordering},
 };
 
+/// One CPU-local, counted mask of kernel interrupts. A borrow proves the mask
+/// stays active. The last owner restores the state saved by the first.
 #[derive(Debug)]
 #[must_use]
-pub struct DisableInterruptGuard {
-    old: usize,
-}
+pub struct DisableInterruptGuard(NotThreadSafe);
 
 impl DisableInterruptGuard {
-    #[inline]
+    #[inline(always)]
     pub fn new() -> Self {
-        Self {
-            old: arch::disable_local_irq_save(),
-        }
+        local_context::enter_irq();
+        Self(NotThreadSafe)
     }
 }
 
 impl Drop for DisableInterruptGuard {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
-        unsafe { arch::enable_local_irq_restore(self.old) };
-    }
-}
-
-#[must_use]
-pub struct PlainDisableInterruptGuard;
-
-impl PlainDisableInterruptGuard {
-    #[inline]
-    pub fn new() -> Self {
-        arch::disable_local_irq();
-        Self
-    }
-}
-
-impl Drop for PlainDisableInterruptGuard {
-    #[inline]
-    fn drop(&mut self) {
-        unsafe { arch::enable_local_irq() };
+        local_context::exit_irq();
     }
 }
 
@@ -274,7 +258,7 @@ impl Drop for PerCpuVarAccessGuard {
 }
 
 pub struct ArcBufferingQueue<T: Sized, A: IntrusiveAdapter<T>, const N: usize> {
-    queues: [SpinLock<ArcList<T, A>>; N],
+    queues: [SpinLockIrq<ArcList<T, A>>; N],
     active: AtomicUint,
 }
 
@@ -288,7 +272,7 @@ impl<T: Sized, A: IntrusiveAdapter<T>, const N: usize> ArcBufferingQueue<T, A, N
     #[inline]
     pub const fn new() -> Self {
         Self {
-            queues: [const { SpinLock::new(ArcList::new()) }; N],
+            queues: [const { SpinLockIrq::new(ArcList::new()) }; N],
             active: AtomicUint::new(0),
         }
     }
@@ -307,16 +291,16 @@ impl<T: Sized, A: IntrusiveAdapter<T>, const N: usize> ArcBufferingQueue<T, A, N
 
     #[inline]
     #[allow(clippy::unnecessary_cast)]
-    pub fn advance_active_queue(&self) -> SpinLockGuard<'_, ArcList<T, A>> {
+    pub fn advance_active_queue(&self) -> SpinLockIrqGuard<'_, ArcList<T, A>> {
         let i = self.active.fetch_add(1, Ordering::AcqRel) as usize;
-        self.queues[i % N].irqsave_lock()
+        self.queues[i % N].lock()
     }
 
     #[inline]
     #[allow(clippy::unnecessary_cast)]
-    pub fn get_active_queue(&self) -> SpinLockGuard<'_, ArcList<T, A>> {
+    pub fn get_active_queue(&self) -> SpinLockIrqGuard<'_, ArcList<T, A>> {
         let i = self.active.load(Ordering::Acquire) as usize;
-        self.queues[i % N].irqsave_lock()
+        self.queues[i % N].lock()
     }
 }
 

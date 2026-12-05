@@ -53,8 +53,12 @@ impl Drop for IrqTrace {
 }
 
 pub fn is_in_irq() -> bool {
-    let _dig = DisableInterruptGuard::new();
-    unsafe { IRQ_NESTING_COUNT[arch::current_cpu_id()] != 0 }
+    // SAFETY: only read the current CPU's nesting count.
+    unsafe {
+        crate::sync::local_context::with_saved_irq_flags(|_| {
+            IRQ_NESTING_COUNT[arch::current_cpu_id()] != 0
+        })
+    }
 }
 
 #[inline]

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::sync::{SpinLock, SpinLockGuard};
+use crate::sync::{SpinLockIrq, SpinLockIrqGuard};
 pub use blueos_infra::{
     iheap::{
         IouMinHeapNodeMut as IouIntrusiveBinaryHeapNodeMut, MinHeap as IntrusiveBinaryHeap,
@@ -75,7 +75,7 @@ macro_rules! static_arc {
 
 pub(crate) const trait StaticListOwner<T, A: IntrusiveAdapter<T>> {
     type List = ArcList<T, A>;
-    fn get() -> &'static Arc<SpinLock<AtomicIlistHead<T, A>>>;
+    fn get() -> &'static Arc<SpinLockIrq<AtomicIlistHead<T, A>>>;
 }
 
 #[derive(Debug, Default)]
@@ -90,7 +90,7 @@ pub(crate) struct UniqueListHeadAccessGuard<
     A: IntrusiveAdapter<T> + 'static,
     O: StaticListOwner<T, A>,
 >(
-    SpinLockGuard<'static, AtomicIlistHead<T, A>>,
+    SpinLockIrqGuard<'static, AtomicIlistHead<T, A>>,
     PhantomData<O>,
 );
 
@@ -98,7 +98,7 @@ impl<T: 'static, A: IntrusiveAdapter<T> + 'static, O: StaticListOwner<T, A>>
     UniqueListHeadAccessGuard<T, A, O>
 {
     #[inline]
-    pub fn new(w: SpinLockGuard<'static, AtomicIlistHead<T, A>>) -> Self {
+    pub fn new(w: SpinLockIrqGuard<'static, AtomicIlistHead<T, A>>) -> Self {
         Self(w, PhantomData)
     }
 
@@ -118,7 +118,7 @@ impl<T: 'static, A: IntrusiveAdapter<T> + 'static, O: StaticListOwner<T, A>>
     }
 
     #[inline]
-    pub fn get_guard_mut(&mut self) -> &mut SpinLockGuard<'static, AtomicIlistHead<T, A>> {
+    pub fn get_guard_mut(&mut self) -> &mut SpinLockIrqGuard<'static, AtomicIlistHead<T, A>> {
         &mut self.0
     }
 }
@@ -132,19 +132,19 @@ impl<T: 'static, A: IntrusiveAdapter<T> + 'static, O: StaticListOwner<T, A>>
 
     #[inline]
     pub fn lock() -> UniqueListHeadAccessGuard<T, A, O> {
-        let w = O::get().irqsave_lock();
+        let w = O::get().lock();
         UniqueListHeadAccessGuard::new(w)
     }
 
     #[inline]
     pub fn detach(me: &mut Arc<T>) -> bool {
-        let _guard = O::get().irqsave_lock();
+        let _guard = O::get().lock();
         ArcList::<T, A>::detach(me)
     }
 
     #[inline]
     pub fn insert(me: Arc<T>) -> bool {
-        let mut head = O::get().irqsave_lock();
+        let mut head = O::get().lock();
         ArcList::<T, A>::insert_after(&mut *head, me)
     }
 }

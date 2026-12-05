@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{SpinLock, SpinLockGuard};
+use super::{SpinLockIrq, SpinLockIrqGuard};
 use crate::{
     error::{code, Error},
     irq, scheduler,
@@ -41,8 +41,8 @@ type EventNode = <EventList as GenericList>::Node;
 
 #[derive(Debug)]
 pub struct EventFlags {
-    // We let the Spinlock protect the whole EventFlags.
-    pending: SpinLock<WaitQueue>,
+    // We let the SpinLockIrq protect the whole EventFlags.
+    pending: SpinLockIrq<WaitQueue>,
     flags: Cell<u32>,
     // Self-referential intrusive node, mirroring `Mutex::mutex_node`, so a
     // `&EventFlags` on the wait path can reconstruct the owning `Arc<EventFlags>`
@@ -61,7 +61,7 @@ impl EventFlags {
     pub const fn new() -> Self {
         Self {
             flags: Cell::new(0),
-            pending: SpinLock::new(WaitQueue::new()),
+            pending: SpinLockIrq::new(WaitQueue::new()),
             event_node: EventNode::new(),
         }
     }
@@ -92,12 +92,12 @@ impl EventFlags {
     /// Lock and return this event-flags' waiter queue, so `release_pending_blocker`
     /// can unlink a dying thread's `WaitEntry` under the same lock the wait path
     /// inserts into.
-    pub fn wait_queue(&self) -> SpinLockGuard<'_, WaitQueue> {
-        self.pending.irqsave_lock()
+    pub fn wait_queue(&self) -> SpinLockIrqGuard<'_, WaitQueue> {
+        self.pending.lock()
     }
 
     pub fn init(&self, flags: u32) -> bool {
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         self.flags.set(flags);
         w.init()
     }
@@ -106,12 +106,12 @@ impl EventFlags {
         if flags == 0 {
             return Err(code::EINVAL);
         }
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         let new_flags = self.flags.get() | flags;
         let mut clear_flags = 0;
         let mut need_schedule = false;
         for val in w.iter() {
-            let mut thread = val.thread.clone();
+            let thread = &val.thread;
             let event_mask = thread.event_flags_mask();
             let event_mode = thread.event_flags_mode();
             let mut need_wake = false;
@@ -130,7 +130,7 @@ impl EventFlags {
                     clear_flags |= thread.event_flags_mask();
                 }
                 need_schedule = true;
-                scheduler::queue_ready_thread(thread::SUSPENDED, thread);
+                scheduler::wake_suspended_thread_with(thread, w.irq_guard());
             }
         }
 
@@ -148,14 +148,14 @@ impl EventFlags {
     }
 
     pub fn clear(&self, flags: u32) -> u32 {
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         let old_flags = self.flags.get();
         self.flags.set(old_flags & !flags);
         old_flags
     }
 
     pub fn get(&self) -> u32 {
-        let _guard = self.pending.irqsave_lock();
+        let _guard = self.pending.lock();
         self.flags.get()
     }
 
@@ -167,7 +167,7 @@ impl EventFlags {
             return Err(code::EINVAL);
         }
 
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         let mut event_get = false;
         let event_flags = self.flags.get();
         if mode.contains(EventFlagsMode::ANY) {
@@ -211,7 +211,7 @@ impl EventFlags {
             let _old = current_thread
                 .replace_pending_blocker(Some(Arc::new(PendRef::Event(self.arc_self()))));
             reached_deadline = scheduler::suspend_me_for(timeout, Some(w));
-            w = self.pending.irqsave_lock();
+            w = self.pending.lock();
             borrowed_wait_entry = w.pop(borrowed_wait_entry).unwrap();
             let _old = current_thread.replace_pending_blocker(None);
         });
@@ -227,7 +227,7 @@ impl EventFlags {
     }
 
     pub fn reset(&self) {
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         self.flags.set(0);
         // Wake waiters with ERESET so they bail out of wait().
         let _unused = wait_queue::wake_up_all_with_error(&mut w, code::ERESET.to_errno());
@@ -237,7 +237,7 @@ impl EventFlags {
 
     /// Wake all waiters with ERESET and yield. Call before dropping the Arc.
     pub fn delete(&self) {
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         let _woken = wait_queue::wake_up_all_with_error(&mut w, code::ERESET.to_errno());
         drop(w);
         scheduler::yield_me_now_or_later();
