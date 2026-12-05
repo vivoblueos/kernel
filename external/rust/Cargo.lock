@@ -1570,10 +1570,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "gnrt_external_rust_spin_0_9_8_a17ea197caa2b22a"
+name = "gnrt_external_rust_spin_0_12_3_a17ea197caa2b22a"
 version = "0.0.0"
 dependencies = [
- "spin",
+ "spin 0.12.3",
 ]
 
 [[package]]
@@ -1743,7 +1743,7 @@ dependencies = [
  "atomic-polyfill",
  "hash32 0.2.1",
  "rustc_version 0.4.1",
- "spin",
+ "spin 0.9.8",
  "stable_deref_trait",
 ]
 
@@ -2478,6 +2478,15 @@ name = "spin"
 version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
+dependencies = [
+ "lock_api",
+]
+
+[[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
 dependencies = [
  "lock_api",
 ]

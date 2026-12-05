@@ -24,7 +24,7 @@ use crate::{
     kearly_println,
     scheduler::{self, is_schedule_ready, yield_me},
     support::DisableInterruptGuard,
-    sync::{atomic_wait, atomic_wake, SpinLock},
+    sync::{atomic_wait, atomic_wake, SpinLockIrq},
     time::{self, Tick},
 };
 use blueos_driver::uart::{InterruptType, UartConfig, UartCtrlStatus};
@@ -48,7 +48,7 @@ pub struct Serial {
     tx_futex: AtomicUsize,
     rx_futex: AtomicUsize,
     owner_cnts: Cell<i32>,
-    critical_section_guard: SpinLock<()>,
+    critical_section_guard: SpinLockIrq<()>,
 }
 
 /// Safety:
@@ -77,7 +77,7 @@ pub static TTY_SERIAL: Serial = Serial {
     tx_futex: AtomicUsize::new(0),
     rx_futex: AtomicUsize::new(0),
     owner_cnts: Cell::new(0),
-    critical_section_guard: SpinLock::new(()),
+    critical_section_guard: SpinLockIrq::new(()),
 };
 
 impl Serial {
@@ -104,18 +104,18 @@ impl Serial {
             // guarantees forward progress for emergency logs, but callers should keep IRQ logs
             // short and infrequent.
             #[cfg(smp)]
-            let _lock = self.critical_section_guard.irqsave_lock();
+            let _lock = self.critical_section_guard.lock();
             for &b in bytes {
                 self.send_byte_polling(b);
             }
             Ok(bytes.len())
         } else {
             let mut nbytes = 0;
-            let _spinlock = self.tx_lock.write();
+            let _guard = self.tx_lock.write();
             self.dev.disable_interrupt(InterruptType::Tx);
             'e: for &b in bytes {
                 #[cfg(smp)]
-                let _lock = self.critical_section_guard.irqsave_lock();
+                let _lock = self.critical_section_guard.lock();
 
                 match self.send_byte_fifo(b) {
                     Ok(()) => {
@@ -141,7 +141,7 @@ impl Serial {
                                 }
                                 self.dev.disable_interrupt(InterruptType::Tx);
                                 #[cfg(smp)]
-                                let _lock = self.critical_section_guard.irqsave_lock();
+                                let _lock = self.critical_section_guard.lock();
                                 match self.send_byte_fifo(b) {
                                     Ok(()) => break 'i,
                                     Err(ErrorKind::OutOfMemory) => {
@@ -261,7 +261,7 @@ impl Serial {
         if duration == 0 {
             // send break signal
             self.wait_for_tx_drain_complete()?;
-            let lock = self.critical_section_guard.irqsave_lock();
+            let lock = self.critical_section_guard.lock();
             self.dev
                 .set_break_signal(true)
                 .map_err(|_| ErrorKind::Other)?;
@@ -271,7 +271,7 @@ impl Serial {
                 Some(lock),
             );
 
-            let _lock = self.critical_section_guard.irqsave_lock();
+            let _lock = self.critical_section_guard.lock();
             self.dev
                 .set_break_signal(false)
                 .map_err(|_| ErrorKind::Other)
@@ -334,7 +334,7 @@ impl Serial {
 
     #[inline(always)]
     fn flush_rx_fifo(&self) {
-        let _lock = self.critical_section_guard.irqsave_lock();
+        let _lock = self.critical_section_guard.lock();
         self.rx_head.set(0);
         self.rx_end.set(0);
         self.rx_futex.fetch_add(1, Ordering::Release);
@@ -343,7 +343,7 @@ impl Serial {
 
     #[inline(always)]
     fn flush_tx_fifo(&self) {
-        let _lock = self.critical_section_guard.irqsave_lock();
+        let _lock = self.critical_section_guard.lock();
         self.tx_head.set(0);
         self.tx_end.set(0);
         self.tx_futex.fetch_add(1, Ordering::Release);
@@ -377,7 +377,7 @@ impl Serial {
         // handler to run before we finish updating the TX buffer state. But it's not a problem as the interrupt
         // handler will check the buffer state and return immediately if there's no data to send.
         // So we can just accept this minor timing jitter for simplicity.
-        let _lock = self.critical_section_guard.irqsave_lock();
+        let _lock = self.critical_section_guard.lock();
         self.dev.enable_interrupt(InterruptType::Tx);
         // FIXME: In the certain SoCs that TX is an edge interrupt. It only fires
         // on a state change of TX buffer from full to empty. So, we need to
@@ -412,7 +412,7 @@ impl Serial {
 
     #[inline(always)]
     fn get_char(&self) -> Option<u8> {
-        let _lock = self.critical_section_guard.irqsave_lock();
+        let _lock = self.critical_section_guard.lock();
         if self.rx_head.get() != self.rx_end.get() {
             let c = self.rx_buffer.borrow()[self.rx_end.get() as usize];
             self.rx_end
@@ -427,7 +427,7 @@ impl Serial {
     fn is_tx_empty(&self) -> bool {
         #[cfg(smp)]
         {
-            let _lock = self.critical_section_guard.irqsave_lock();
+            let _lock = self.critical_section_guard.lock();
             self.tx_head.get() == self.tx_end.get()
         }
 
@@ -441,7 +441,7 @@ impl Serial {
     fn is_tx_full(&self) -> bool {
         #[cfg(smp)]
         {
-            let _lock = self.critical_section_guard.irqsave_lock();
+            let _lock = self.critical_section_guard.lock();
             (self.tx_head.get() + 1) % CONFIG_SERIAL_TX_FIFO_SIZE == self.tx_end.get()
         }
 
@@ -456,7 +456,7 @@ impl Serial {
         use blueos_hal::{HasFifo, HasInterruptReg};
 
         #[cfg(smp)]
-        let _lock = self.critical_section_guard.irqsave_lock();
+        let _lock = self.critical_section_guard.lock();
 
         while self.consumer_byte() {}
         self.dev.flush_tx_fifo();
@@ -465,7 +465,7 @@ impl Serial {
     /// only be used in irq handler
     pub(crate) fn recvchars(&self) {
         #[cfg(smp)]
-        let _lock = self.critical_section_guard.irqsave_lock();
+        let _lock = self.critical_section_guard.lock();
 
         let mut nbytes = 0;
         while (!self.dev.is_rx_fifo_empty()) {
@@ -499,7 +499,7 @@ impl Serial {
     }
 
     pub fn open(&self, config: UartConfig) -> Result<(), ErrorKind> {
-        let _lock = self.critical_section_guard.irqsave_lock();
+        let _lock = self.critical_section_guard.lock();
         self.dev
             .configure(&config)
             .map_err(|_| ErrorKind::InvalidData)?;
@@ -512,7 +512,7 @@ impl Serial {
     }
 
     pub fn reconfigure(&self, config: UartConfig) -> Result<(), ErrorKind> {
-        let _lock = self.critical_section_guard.irqsave_lock();
+        let _lock = self.critical_section_guard.lock();
         self.dev
             .configure(&config)
             .map_err(|_| ErrorKind::InvalidData)?;
@@ -529,7 +529,7 @@ impl Serial {
     }
 
     pub fn close(&self) -> Result<(), ErrorKind> {
-        let _lock = self.critical_section_guard.irqsave_lock();
+        let _lock = self.critical_section_guard.lock();
         let owners = self.owner_cnts.get();
         if owners <= 0 {
             return Ok(());
