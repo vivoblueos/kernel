@@ -28,7 +28,6 @@ use blueos_hal::{isr::IsrDesc, PlatPeri};
 pub use exit::{VmExitInfo, VmExitReason};
 pub use hyper::{get_current_el, hyp_init};
 pub use vcpu::{Vcpu, VcpuManager, VcpuState};
-pub use vgic::init;
 
 use crate::{kearly_println, kprintln};
 use aarch64_cpu::{
@@ -131,7 +130,6 @@ pub fn virt_init() {
 }
 
 pub fn virt_boot_linux() {
-    vgic::init();
     vtimer::init_global_vtimer();
 
     unsafe {
