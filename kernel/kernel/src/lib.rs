@@ -134,7 +134,7 @@ mod tests {
     };
     #[cfg(use_defmt)]
     use defmt_rtt as _;
-    use spin::Lazy;
+    use spin::LazyLock;
     use thread::{Entry, SystemThreadStorage, Thread, ThreadKind, ThreadNode};
 
     #[used]
@@ -593,7 +593,7 @@ mod tests {
         MUTEX_CLEANUP.spin_until_eq(l);
     }
 
-    static MQUEUE: Lazy<Arc<sync::mqueue::MessageQueue>> = Lazy::new(|| {
+    static MQUEUE: LazyLock<Arc<sync::mqueue::MessageQueue>> = LazyLock::new(|| {
         Arc::new(
             sync::mqueue::MessageQueue::new(4, 2, ptr::null_mut()).expect("mqueue lazy static"),
         )
