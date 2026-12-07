@@ -18,6 +18,7 @@
 
 // ffi CStr is unstable yet,
 pub mod malloc;
+pub use crate::startup::{atexit, exit};
 use crate::{c_str::CStr, ctype, errno::ERRNO, types::c_int};
 use core::{
     ffi::{c_char, c_double, c_float, c_long, c_longlong, c_uint, c_ulong, c_ulonglong},
@@ -27,7 +28,37 @@ use libc::{EINVAL, ERANGE};
 
 #[linkage = "weak"]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn getenv(_key: *const i8) -> *mut i8 {
+pub unsafe extern "C" fn getenv(key: *const i8) -> *mut i8 {
+    // SAFETY: the C caller supplies a terminated name; the runtime retains the
+    // environment array and strings, with no concurrent environment mutation.
+    let key = unsafe { core::ffi::CStr::from_ptr(key) }.to_bytes();
+    if key.is_empty() || key.contains(&b'=') {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `environ` is set once at startup and points at a NULL-terminated
+    // array of NUL-terminated `KEY=value` strings retained for the whole run;
+    // the environment is not mutated concurrently.
+    let mut env = unsafe { crate::startup::environ };
+    while !env.is_null() {
+        // SAFETY: `env` is non-null and points into the retained, NULL-terminated
+        // environment array, so reading one entry stays in bounds.
+        let entry = unsafe { env.read() };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `entry` is non-null and, per the environment contract, points
+        // at a NUL-terminated string retained for the whole run.
+        let bytes = unsafe { core::ffi::CStr::from_ptr(entry) }.to_bytes();
+        if bytes.starts_with(key) && bytes.get(key.len()) == Some(&b'=') {
+            // SAFETY: the `=` match above guarantees the key prefix plus `=`
+            // lie inside this NUL-terminated entry, so the returned pointer is
+            // within the same retained string.
+            return unsafe { entry.add(key.len() + 1) };
+        }
+        // SAFETY: the array is NULL-terminated, so advancing past a non-null
+        // entry stays within the array allocation.
+        env = unsafe { env.add(1) };
+    }
     core::ptr::null_mut()
 }
 

@@ -16,6 +16,7 @@
 use crate::vfs::fd_manager::FdManager;
 use crate::{
     error::Error,
+    mm::address_space::AddressSpace,
     scheduler,
     sync::SpinLock,
     thread::{Thread, ThreadList, ThreadNode},
@@ -110,6 +111,15 @@ impl ProcessManager {
         if let Some(parent_arc) = parent.upgrade() {
             parent_arc.add_child(inserted.pid(), Arc::downgrade(&inserted));
         }
+        Ok(inserted)
+    }
+
+    /// Allocate a PID and register a forked child of `parent`.
+    pub fn fork_process(&self, parent: &Arc<Process>) -> Result<Arc<Process>, Error> {
+        let pid = self.alloc_pid();
+        let process = Process::fork(pid, parent)?;
+        let inserted = self.table.insert(process);
+        parent.add_child(inserted.pid(), Arc::downgrade(&inserted));
         Ok(inserted)
     }
 
@@ -231,6 +241,8 @@ pub struct Process {
     topology: SpinLock<ProcessTopology>,
     // The threads owned by this process.
     threads: SpinLock<ThreadList>,
+    // This process's independent address space.
+    address_space: Arc<AddressSpace>,
     // This process's open-file table.
     #[cfg(enable_vfs)]
     fd_manager: SpinLock<FdManager>,
@@ -243,7 +255,7 @@ pub struct Process {
 // storage is never moved or dropped, and every field that can be touched
 // concurrently (`topology`, `threads`, `fd_manager`) is already guarded by a
 // `SpinLock` whose irqsave read/write guards serialize access. The remaining
-// field (`pid`) is plain `Send + Sync`. So it is sound to move the owning
+// fields (`pid`, `address_space`) are `Send + Sync`. So it is sound to move the owning
 // `Arc<Process>` between threads and to share `&Process` across cores — which
 // the scheduler already relies on for the root process. This unlocks
 // `Once<Arc<Process>>` (the `root` field) and `Once<ProcessManager>` as
@@ -261,6 +273,7 @@ impl Process {
                 state: ProcessState::Alive,
             }),
             threads: SpinLock::new(ThreadList::new()),
+            address_space: Arc::new(AddressSpace::new()?),
 
             #[cfg(enable_vfs)]
             fd_manager: SpinLock::new(FdManager::new()),
@@ -272,6 +285,28 @@ impl Process {
         {
             p.fd_manager.irqsave_lock().init_stdio()?;
         }
+        p.threads.irqsave_lock().init();
+        Ok(arc)
+    }
+
+    pub(crate) fn fork(pid: Pid, parent: &Arc<Process>) -> Result<Arc<Self>, crate::error::Error> {
+        let child_as = Arc::new(AddressSpace::new()?);
+        #[cfg(paging)]
+        AddressSpace::duplicate_from(&child_as, &parent.address_space)?;
+        let arc = Arc::new(Self {
+            pid,
+            topology: SpinLock::new(ProcessTopology {
+                parent: Arc::downgrade(parent),
+                children: BTreeMap::new(),
+                state: ProcessState::Alive,
+            }),
+            threads: SpinLock::new(ThreadList::new()),
+            address_space: child_as,
+            #[cfg(enable_vfs)]
+            fd_manager: SpinLock::new(parent.fd_manager.irqsave_lock().clone()),
+        });
+        // SAFETY: `arc` is the sole strong ref and is not yet observable.
+        let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
         p.threads.irqsave_lock().init();
         Ok(arc)
     }
@@ -357,6 +392,26 @@ impl Process {
         &self.fd_manager
     }
 
+    /// This process's independent address space.
+    pub fn address_space(&self) -> &Arc<AddressSpace> {
+        &self.address_space
+    }
+
+    pub fn replace_address_space(&self, new: Arc<AddressSpace>) -> Arc<AddressSpace> {
+        let _irq = crate::support::DisableInterruptGuard::new();
+        // SAFETY: `self` is pinned behind its owning `Arc<Process>` (storage is
+        // never moved or dropped — see the `Send/Sync` impl), so casting the
+        // `&self` address to `*mut Process` yields the same valid pinned place
+        // and the `&mut` borrow remains well-formed. Forming it is sound only
+        // while no other CPU concurrently touches `self.address_space`: the
+        // irqsave guard masks interrupts on this CPU alone, so callers (e.g. the
+        // `execve` path) must additionally guarantee that no sibling thread can
+        // reach `address_space()` (as `scheduler::thread_as_root` does) for the
+        // duration of this swap.
+        let this = unsafe { (self as *const Process).cast_mut().as_mut().unwrap() };
+        core::mem::replace(&mut this.address_space, new)
+    }
+
     /// Add a thread to this process's thread list.
     ///
     /// Returns `true` when success, and `false` when failed.
@@ -370,7 +425,8 @@ impl Process {
             return false;
         }
         if let Some(t) = list.back() {
-            t.lock().set_process(weak);
+            let mut t = t.lock();
+            t.set_process(weak);
         }
         true
     }
@@ -413,7 +469,9 @@ impl core::fmt::Debug for Process {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let parent_pid = self.parent().map(|p| p.pid());
         let mut dbg = f.debug_struct("Process");
-        dbg.field("pid", &self.pid).field("parent", &parent_pid);
+        dbg.field("pid", &self.pid)
+            .field("parent", &parent_pid)
+            .field("address_space", &self.address_space);
         #[cfg(enable_vfs)]
         dbg.field("fd_manager", &"<per-process>");
         dbg.finish()
@@ -453,6 +511,16 @@ mod tests {
         let child = Process::new(Pid(2), Arc::downgrade(&root)).expect("Process::new failed");
         assert_ne!(child.pid(), root.pid());
         assert_eq!(child.parent().map(|p| p.pid()), Some(ROOT_PID));
+
+        // Every process owns an empty, independent address space.
+        assert!(root.address_space().is_empty());
+        assert!(child.address_space().is_empty());
+        assert!(!Arc::ptr_eq(root.address_space(), child.address_space()));
+        #[cfg(paging)]
+        assert_ne!(
+            root.address_space().root_address(),
+            child.address_space().root_address(),
+        );
 
         // When VFS is enabled, every process also owns an independent
         // per-process open-file table. The syscall path resolves each

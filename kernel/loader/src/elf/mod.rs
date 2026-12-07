@@ -12,21 +12,56 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! ELF wire structures and bounds-checked integer decoding.
-//! Image admission policy is implemented in `image`.
+//! ELF structures, dynamic tables and bounds-checked record decoding.
+//! Loading stages and image ownership are implemented in `image`.
 
+mod dynamic;
 mod header;
 mod program_header;
+mod relocation;
+mod segment;
 
 use crate::{
     error::{ErrorContext, LoadErrorKind},
-    profile::ElfData,
     LoadError, LoadResult,
 };
 use goblin::{elf32, elf64};
 
-pub(crate) use header::ElfHeaderInfo;
+pub(crate) use dynamic::{read_dynamic, DynamicInfo};
+pub use header::{ElfClass, ElfData, ElfMachine, ProgramHeaderTable};
+pub(crate) use header::{ElfHeaderInfo, ElfType};
 pub(crate) use program_header::ProgramHeaderInfo;
+pub(crate) use relocation::{RelocationAddend, RelocationRecord};
+pub(crate) use segment::LoadSegmentInfo;
+
+/// A byte range in the ELF input file, independent of target addresses.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileRange {
+    offset: u64,
+    len: u64,
+}
+
+impl FileRange {
+    #[inline]
+    pub const fn new(offset: u64, len: u64) -> Self {
+        Self { offset, len }
+    }
+
+    #[inline]
+    pub const fn offset(self) -> u64 {
+        self.offset
+    }
+
+    #[inline]
+    pub const fn len(self) -> u64 {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
 
 pub(crate) const ELF_IDENT_SIZE: usize = 16;
 pub(crate) const ELF32_HEADER_SIZE: usize = elf32::header::SIZEOF_EHDR;
