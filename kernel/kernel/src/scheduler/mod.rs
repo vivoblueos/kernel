@@ -191,6 +191,23 @@ pub(crate) extern "C" fn save_context_finish_hook(
     switch_current_thread(next, old_sp)
 }
 
+/// Resolve the user address-space root a thread runs under, if any.
+///
+/// A user thread runs in its owning process's address space; kernel/idle
+/// threads own none. This is the per-thread authority for what `TTBR0_EL1`
+/// should hold while the thread is running — the scheduler derives both the
+/// outgoing (`prev`) and incoming (`next`) roots from the threads themselves,
+/// so `arch::switch_user_address_space` needs no per-CPU cache of its own.
+/// The arch layer's `Some(root)`/`None` match encodes the user/kernel split.
+#[cfg(user_mode)]
+fn thread_as_root(t: &Thread) -> Option<crate::mm::PhysicalAddress> {
+    if t.kind() == thread::ThreadKind::User {
+        t.process().map(|p| p.address_space().root_address())
+    } else {
+        None
+    }
+}
+
 fn switch_current_thread(next: ThreadNode, old_sp: usize) -> usize {
     #[cfg(round_robin)]
     let now = Tick::now();
@@ -215,7 +232,11 @@ fn switch_current_thread(next: ThreadNode, old_sp: usize) -> usize {
     arch::mpu::update_thread_stack_guard(&next);
     let ok = next.transfer_state(thread::READY, thread::RUNNING);
     debug_assert_eq!(ok, Ok(()));
+    #[cfg(user_mode)]
+    let next_as_root = thread_as_root(&next);
     let mut old = set_current_thread(next);
+    #[cfg(user_mode)]
+    arch::switch_user_address_space(thread_as_root(&old), next_as_root);
     #[cfg(thread_stats)]
     old.lock().increment_cycles(cycles);
     #[cfg(debugging_scheduler)]
@@ -245,8 +266,14 @@ fn switch_current_thread(next: ThreadNode, old_sp: usize) -> usize {
 #[cold]
 #[inline(never)]
 fn cleanup_retired_thread(old: &mut ThreadNode) {
+    log::info!(
+        "thread [0x{:x}] {} retired",
+        Thread::id(old),
+        old.kind_to_str()
+    );
     // Keep the caller's ownership and finish cleanup before publishing saved_sp.
     GlobalQueueVisitor::remove(old);
+    #[cfg(enable_process)]
     if let Some(process) = old.process() {
         process.remove_thread(old);
         if process.has_no_threads() {
@@ -256,11 +283,18 @@ fn cleanup_retired_thread(old: &mut ThreadNode) {
     if ThreadNode::strong_count(old) != 1 {
         // TODO: Add warning log that there are still references to the old thread.
     }
-    if let Some(entry) = old.lock().take_cleanup() {
-        match entry {
-            Entry::C(f) => f(),
-            Entry::Closure(f) => f(),
-            Entry::Posix(f, arg) => f(arg),
+    // End the Thread lock before either executing or posting the callback.
+    let cleanup = old.lock().take_cleanup();
+    if let Some(cleanup) = cleanup {
+        match cleanup {
+            thread::Cleanup::Deferred(cleanup) => thread::post_deferred_cleanup(cleanup),
+            thread::Cleanup::Inline(entry) => match entry {
+                Entry::C(f) => f(),
+                Entry::Closure(f) => f(),
+                Entry::Posix(f, arg) => f(arg),
+                #[cfg(user_mode)]
+                Entry::User { .. } => {}
+            },
         }
     };
 }

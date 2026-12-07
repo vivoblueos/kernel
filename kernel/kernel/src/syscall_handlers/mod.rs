@@ -409,37 +409,49 @@ create_thread(spawn_args_ptr: *const SpawnArgs) -> c_long {
     let Some(stack) = Stack::from_raw(spawn_args.stack_start, spawn_args.stack_size) else {
         return -1;
     };
-    let t = Builder::new(Entry::Posix(spawn_args.entry, spawn_args.arg))
+    let mut t = Builder::new(Entry::Posix(spawn_args.entry, spawn_args.arg))
                 .set_stack(stack)
                 .build();
+    let handle = Thread::id(&t);
+    #[cfg(loader_backend)]
+    let group = crate::loader::application::for_thread(scheduler::current_thread_id());
+    #[cfg(loader_backend)]
+    if let Some(group) = &group {
+        // Prepare before installing membership. A failed create leaves the
+        // caller owning its stack; never invoke its C cleanup on this path.
+        let Ok(cleanup) = group.child_cleanup(handle, spawn_args.cleanup, spawn_args.arg as usize) else {
+            thread::GlobalQueueVisitor::remove(&mut t);
+            return -1;
+        };
+        if group.attach(t.clone()).is_err() {
+            thread::GlobalQueueVisitor::remove(&mut t);
+            return -1;
+        }
+        t.lock().set_deferred_cleanup(cleanup);
+    } else if let Some(cleanup) = spawn_args.cleanup {
+        t.lock().set_cleanup(Entry::Posix(cleanup, spawn_args.arg));
+    }
+    #[cfg(not(loader_backend))]
     if let Some(cleanup) = spawn_args.cleanup {
         t.lock().set_cleanup(Entry::Posix(cleanup, spawn_args.arg));
-    };
-    // Link the new thread to the caller's process so that it shares the
-    // caller's per-process fd table (stdin/stdout/stderr and any open files).
-    // Without this, `current_process()` resolves to `None` on the new thread
-    // and every VFS syscall returns `-EBADF` — i.e. the thread has no I/O.
-    // `add_thread` takes the thread by value, so clone the `Arc` here; the
-    // original `t` is still queued below.
-    match crate::process::current_process() {
-        Some(proc) => {
-            if !proc.add_thread(t.clone()) {
-                log::warn!(
-                    "create_thread: new thread not linked to process"
-                );
-            }
-        }
-        None => {
-            log::warn!("create_thread: caller has no process; new thread will have no fd table");
-        }
     }
-    let handle = Thread::id(&t);
+    // Process association is optional for direct RTOS applications. When one
+    // exists, inherit its fd table before publishing the runnable thread.
+    #[cfg(enable_process)]
+    if let Some(process) = crate::process::current_process()
+        && !process.add_thread(t.clone())
+    {
+        thread::GlobalQueueVisitor::remove(&mut t);
+        let cleanup = t.lock().take_cleanup();
+        drop(cleanup);
+        #[cfg(loader_backend)]
+        if let Some(group) = &group { group.finish(handle); }
+        return -1;
+    }
     if let Some(f) = spawn_args.spawn_hook { f(handle, spawn_args_ptr as *mut _); }
-    let ok = scheduler::queue_ready_thread(thread::IDLE, t);
-    // We don't increment the rc of the created thread since it's also
-    // referenced by the global queue. When this thread is retired,
-    // it's removed from the global queue.
-    debug_assert_eq!(ok, Ok(()));
+    // This fresh, unpublished IDLE thread cannot already be on a ready queue.
+    // The spawn hook registers libc metadata before another CPU can execute it.
+    assert_eq!(scheduler::queue_ready_thread(thread::IDLE, t), Ok(()));
     // Same-width integer cast (usize -> c_long): c_long matches the pointer
     // width on every target of this repo (i64 on LP64, i32 on ILP32/cortex-m),
     // so it stays value-identical to the previous transmute, but safe.
@@ -518,7 +530,9 @@ define_syscall_handler!(
 
 define_syscall_handler!(
 alloc_mem(ptr: *mut *mut c_void, size: usize, align: usize) -> c_long {
-    if ptr.is_null() {
+    if ptr.is_null() || !ptr.is_aligned()
+        || core::alloc::Layout::from_size_align(size, align).is_err()
+    {
         return -1;
     }
     let addr = crate::allocator::malloc_align(size, align);
@@ -532,6 +546,22 @@ alloc_mem(ptr: *mut *mut c_void, size: usize, align: usize) -> c_long {
 define_syscall_handler!(
 free_mem(ptr: *mut c_void) -> c_long {
     crate::allocator::free(ptr as *mut u8);
+    0
+});
+
+// Preserve libc's minimum alignment while the kernel recovers the old size.
+define_syscall_handler!(
+realloc_mem(output: *mut *mut c_void, old: *mut c_void, size: usize, align: usize) -> c_long {
+    if output.is_null() || !output.is_aligned()
+        || core::alloc::Layout::from_size_align(size, align).is_err()
+    {
+        return -1;
+    }
+    let moved = crate::allocator::realloc_align(old.cast(), size, align);
+    if moved.is_null() && size != 0 { return -1; }
+    // The flat syscall ABI requires an exclusive output slot valid throughout
+    // the call, outside the allocation being resized. Failure leaves it intact.
+    unsafe { output.write(moved.cast()) };
     0
 });
 
@@ -569,6 +599,291 @@ define_syscall_handler!(exit_thread() -> c_long {
     scheduler::retire_me();
     -1
 });
+
+define_syscall_handler!(fork() -> c_long {
+    fork_impl()
+});
+
+define_syscall_handler!(execve(
+    path: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char
+) -> c_long {
+    execve_impl(path, argv, envp)
+});
+
+// These operations coordinate this kernel's standalone application runtime;
+// they are not Linux exit/exit_group syscall numbers or forced cancellation.
+define_syscall_handler!(application_begin_exit(status: c_int) -> c_long {
+    #[cfg(loader_backend)]
+    {
+        let id = scheduler::current_thread_id();
+        let Some(group) = crate::loader::application::for_thread(id) else {
+            return -(ESRCH as c_long);
+        };
+        group.begin_exit(id, status).map_or(-(EBUSY as c_long), |()| 0)
+    }
+    #[cfg(not(loader_backend))]
+    { -(libc::ENOSYS as c_long) }
+});
+
+define_syscall_handler!(application_finish_exit() -> c_long {
+    #[cfg(loader_backend)]
+    {
+        let id = scheduler::current_thread_id();
+        let Some(group) = crate::loader::application::for_thread(id) else {
+            return -(ESRCH as c_long);
+        };
+        let result = group.finish_exit(id);
+        // retire_me never returns: release the syscall's temporary owner first.
+        drop(group);
+        if result.is_err() { return -(EBUSY as c_long); }
+        scheduler::retire_me();
+        -1
+    }
+    #[cfg(not(loader_backend))]
+    { -(libc::ENOSYS as c_long) }
+});
+
+/// `fork` implementation: duplicate the current process.
+fn fork_impl() -> core::ffi::c_long {
+    use core::ffi::c_long;
+
+    #[cfg(not(all(paging, enable_vfs)))]
+    {
+        -(libc::ENOSYS as c_long)
+    }
+    #[cfg(all(paging, enable_vfs))]
+    {
+        use crate::{arch::Context as ArchContext, process::ProcessManager};
+
+        let Some(parent) = crate::process::current_process() else {
+            return -(libc::EPERM as c_long);
+        };
+        let current = scheduler::current_thread_ref();
+        if current.kind() != thread::ThreadKind::User {
+            return -(libc::EPERM as c_long);
+        }
+
+        let parent_ctx: &ArchContext = unsafe { &*(current.saved_sp() as *const ArchContext) };
+
+        // Create the child process
+        let child = match ProcessManager::get().fork_process(&parent) {
+            Ok(c) => c,
+            Err(_) => return -(libc::ENOMEM as c_long),
+        };
+        let child_pid = child.pid().0 as c_long;
+
+        let mut child_ctx: ArchContext = unsafe { core::ptr::read(parent_ctx) };
+        child_ctx.x0 = 0;
+
+        let child_thread = Builder::new(Entry::User {
+            pc: parent_ctx.elr,
+            sp: parent_ctx.sp_el0,
+        })
+        .build();
+
+        {
+            let mut w = child_thread.lock();
+            let dst = w.saved_sp() as *mut ArchContext;
+            unsafe { core::ptr::write(dst, child_ctx) };
+        }
+
+        if !child.add_thread(child_thread.clone()) {
+            let mut t = child_thread.clone();
+            thread::GlobalQueueVisitor::remove(&mut t);
+            return -(libc::EAGAIN as c_long);
+        }
+
+        debug_assert_eq!(
+            scheduler::queue_ready_thread(thread::IDLE, child_thread),
+            Ok(())
+        );
+
+        child_pid
+    }
+}
+
+/// `execve` implementation: replace the current process's image.
+fn execve_impl(
+    path: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> core::ffi::c_long {
+    use core::ffi::{c_char, c_long, CStr};
+
+    #[cfg(not(all(paging, enable_vfs)))]
+    {
+        -(libc::ENOSYS as c_long)
+    }
+    #[cfg(all(paging, enable_vfs))]
+    {
+        use crate::{
+            arch::{self, Aarch64CodeCache},
+            loader::adapters::VfsElfReader,
+            mm::AddressSpaceImageAllocator,
+            process::current_process,
+            vfs,
+        };
+        use alloc::{sync::Arc, vec, vec::Vec};
+        use blueos_loader::{memory::TargetAddress, profile, LoadRequest};
+
+        // --- 1. Copy path / argv / envp out of user memory -----------------
+        if path.is_null() {
+            return -(libc::EFAULT as c_long);
+        }
+        let path_str = match unsafe { CStr::from_ptr(path) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return -(libc::EINVAL as c_long),
+        };
+        log::info!("execve: replacing image with {}", path_str);
+
+        let collect = |mut ptrs: *const *const c_char| -> Result<Vec<Vec<u8>>, c_long> {
+            if ptrs.is_null() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            loop {
+                let p = unsafe { core::ptr::read(ptrs) };
+                if p.is_null() {
+                    break;
+                }
+                match unsafe { CStr::from_ptr(p) }.to_str() {
+                    Ok(s) => out.push(s.as_bytes().to_vec()),
+                    Err(_) => return Err(-(libc::EINVAL as c_long)),
+                }
+                ptrs = unsafe { ptrs.add(1) };
+            }
+            Ok(out)
+        };
+        let argv_vec = match collect(argv) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let envp_vec = match collect(envp) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+
+        let Some(proc) = current_process() else {
+            return -(libc::EPERM as c_long);
+        };
+        let current = scheduler::current_thread_ref();
+        if current.kind() != thread::ThreadKind::User {
+            return -(libc::EPERM as c_long);
+        }
+
+        // --- 2. Open the executable and wrap it for the loader -------------
+        let file = match vfs::open_path(path_str, libc::O_RDONLY, 0) {
+            Ok(f) => f,
+            Err(e) => return -(e.to_errno() as c_long),
+        };
+        let reader = match VfsElfReader::new(file) {
+            Ok(r) => r,
+            Err(_) => return -(libc::ENOEXEC as c_long),
+        };
+
+        // --- 3. Build a fresh address space: stack first, then load --------
+        let new_aspace = match crate::mm::address_space::AddressSpace::new() {
+            Ok(a) => Arc::new(a),
+            Err(_) => return -(libc::ENOMEM as c_long),
+        };
+        let stack_size = blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize;
+        if new_aspace.init_user_stack(stack_size).is_err() {
+            return -(libc::ENOMEM as c_long);
+        }
+
+        arch::switch_user_address_space(None, Some(new_aspace.root_address()));
+
+        let loaded = match blueos_loader::load_elf(
+            reader,
+            LoadRequest::new(
+                profile::LoadProfile::aarch64(),
+                profile::LoadLimits::DEFAULT,
+            ),
+            AddressSpaceImageAllocator::new(new_aspace.clone()),
+            &mut Aarch64CodeCache::new(),
+        ) {
+            Ok(l) => l,
+            Err(err) => {
+                arch::switch_user_address_space(Some(new_aspace.root_address()), None);
+                log::warn!("execve: loader pipeline failed: {:?}", err);
+                return -(libc::ENOEXEC as c_long);
+            }
+        };
+
+        // Load complete: drop back to kernel-only TTBR0 for stack-frame
+        // construction and entry extraction (all kernel-side work).
+        arch::switch_user_address_space(Some(new_aspace.root_address()), None);
+
+        let entry: TargetAddress = match loaded.entry() {
+            Some(e) => e,
+            None => {
+                log::warn!("execve: ELF has no entry point");
+                return -(libc::ENOEXEC as c_long);
+            }
+        };
+        let pc = entry.get() as usize;
+
+        // --- 4. Build the ELF startup stack frame (argc/argv/envp/auxv) ----
+        //
+        // Borrow the owned Vec<u8> slices as &[&[u8]] for build_user_stack.
+        let argv_refs: Vec<&[u8]> = argv_vec.iter().map(|v| v.as_slice()).collect();
+        let envp_refs: Vec<&[u8]> = envp_vec.iter().map(|v| v.as_slice()).collect();
+        // auxv: AT_PAGESZ. A full libc startup also wants AT_PHDR/AT_ENTRY/
+        // AT_RANDOM etc.; those are left as a follow-up — the current
+        // init_user_app path passes an empty auxv, so this is already a
+        // strict superset.
+        // AT_PAGESZ: the page size. `MMAP_MIN_DEFAULT` is `PageEntry::PAGE_SIZE`
+        // (4096 on aarch64 4k granule), the canonical page size used throughout
+        // the address-space layer.
+        let pagesz = crate::mm::address_space::MMAP_MIN_DEFAULT;
+        // AT_PAGESZ = 6 (ELF auxiliary vector key for the page size). The
+        // vendored libc in this tree does not export the constant, so use the
+        // canonical glibc/ELF value directly.
+        const AT_PAGESZ: usize = 6;
+        let auxv: [(usize, usize); 1] = [(AT_PAGESZ, pagesz)];
+        let start = match new_aspace.build_user_stack(&argv_refs, &envp_refs, &auxv) {
+            Ok(s) => s,
+            Err(_) => {
+                log::warn!("execve: build_user_stack failed");
+                return -(libc::ENOMEM as c_long);
+            }
+        };
+        let sp = start.sp();
+
+        // --- 5. Commit: swap address space + overwrite saved context -------
+        let _irq = crate::support::DisableInterruptGuard::new();
+        // Capture the new root PA before `new_aspace` is moved into the process.
+        let new_aspace_root = new_aspace.root_address();
+        let _old_aspace = proc.replace_address_space(new_aspace);
+
+        let frame = arch::Context::current_el0_svc_frame();
+        unsafe { &mut *frame }.replace_current_user_image(pc, sp);
+
+        // --- 6. Close close-on-exec file descriptors -----------------------
+        #[cfg(enable_vfs)]
+        {
+            proc.fd_manager().irqsave_lock().close_cloexec_fds();
+        }
+
+        // Keep the loaded image's backing mapping alive for the life of the
+        // new image (mirrors init_user_app: LoadedImage has no
+        // take-ownership accessor, so forget it to skip the mapping's Drop).
+        core::mem::forget(loaded);
+
+        // --- 7. Activate the NEW address space for the eret return ---------
+        arch::switch_user_address_space(None, Some(new_aspace_root));
+
+        // `old_aspace` drops here (after the irqsave guard releases): its Arc
+        // refcount falls, and with no sibling threads holding it the old page
+        // table is reclaimed. On SMP this drop would need a TLB shootdown of
+        // any core that had loaded it — handled by the address-space reclaim
+        // path, not here.
+        log::info!("execve: new image at pc={:#x} sp={:#x}", pc, sp);
+        0
+    }
+}
 
 define_syscall_handler!(sched_yield() -> c_long {
     scheduler::yield_me();
@@ -883,6 +1198,10 @@ syscall_table! {
     (SetSchedParam, set_sched_param),
     (CreateThread, create_thread),
     (ExitThread, exit_thread),
+    (Fork, fork),
+    (Execve, execve),
+    (ApplicationBeginExit, application_begin_exit),
+    (ApplicationFinishExit, application_finish_exit),
     (AtomicWake, atomic_wake),
     (AtomicWait, atomic_wait),
     // For test only
@@ -896,6 +1215,7 @@ syscall_table! {
     (TimerGetOverrun, timer_getoverrun),
     (AllocMem, alloc_mem),
     (FreeMem, free_mem),
+    (ReallocMem, realloc_mem),
     (Write, write),
     (Close, close),
     (Read, read),
@@ -958,7 +1278,7 @@ syscall_table! {
 }
 
 #[cfg(not(enable_syscall))]
-pub fn dispatch_syscall(ctx: &Context) -> usize {
+pub fn dispatch_syscall(_ctx: &Context) -> usize {
     0
 }
 

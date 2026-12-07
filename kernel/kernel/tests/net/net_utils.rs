@@ -14,10 +14,11 @@
 
 #![allow(unused)]
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+#[cfg(enable_process)]
+use blueos::process::ProcessManager;
 use blueos::{
     allocator,
     net::{self, SocketAddress, SocketDomain},
-    process::ProcessManager,
     scheduler,
     sync::atomic_wait as futex,
     thread::{Builder as ThreadBuilder, Entry, Stack},
@@ -120,6 +121,7 @@ pub fn start_test_thread_with_cleanup(
     // (the per-process fd table lives on the Process). Matches
     // `init_test_thread` in lib.rs. Without this, `current_fd!()` (used by
     // socket/connect/... ) returns -EBADF.
+    #[cfg(enable_process)]
     if !ProcessManager::get().root_process().add_thread(t.clone()) {
         println!(
             "start_test_thread [{}] already linked to a process",

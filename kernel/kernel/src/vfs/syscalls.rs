@@ -35,41 +35,21 @@ use core::{
 };
 use log::{debug, error, warn};
 
-/// Acquire the current process's per-process fd table.
-///
-/// Usage (statement form — see the lifetime note below for why this can't be
-/// an expression):
-///
-/// ```ignore
-/// current_fd!(fd_manager, err: -libc::EBADF);
-/// current_fd!(mut fd_manager, err: -libc::EBADF);
-/// ```
-///
-/// `err:` gives the early-return value used when there is no current process
-/// (e.g. an unlinked kernel/idle thread); callers type-match it to their
-/// function's return type (a negative errno, or `Err(code::…)`).
-///
-/// Why a statement macro, not `let g = current_fd!(err: …)`: the guard
-/// borrows from the `Arc<Process>` returned by `current_process()`. An
-/// expression-form macro returning the guard from a block would drop that
-/// `Arc` at the block's end, dangling the borrow — rustc rejects it with
-/// E0597 (verified). Emitting two sibling `let`s in the caller's scope keeps
-/// the `Arc` (`_fd_proc`) alive for the guard's whole scope, so the borrow is
-/// sound.
+/// Keep the owning process alive for as long as the descriptor table is locked.
 macro_rules! current_fd {
-    ($guard:ident, err: $err:expr_2021) => {
-        let _fd_proc = match crate::process::current_process() {
-            Some(p) => p,
+    ($guard:pat, err: $err:expr_2021) => {
+        #[cfg(enable_process)]
+        let owner = match $crate::process::current_process() {
+            Some(process) => process,
             None => return $err,
         };
-        let $guard = _fd_proc.fd_manager().irqsave_lock();
-    };
-    (mut $guard:ident, err: $err:expr_2021) => {
-        let _fd_proc = match crate::process::current_process() {
-            Some(p) => p,
-            None => return $err,
+        #[cfg(enable_process)]
+        let table = owner.fd_manager();
+        #[cfg(not(enable_process))]
+        let Some(table) = $crate::vfs::fd_manager::SHARED_FDS.get() else {
+            return $err;
         };
-        let mut $guard = _fd_proc.fd_manager().irqsave_lock();
+        let $guard = table.irqsave_lock();
     };
 }
 pub(crate) use current_fd;

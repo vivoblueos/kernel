@@ -64,10 +64,13 @@ pub(crate) mod drivers;
 pub mod error;
 pub mod ffi;
 pub mod irq;
+#[cfg(loader_backend)]
+pub mod loader;
 pub mod logger;
 pub mod mm;
 #[cfg(enable_net)]
 pub mod net;
+#[cfg(enable_process)]
 pub mod process;
 pub mod scheduler;
 pub mod support;
@@ -207,6 +210,7 @@ mod tests {
         // this the test thread's `current_process()` would return `None`. Link it
         // to the root process (created at boot) so the thread has an owning
         // process.
+        #[cfg(enable_process)]
         if !crate::process::ProcessManager::get()
             .root_process()
             .add_thread(t)
@@ -228,6 +232,7 @@ mod tests {
             Entry::C(test_main),
             ThreadKind::Normal,
         );
+        #[cfg(enable_process)]
         if !crate::process::ProcessManager::get()
             .root_process()
             .add_thread(t.clone())
