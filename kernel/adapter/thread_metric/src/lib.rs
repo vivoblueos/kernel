@@ -20,9 +20,10 @@ extern crate blueos;
 extern crate alloc;
 
 use alloc::alloc::{alloc as system_alloc, dealloc as system_dealloc};
+#[cfg(enable_process)]
+use blueos::process::current_process;
 use blueos::{
     arch::arm::{self, Context, NR_DEBUG_SYSCALL},
-    process::current_process,
     scheduler,
     scheduler::InsertToEnd,
     sync::semaphore::Semaphore,
@@ -74,6 +75,7 @@ pub extern "C" fn tm_thread_create(
         entry as *mut core::ffi::c_void,
     ));
     let t = builder.set_priority(priority as ThreadPriority).build();
+    #[cfg(enable_process)]
     if let Some(proc) = current_process() {
         proc.add_thread(t.clone());
     }

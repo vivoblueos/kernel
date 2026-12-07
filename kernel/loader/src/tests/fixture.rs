@@ -12,13 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Minimal ELF headers and an in-memory positional reader for loader tests.
+//! Minimal ELF headers for loader tests; source adapters live in tests/support.
 
-use crate::{
-    error::{ErrorContext, LoadErrorKind},
-    reader::ElfReader,
-    LoadError, LoadResult,
-};
+use crate::memory::TargetAddress;
 use alloc::vec::Vec;
 use goblin::{
     elf::header::{
@@ -36,7 +32,7 @@ pub struct ProgramHeaderFixture {
     pub kind: u32,
     pub flags: u32,
     pub offset: u64,
-    pub vaddr: u64,
+    pub vaddr: TargetAddress,
     pub filesz: u64,
     pub memsz: u64,
     pub align: u64,
@@ -48,7 +44,7 @@ impl ProgramHeaderFixture {
             kind: 1,
             flags: 5,
             offset: 0,
-            vaddr: 0x1000,
+            vaddr: TargetAddress::new(0x1000),
             filesz: 4,
             memsz: 0x100,
             align: 4,
@@ -130,7 +126,7 @@ impl ElfFixtureBuilder {
             write_u32(&mut self.bytes, offset + 4, header.flags);
             for (field, value) in [
                 (8, header.offset),
-                (16, header.vaddr),
+                (16, header.vaddr.get()),
                 (32, header.filesz),
                 (40, header.memsz),
                 (48, header.align),
@@ -143,7 +139,7 @@ impl ElfFixtureBuilder {
             write_u32(&mut self.bytes, offset, header.kind);
             for (field, value) in [
                 (4, header.offset),
-                (8, header.vaddr),
+                (8, header.vaddr.get()),
                 (16, header.filesz),
                 (20, header.memsz),
                 (28, header.align),
@@ -173,79 +169,4 @@ fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
 }
 fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-pub struct SliceElfReader<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> SliceElfReader<'a> {
-    #[inline]
-    pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-}
-
-impl ElfReader for SliceElfReader<'_> {
-    fn len(&self) -> LoadResult<u64> {
-        u64::try_from(self.bytes.len())
-            .map_err(|_| LoadError::new(LoadErrorKind::IntegerOverflow, ErrorContext::None))
-    }
-
-    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> LoadResult<()> {
-        let file_len = self.len()?;
-        let len = u64::try_from(dst.len()).map_err(|_| {
-            LoadError::new(
-                LoadErrorKind::IntegerOverflow,
-                ErrorContext::FileRange {
-                    offset,
-                    len: u64::MAX,
-                    file_len,
-                },
-            )
-        })?;
-        let end = offset.checked_add(len).ok_or_else(|| {
-            LoadError::new(
-                LoadErrorKind::IntegerOverflow,
-                ErrorContext::FileRange {
-                    offset,
-                    len,
-                    file_len,
-                },
-            )
-        })?;
-        if end > file_len {
-            return Err(LoadError::new(
-                LoadErrorKind::OutOfBounds,
-                ErrorContext::FileRange {
-                    offset,
-                    len,
-                    file_len,
-                },
-            ));
-        }
-
-        let start = usize::try_from(offset).map_err(|_| {
-            LoadError::new(
-                LoadErrorKind::OutOfBounds,
-                ErrorContext::FileRange {
-                    offset,
-                    len,
-                    file_len,
-                },
-            )
-        })?;
-        let end = usize::try_from(end).map_err(|_| {
-            LoadError::new(
-                LoadErrorKind::OutOfBounds,
-                ErrorContext::FileRange {
-                    offset,
-                    len,
-                    file_len,
-                },
-            )
-        })?;
-        dst.copy_from_slice(&self.bytes[start..end]);
-        Ok(())
-    }
 }

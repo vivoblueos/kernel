@@ -15,6 +15,10 @@
 #![no_main]
 #![no_std]
 
+#[cfg(not(loader_test_exec))]
+use blueos_header::syscalls::NR::ExitThread;
+#[cfg(not(loader_test_exec))]
+use blueos_scal::bk_syscall;
 use core::ptr::{addr_of, addr_of_mut};
 
 const INITIAL_VALUE: u32 = 0x1357_2468;
@@ -29,12 +33,44 @@ pub extern "C" fn _start() -> u32 {
     unsafe {
         let initialized = addr_of!(INITIALIZED).read_volatile();
         let zeroed = addr_of!(ZEROED).read_volatile();
-        if initialized != INITIAL_VALUE || zeroed != 0 {
-            return 0;
+        let result = if initialized != INITIAL_VALUE || zeroed != 0 {
+            0
+        } else {
+            addr_of_mut!(ZEROED).write_volatile(WRITTEN_VALUE);
+            initialized ^ addr_of!(ZEROED).read_volatile()
+        };
+        // Two link-time flavours of this fixture exit differently:
+        //
+        // * `boot_exec_app` is the first user process embedded in the kernel.
+        //   The kernel forges its initial user context without a meaningful
+        //   LR, so a plain `ret` would fault fetching at VA 0. Terminate
+        //   through the kernel's syscall interface instead; the result rides
+        //   in x0 for the kernel-side exit handler.
+        // * `loader_test_app` is invoked by the loader integration test as an
+        //   ordinary `extern "C" fn() -> u32` and its return value is asserted
+        //   against EXPECTED_RESULT. The test thread is the kernel's own test
+        //   runner, so it must not exit itself; return normally instead.
+        #[cfg(loader_test_exec)]
+        {
+            result
         }
-        addr_of_mut!(ZEROED).write_volatile(WRITTEN_VALUE);
-        initialized ^ addr_of!(ZEROED).read_volatile()
+        #[cfg(not(loader_test_exec))]
+        {
+            exit_thread(result)
+        }
     }
+}
+
+/// Terminate the thread with the `NR::ExitThread` syscall, issued from EL0
+/// through `blueos_scal`'s `bk_syscall!` (the `svc` lives in
+/// `platform::syscall1`, the single sanctioned trap site).
+///
+/// Only built for `boot_exec_app`; the `loader_test_app` flavour must return
+/// to the caller instead (see `_start`).
+#[cfg(not(loader_test_exec))]
+fn exit_thread(result: u32) -> ! {
+    bk_syscall!(ExitThread, result as usize);
+    unreachable!("ExitThread should not return");
 }
 
 #[panic_handler]

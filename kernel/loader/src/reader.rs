@@ -18,7 +18,7 @@ use crate::LoadResult;
 
 /// Read ELF contents independently of how they are stored or opened.
 ///
-/// The image loader uses this contract to read headers at exact offsets.
+/// The image loader reads headers, dynamic metadata and segment contents at exact offsets.
 /// Implementations can read an opened file, an in-memory slice or flash.
 /// The length and contents must remain stable throughout one load attempt.
 pub trait ElfReader {
@@ -33,4 +33,19 @@ pub trait ElfReader {
     /// Fill `dst` from `offset`, returning an error if the full read fails.
     /// The caller must discard `dst` after an error; its contents are unspecified.
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> LoadResult<()>;
+}
+
+impl<R: ElfReader + ?Sized> ElfReader for &R {
+    fn len(&self) -> LoadResult<u64> {
+        (**self).len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> LoadResult<bool> {
+        (**self).is_empty()
+    }
+
+    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> LoadResult<()> {
+        (**self).read_exact_at(offset, dst)
+    }
 }
