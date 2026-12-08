@@ -105,6 +105,9 @@ template("reload_autoconf_and_build") {
         "${pass}",
       ]
       deps = [ "//kernel/kconfig:generate_autoconf" ]
+      if (defined(invoker.deps)) {
+        deps += invoker.deps
+      }
     }
   }
 }
