@@ -430,6 +430,235 @@ mod tests {
         TimerCallback::Do(Box::new(closure))
     }
 
+    /// Regression test for `TimerManager::next_deadline()` reporting `None`
+    /// ("no timers") while a repeat timer is still pending.
+    ///
+    /// `expire()` only pops due timers into the manager's `popped` list;
+    /// `post_expire()` is what re-inserts the survivors. A caller that reads
+    /// `next_deadline()` in between used to see `None` and conclude the queue
+    /// was empty, which makes `expire_timers()` return `Idle` and stop the
+    /// clock. `wake_up_soft_timer_worker()` is exactly such a caller.
+    #[test]
+    fn next_deadline_sees_repeat_timer_in_popped_list() {
+        let mut mgr = TimerManager::new();
+
+        let mut repeat = Timer::new();
+        repeat.mode = TimerMode::Repeat(Repeat {
+            base_deadline: Tick(10),
+            period: Tick(10),
+            total_times: None,
+            elapsed_times: 0,
+        });
+        let iou = mgr.add(&mut repeat).unwrap();
+
+        // Pops the timer but deliberately leaves it in `popped`.
+        assert_eq!(mgr.expire(Tick(10)), 1);
+
+        // The timer fires again at tick 20, so the queue is not empty.
+        assert_eq!(mgr.next_deadline(), Some(Tick(20)));
+
+        // `post_expire()` bumps `elapsed_times` and re-inserts it, so the
+        // same deadline is now visible through the heap root alone.
+        mgr.post_expire();
+        assert_eq!(mgr.next_deadline(), Some(Tick(20)));
+
+        drop(iou);
+    }
+
+    /// A one-shot timer ends with the expiration that is already pending, so
+    /// `next_deadline()` must keep reporting `None` for it.
+    #[test]
+    fn next_deadline_ignores_popped_oneshot_timer() {
+        let mut mgr = TimerManager::new();
+
+        let mut oneshot = Timer::new();
+        oneshot.mode = TimerMode::Deadline(Tick(10));
+        let iou = mgr.add(&mut oneshot).unwrap();
+
+        assert_eq!(mgr.expire(Tick(10)), 1);
+        assert_eq!(mgr.next_deadline(), None);
+
+        mgr.post_expire();
+        assert_eq!(mgr.next_deadline(), None);
+
+        drop(iou);
+    }
+
+    /// A repeat timer with one firing left is expired by `handle_expiration()`
+    /// as soon as the pending firing lands, so it must not be counted either.
+    #[test]
+    fn next_deadline_ignores_popped_repeat_timer_on_last_firing() {
+        let mut mgr = TimerManager::new();
+
+        let mut repeat = Timer::new();
+        repeat.mode = TimerMode::Repeat(Repeat {
+            base_deadline: Tick(10),
+            period: Tick(10),
+            total_times: Some(1),
+            elapsed_times: 0,
+        });
+        let iou = mgr.add(&mut repeat).unwrap();
+
+        assert_eq!(mgr.expire(Tick(10)), 1);
+        assert_eq!(mgr.next_deadline(), None);
+
+        mgr.post_expire();
+        assert_eq!(mgr.next_deadline(), None);
+
+        // `iou` borrows `repeat`, so it has to go before `repeat` is read.
+        drop(iou);
+        assert!(repeat.expired());
+    }
+
+    /// Decision-level guard for the lost wakeup.
+    ///
+    /// `next_deadline_*` above pins the arithmetic. What actually kills the
+    /// wakeup is one level up: `expire_timers()` returning `Idle`, because
+    /// `handle_clock_interrupt()` turns that into `ClockImpl::stop()`, and once
+    /// the clock is stopped `handle_clock_interrupt()` can never run again, so
+    /// no timer callback is ever dispatched. This test drives `expire_timers()`
+    /// with a due, unlimited repeat timer on the soft queue and requires that
+    /// it does not report `Idle`.
+    ///
+    /// The returned deadline itself is deliberately not pinned here. On SMP the
+    /// priority-0 worker can run `post_expire()` concurrently and advance
+    /// `elapsed_times` between the arming and the `expire_timers()` call, so the
+    /// next firing is `base + k * period` for a `k` this thread cannot predict;
+    /// the hard queue is shared and cannot be emptied from here either, so a
+    /// hard timer that happens to be due would satisfy an upper bound for the
+    /// wrong reason. The unconditional arithmetic guard is
+    /// `next_deadline_sees_repeat_timer_in_popped_list`; this one checks the
+    /// decision that leads to `ClockImpl::stop()`.
+    #[cfg(soft_timer)]
+    #[test]
+    fn expire_timers_does_not_report_idle_with_pending_soft_repeat_timer() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let callback = create_test_callback(&counter);
+
+        let base = Tick::now();
+        let period = Tick(1);
+        let mut swtm = Timer::new();
+        swtm.mode = TimerMode::Repeat(Repeat {
+            base_deadline: base,
+            period,
+            total_times: None,
+            elapsed_times: 0,
+        });
+        swtm.callback = callback;
+        let swiou = add_soft_timer(&mut swtm).unwrap();
+
+        // `base` is already due, so the soft queue pops it into `popped` and
+        // still has to report the timer's next firing.
+        //
+        // `expire_timers()` is interrupt-only and holds `EXPIRE_BARRIER` with
+        // IRQs off, so its `wake_up_soft_timer_worker()` -> `atomic_wake()` ->
+        // `yield_me_now_or_later()` -> `pend_switch_context()` path must see
+        // `is_in_irq() == true`; otherwise it calls `relinquish_me()` with IRQs
+        // still disabled and trips that function's `local_irq_enabled()`
+        // assertion. `handle_clock_interrupt()` gets the nesting count for
+        // free from the trap entry, so reproduce it here.
+        let _nesting = crate::irq::enter_irq();
+        let result = expire_timers(base.add(period));
+        crate::irq::leave_irq();
+        match result {
+            ExpireTimersResult::NextDeadline(_) => {}
+            ExpireTimersResult::Idle => panic!(
+                "expire_timers() reported Idle while an unlimited repeat soft timer \
+                 is still pending: the clock would be stopped and its callback would \
+                 never run -- this is the lost wakeup"
+            ),
+            // Legitimate transient on SMP: another hart holds EXPIRE_BARRIER.
+            // Inconclusive rather than a failure, so `check_all` stays stable.
+            ExpireTimersResult::BarrierBusy => {
+                println!("[  SKIPPED ] EXPIRE_BARRIER busy, rerun to get a verdict");
+                remove_soft_timer(swiou).unwrap();
+                return;
+            }
+        }
+
+        remove_soft_timer(swiou).unwrap();
+    }
+
+    /// End-to-end diagnostic for the lost wakeup -- NOT a regression guard, and
+    /// deliberately left out of `check_all` via `lost_wakeup_diag`.
+    ///
+    /// It makes the current thread the only runnable one and never yields, so
+    /// nothing can call `update_clock_interrupt()` once the clock is stopped.
+    /// It cannot pass on either tree, and that is the finding:
+    ///
+    /// * Without the `next_deadline()` fix, the false `Idle` stops the clock
+    ///   and the callback never runs again -- silent deadlock.
+    /// * With the fix, the clock keeps re-arming on a deadline that is already
+    ///   in the past, but the callback still cannot run: `post_expire()` for
+    ///   the soft queue only happens on the soft-timer worker thread, and a
+    ///   thread that never yields starves that worker on a single-core board.
+    ///   That is an interrupt storm, not a fix.
+    ///
+    /// Any `yield_me()` or `suspend_me_*()` in the loop would hide both modes:
+    /// `switch_current_thread()` re-arms the per-CPU slice timer under
+    /// `round_robin`, which calls `update_clock_interrupt()` and reopens the
+    /// clock. Hence the pure spin.
+    ///
+    /// The budget reads `cntpct_el0`, which keeps counting after
+    /// `ClockImpl::stop()` clears `cntp_ctl_el0`, so the test fails instead of
+    /// hanging.
+    ///
+    /// To build it, add `--cfg lost_wakeup_diag` to `gen/rustflags.txt` (or the
+    /// equivalent gn arg) for one run.
+    #[cfg(soft_timer)]
+    #[test]
+    fn lost_wakeup_when_thread_never_yields() {
+        use crate::boards::ClockImpl;
+        use blueos_hal::clock::Clock;
+
+        const WANTED: usize = 3;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let callback = create_test_callback(&counter);
+
+        let base = Tick::now().add(Tick(5));
+        let period = Tick(5);
+        let mut swtm = Timer::new();
+        swtm.mode = TimerMode::Repeat(Repeat {
+            base_deadline: base,
+            period,
+            total_times: None,
+            elapsed_times: 0,
+        });
+        swtm.callback = callback;
+        let swiou = add_soft_timer(&mut swtm).unwrap();
+
+        let hz = ClockImpl::hz();
+        let started = ClockImpl::estimate_current_cycles();
+        let mut seen = 0;
+        let mut last_progress = started;
+        loop {
+            let n = counter.load(Ordering::Relaxed);
+            if n >= WANTED {
+                break;
+            }
+            let now = ClockImpl::estimate_current_cycles();
+            if n != seen {
+                seen = n;
+                last_progress = now;
+            }
+            if now - started > hz * 2 || now - last_progress > hz {
+                panic!(
+                    "lost timer wakeup: {} of {} firings in {} cycles, \
+                     last progress {} cycles ago",
+                    n,
+                    WANTED,
+                    now - started,
+                    now - last_progress,
+                );
+            }
+            // Never yield_me(), never suspend_me_*(): see the doc comment.
+            core::hint::spin_loop();
+        }
+
+        remove_soft_timer(swiou).unwrap();
+    }
+
     #[cfg(timer_align)]
     #[test]
     fn align_insensitive_flag_roundtrip() {
