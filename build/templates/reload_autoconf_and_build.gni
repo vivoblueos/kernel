@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import("//build/templates/rust.gni")
+import("//kernel/scal/features.gni")
 
 template("reload_autoconf_and_build") {
   pass = "${target_name}_pass"
@@ -98,6 +99,8 @@ template("reload_autoconf_and_build") {
         "${board}",
         "--build_type",
         "${build_type}",
+        "--syscall_mode",
+        "${syscall_mode}",
         "--ninja_dir",
         rebase_path("${target_gen_dir}"),
         "--output_dir",
