@@ -15,7 +15,7 @@
 //! `exec_launcher` — a one-shot userspace program whose sole purpose is to
 //! exercise the `execve` syscall end-to-end.
 //!
-//! The kernel cold-starts this binary as pid 1 (see `boot::init_user_app`).
+//! The kernel cold-starts this binary as pid 1 (see `process::init::init_user_app`).
 //! On entry it issues `execve("/fat/exec_app.elf", ["exec_app"], NULL)` from
 //! EL0. On success the syscall never returns: `execve_impl` rebuilds the
 //! address space from `/fat/exec_app.elf` and overwrites this thread's saved

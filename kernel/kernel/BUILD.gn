@@ -107,7 +107,7 @@ if (_loader_backend_enabled) {
 }
 
 # Embed the first user ELF (`exec_app`) directly into the kernel image via
-# `include_bytes!` so `boot::init_user_app` can validate the spawn chain without
+# `include_bytes!` so `process::init::init_user_app` can validate the spawn chain without
 # the FAT/virtio/VFS pipeline. Only the aarch64 virt board does this: it is the
 # only board with paging + a user-mode entry path wired end to end. The path is
 # resolved to the linked binary (`root_out_dir/bin/boot_exec_app`, the same
@@ -294,7 +294,7 @@ cbindgen("rust_wrapper") {
 # fatfs + virtio-blk pipeline that makes a populated FAT meaningful; other
 # boards skip this and the runner falls back to the legacy empty-block path.
 #
-# Under the current `include_bytes!` interim (see `boot::init_user_app` and the
+# Under the current `include_bytes!` interim (see `process::init::init_user_app` and the
 # `EXEC_APP_ELF` static), the booted kernel embeds the ELF bytes directly and
 # does NOT read `/fat/exec_app.elf`; this image is staged for the eventual
 # VFS-read end state, at which point `init_user_app` switches from the embedded

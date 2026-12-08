@@ -14,7 +14,7 @@
 
 //! File-backed [`ElfReader`] over an open VFS [`File`][crate::vfs::File].
 //!
-//! Used by `boot::init_user_app` to feed the loader pipeline directly from the
+//! Used by `process::init::init_user_app` to feed the loader pipeline directly from the
 //! ELF image opened on the VFS, without staging a full intermediate kernel
 //! buffer. The reader borrows the `File` by shared reference (`&self`
 //! throughout) and issues positional reads via [`File::read_exact_at`], which
