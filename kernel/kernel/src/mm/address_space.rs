@@ -159,6 +159,8 @@ type State = AddressSpaceState;
 /// pages. The scheduler switches away from its root before the last owner drops.
 #[must_use = "dropping an address space releases its inactive mappings and tables"]
 pub struct AddressSpace {
+    #[cfg(paging)]
+    root_address: PhysicalAddress,
     state: SpinLockIrq<State>,
     mmap_min: usize,
 }
@@ -189,8 +191,10 @@ impl AddressSpace {
     fn new_with_allocator(
         allocator: &'static FirstFitFrameAllocator,
     ) -> Result<Self, error::Error> {
+        let state = AddressSpaceState::new(allocator)?;
         Ok(Self {
-            state: SpinLockIrq::new(AddressSpaceState::new(allocator)?),
+            root_address: state.mapper.root_address(),
+            state: SpinLockIrq::new(state),
             mmap_min: MMAP_MIN_DEFAULT,
         })
     }
@@ -198,7 +202,7 @@ impl AddressSpace {
     /// Physical root of this space's inactive user page table.
     #[cfg(paging)]
     pub fn root_address(&self) -> PhysicalAddress {
-        self.state.lock().mapper.root_address()
+        self.root_address
     }
 
     /// Reserve a fixed-size initial user stack at the user address limit.
