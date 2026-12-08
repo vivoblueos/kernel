@@ -103,7 +103,7 @@ impl<T: ?Sized> SpinLockIrq<T> {
     /// # Safety
     /// The operation must satisfy the constraints of `with_saved_irq_flags`.
     #[inline]
-    pub(super) unsafe fn with_irqsave<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+    pub(crate) unsafe fn with_irqsave<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: the caller supplies the bounded operation. The mutex guard
         // drops before the enclosing scope restores the original IRQ flags.
         unsafe { super::local_context::with_saved_irq_flags(|_| f(&mut *self.0.lock())) }
