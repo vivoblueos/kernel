@@ -295,19 +295,19 @@ impl Process {
         AddressSpace::duplicate_from(&child_as, &parent.address_space)?;
         let arc = Arc::new(Self {
             pid,
-            topology: SpinLock::new(ProcessTopology {
+            topology: RwSpinLock::new(ProcessTopology {
                 parent: Arc::downgrade(parent),
                 children: BTreeMap::new(),
                 state: ProcessState::Alive,
             }),
-            threads: SpinLock::new(ThreadList::new()),
+            threads: SpinLockIrq::new(ThreadList::new()),
             address_space: child_as,
             #[cfg(enable_vfs)]
-            fd_manager: SpinLock::new(parent.fd_manager.irqsave_lock().clone()),
+            fd_manager: SpinLockIrq::new(parent.fd_manager.lock().clone()),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable.
         let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
-        p.threads.irqsave_lock().init();
+        p.threads.lock().init();
         Ok(arc)
     }
 

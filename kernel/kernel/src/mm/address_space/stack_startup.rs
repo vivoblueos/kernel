@@ -415,7 +415,7 @@ mod tests {
             .unwrap();
         assert_eq!(start.argc(), 1);
         assert_eq!(start.sp() % 16, 0);
-        assert_eq!(read_word(&space.state.irqsave_lock(), start.sp()), 1);
+        assert_eq!(read_word(&space.state.lock(), start.sp()), 1);
         assert_eq!(space.user_stack(), Some(layout));
         assert_eq!((TTBR0_EL1.get(), TTBR1_EL1.get()), before);
         assert_eq!(crate::arch::page::PageEntry::PAGE_SIZE, P);

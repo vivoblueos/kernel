@@ -20,7 +20,7 @@
 use crate::process::Process;
 use crate::{
     scheduler,
-    sync::SpinLock,
+    sync::SpinLockIrq,
     thread::{self, DeferredCleanup, GlobalQueueVisitor, Thread, ThreadNode},
     time::Tick,
 };
@@ -68,13 +68,13 @@ struct State {
 
 #[must_use = "retain application resources until all member cleanups finish"]
 pub(crate) struct Group {
-    state: SpinLock<State>,
+    state: SpinLockIrq<State>,
     // Exclusive ownership transfer needs Send, not shared access to the image.
     // Only the last member takes this value, outside the state lock.
     owner: Mutex<Option<Box<dyn Send>>>,
     changed: AtomicUsize,
 }
-static MEMBERS: SpinLock<BTreeMap<usize, Arc<Group>>> = SpinLock::new(BTreeMap::new());
+static MEMBERS: SpinLockIrq<BTreeMap<usize, Arc<Group>>> = SpinLockIrq::new(BTreeMap::new());
 
 /// Observe and start an application. Dropping a prepared handle cancels startup;
 /// dropping a running handle leaves its members owning the image through exit.
@@ -91,14 +91,14 @@ impl Application {
         &self.thread
     }
     pub fn state(&self) -> ApplicationState {
-        self.group.state.irqsave_lock().phase
+        self.group.state.lock().phase
     }
     /// Includes retired members until their deferred cleanup has completed.
     pub fn member_count(&self) -> usize {
-        self.group.state.irqsave_lock().members.len()
+        self.group.state.lock().members.len()
     }
     pub fn exit_status(&self) -> Option<ApplicationExit> {
-        self.group.state.irqsave_lock().outcome
+        self.group.state.lock().outcome
     }
 
     /// Schedule once, optionally associating the main thread with an existing
@@ -118,13 +118,13 @@ impl Application {
             self.cancel();
             return Err(ApplicationError::ProcessUnavailable);
         }
-        self.group.state.irqsave_lock().phase = ApplicationState::Running;
+        self.group.state.lock().phase = ApplicationState::Running;
         if scheduler::queue_ready_thread(thread::IDLE, self.thread.clone()).is_err() {
             #[cfg(enable_process)]
             if let Some(process) = process {
                 process.remove_thread(&mut self.thread);
             }
-            self.group.state.irqsave_lock().phase = ApplicationState::Prepared;
+            self.group.state.lock().phase = ApplicationState::Prepared;
             self.cancel();
             return Err(ApplicationError::QueueFailed);
         }
@@ -166,7 +166,7 @@ impl Drop for Application {
 impl Group {
     pub(super) fn prepare(owner: Box<dyn Send>) -> Arc<Self> {
         Arc::new(Self {
-            state: SpinLock::new(State {
+            state: SpinLockIrq::new(State {
                 phase: ApplicationState::Prepared,
                 members: Vec::new(),
                 main: None,
@@ -184,7 +184,7 @@ impl Group {
         let group = Arc::downgrade(self);
         DeferredCleanup::new(move || {
             if let Some(group) = group.upgrade() {
-                let id = group.state.irqsave_lock().main_id;
+                let id = group.state.lock().main_id;
                 group.finish(id);
             }
         })
@@ -193,12 +193,12 @@ impl Group {
     pub(super) fn install(self: &Arc<Self>, thread: ThreadNode) -> Application {
         let id = Thread::id(&thread);
         {
-            let mut state = self.state.irqsave_lock();
+            let mut state = self.state.lock();
             state.main_id = id;
             state.main = Some(thread.clone());
             state.members.push(thread.clone());
         }
-        assert!(MEMBERS.irqsave_lock().insert(id, self.clone()).is_none());
+        assert!(MEMBERS.lock().insert(id, self.clone()).is_none());
         Application {
             group: self.clone(),
             thread,
@@ -208,14 +208,14 @@ impl Group {
     pub(crate) fn attach(self: &Arc<Self>, thread: ThreadNode) -> Result<(), ()> {
         let id = Thread::id(&thread);
         {
-            let mut state = self.state.irqsave_lock();
+            let mut state = self.state.lock();
             if state.phase != ApplicationState::Running {
                 return Err(());
             }
             state.members.push(thread);
         }
         // The member retains its ThreadNode, preventing id reuse until cleanup.
-        assert!(MEMBERS.irqsave_lock().insert(id, self.clone()).is_none());
+        assert!(MEMBERS.lock().insert(id, self.clone()).is_none());
         Ok(())
     }
 
@@ -239,9 +239,9 @@ impl Group {
     }
 
     pub(crate) fn finish(self: &Arc<Self>, id: usize) {
-        let registered = { MEMBERS.irqsave_lock().remove(&id) };
+        let registered = { MEMBERS.lock().remove(&id) };
         let (member, main, complete) = {
-            let mut state = self.state.irqsave_lock();
+            let mut state = self.state.lock();
             let Some(index) = state.members.iter().position(|t| Thread::id(t) == id) else {
                 return;
             };
@@ -267,7 +267,7 @@ impl Group {
         drop(member);
         drop(registered);
         if complete {
-            let mut state = self.state.irqsave_lock();
+            let mut state = self.state.lock();
             state.outcome = Some(if state.fini_complete {
                 ApplicationExit::Code(state.status.expect("normal exit status"))
             } else {
@@ -281,7 +281,7 @@ impl Group {
 
     pub(crate) fn begin_exit(&self, id: usize, status: i32) -> Result<(), ()> {
         {
-            let mut state = self.state.irqsave_lock();
+            let mut state = self.state.lock();
             // First delivery coordinates normal exit from the main thread.
             // It waits for children to finish cooperatively; it does not kill them.
             if id != state.main_id || state.phase != ApplicationState::Running {
@@ -292,7 +292,7 @@ impl Group {
         }
         loop {
             let epoch = self.changed.load(Ordering::Acquire);
-            if self.state.irqsave_lock().members.len() == 1 {
+            if self.state.lock().members.len() == 1 {
                 return Ok(());
             }
             let _result = crate::sync::atomic_wait(&self.changed, epoch, Tick::MAX);
@@ -300,7 +300,7 @@ impl Group {
     }
 
     pub(crate) fn finish_exit(&self, id: usize) -> Result<(), ()> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         if id != state.main_id
             || state.phase != ApplicationState::Exiting
             || state.members.len() != 1
@@ -313,7 +313,7 @@ impl Group {
 }
 
 pub(crate) fn for_thread(id: usize) -> Option<Arc<Group>> {
-    MEMBERS.irqsave_lock().get(&id).cloned()
+    MEMBERS.lock().get(&id).cloned()
 }
 
 #[cfg(test)]

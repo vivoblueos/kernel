@@ -656,23 +656,23 @@ mod tests {
 
     #[test]
     fn user_stack_concurrent_initialization_has_one_winner() {
-        use crate::sync::{ConstBarrier, SpinLock};
+        use crate::sync::{ConstBarrier, SpinLockIrq};
         let space = Arc::new(AddressSpace::new().unwrap());
         let barrier = Arc::new(ConstBarrier::<2>::new());
-        let result = Arc::new(SpinLock::new(None));
+        let result = Arc::new(SpinLockIrq::new(None));
         let other_space = space.clone();
         let other_barrier = barrier.clone();
         let other_result = result.clone();
         let _worker = crate::thread::spawn(move || {
             other_barrier.wait();
-            *other_result.irqsave_lock() = Some(other_space.init_user_stack(2 * P));
+            *other_result.lock() = Some(other_space.init_user_stack(2 * P));
         })
         .unwrap();
         barrier.wait();
         let local = space.init_user_stack(2 * P);
         let deadline = crate::time::Tick::after(crate::time::Tick::from_millis(5000));
         let remote = loop {
-            if let Some(value) = *result.irqsave_lock() {
+            if let Some(value) = *result.lock() {
                 break value;
             }
             assert!(

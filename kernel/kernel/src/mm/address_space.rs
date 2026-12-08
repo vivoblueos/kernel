@@ -35,7 +35,7 @@ use crate::{
         MemAttribute, PhysicalAddress, VirtualAddress,
     },
 };
-use crate::{error, mm::MemFlags, sync::SpinLock};
+use crate::{error, mm::MemFlags, sync::SpinLockIrq};
 use alloc::collections::BTreeMap;
 #[cfg(paging)]
 use alloc::vec::Vec;
@@ -146,7 +146,7 @@ type State = AddressSpaceState;
 /// lifetime management must be integrated before installing the root on a CPU.
 #[must_use = "dropping an address space releases its inactive mappings and tables"]
 pub struct AddressSpace {
-    state: SpinLock<State>,
+    state: SpinLockIrq<State>,
     mmap_min: usize,
 }
 
@@ -164,7 +164,7 @@ impl AddressSpace {
         #[cfg(not(paging))]
         {
             Ok(Self {
-                state: SpinLock::new(AddressSpaceState {
+                state: SpinLockIrq::new(AddressSpaceState {
                     vmas: BTreeMap::new(),
                 }),
                 mmap_min: MMAP_MIN_DEFAULT,
@@ -177,7 +177,7 @@ impl AddressSpace {
         allocator: &'static FirstFitFrameAllocator,
     ) -> Result<Self, error::Error> {
         Ok(Self {
-            state: SpinLock::new(AddressSpaceState::new(allocator)?),
+            state: SpinLockIrq::new(AddressSpaceState::new(allocator)?),
             mmap_min: MMAP_MIN_DEFAULT,
         })
     }
@@ -185,7 +185,7 @@ impl AddressSpace {
     /// Physical root of this space's inactive user page table.
     #[cfg(paging)]
     pub fn root_address(&self) -> PhysicalAddress {
-        self.state.irqsave_lock().mapper.root_address()
+        self.state.lock().mapper.root_address()
     }
 
     /// Allocate a fixed-size initial user stack at the user address limit.
@@ -202,13 +202,13 @@ impl AddressSpace {
     #[cfg(paging)]
     pub fn init_user_stack(&self, size: usize) -> Result<UserStackLayout, error::Error> {
         let top = self.user_end();
-        self.state.irqsave_lock().init_user_stack(top, size)
+        self.state.lock().init_user_stack(top, size)
     }
 
     /// Snapshot of the initial user stack; the address space retains ownership.
     #[cfg(paging)]
     pub fn user_stack(&self) -> Option<UserStackLayout> {
-        self.state.irqsave_lock().user_stack
+        self.state.lock().user_stack
     }
 
     /// Copy kernel bytes into this space's initial user stack, without activating it.
@@ -222,9 +222,7 @@ impl AddressSpace {
     /// overflowing range, and `EIO` for inconsistent stack metadata/backing.
     #[cfg(paging)]
     pub fn write_user_stack(&self, destination: usize, bytes: &[u8]) -> Result<(), error::Error> {
-        self.state
-            .irqsave_lock()
-            .write_user_stack(destination, bytes)
+        self.state.lock().write_user_stack(destination, bytes)
     }
 
     /// Find the lowest `align`-aligned, `len`-sized free hole in
@@ -233,7 +231,7 @@ impl AddressSpace {
     #[cfg(paging)]
     pub fn find_free_range(&self, len: usize, align: usize) -> Option<usize> {
         self.state
-            .irqsave_lock()
+            .lock()
             .find_free_range(self.mmap_min, self.user_end(), len, align)
     }
 
@@ -251,15 +249,13 @@ impl AddressSpace {
         flags: MemFlags,
     ) -> Result<(), error::Error> {
         self.validate_range(start, start.checked_add(len).ok_or(error::code::EINVAL)?)?;
-        self.state
-            .irqsave_lock()
-            .load_image_range(start, len, flags)
+        self.state.lock().load_image_range(start, len, flags)
     }
 
     /// Release a loaded image range: retire its mappings and drop its VMA.
     #[cfg(paging)]
     pub fn release_image(&self, start: usize, len: usize) {
-        self.state.irqsave_lock().release_image(start, len)
+        self.state.lock().release_image(start, len)
     }
 
     /// Rewrite the access attributes of a loaded image range in place.
@@ -272,7 +268,7 @@ impl AddressSpace {
         len: usize,
         flags: MemFlags,
     ) -> Result<(), error::Error> {
-        self.state.irqsave_lock().protect_image(start, len, flags)
+        self.state.lock().protect_image(start, len, flags)
     }
 
     /// Copy kernel bytes into a loaded image range. The destination must lie
@@ -280,7 +276,7 @@ impl AddressSpace {
     /// is a preparation interface, not runtime `copy_to_user`.
     #[cfg(paging)]
     pub fn write_image(&self, destination: usize, bytes: &[u8]) -> Result<(), error::Error> {
-        self.state.irqsave_lock().write_image(destination, bytes)
+        self.state.lock().write_image(destination, bytes)
     }
 
     /// Read bytes from a loaded image range into a kernel buffer. The source
@@ -288,13 +284,13 @@ impl AddressSpace {
     /// every page (the live permission gate). The table stays inactive.
     #[cfg(paging)]
     pub fn read_image(&self, source: usize, bytes: &mut [u8]) -> Result<(), error::Error> {
-        self.state.irqsave_lock().read_image(source, bytes)
+        self.state.lock().read_image(source, bytes)
     }
 
     /// Zero `len` bytes of a loaded image range starting at `destination`.
     #[cfg(paging)]
     pub fn zero_image(&self, destination: usize, len: usize) -> Result<(), error::Error> {
-        self.state.irqsave_lock().zero_image(destination, len)
+        self.state.lock().zero_image(destination, len)
     }
 
     /// Build a native-word ELF-style startup stack in the inactive address space.
@@ -318,7 +314,7 @@ impl AddressSpace {
         envp: &[&[u8]],
         auxv: &[(usize, usize)],
     ) -> Result<UserStackStart, error::Error> {
-        self.state.irqsave_lock().build_user_stack(argv, envp, auxv)
+        self.state.lock().build_user_stack(argv, envp, auxv)
     }
 
     /// Default lower bound for future mmap address selection.
@@ -353,7 +349,7 @@ impl AddressSpace {
     /// may start below [`Self::mmap_min`]; this only registers metadata.
     pub fn insert(&self, vma: Vma) -> Result<(), error::Error> {
         self.validate_range(vma.start(), vma.end())?;
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         let vmas = &mut state.vmas;
         let (start, end) = (vma.start(), vma.end());
         if Self::overlaps(vmas, start, end) {
@@ -381,7 +377,7 @@ impl AddressSpace {
     /// `start`, if any. A managed user-stack or guard VMA remains reserved and
     /// returns `None`.
     pub fn remove(&self, start: usize) -> Option<Vma> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         if state.manages_vma(start) {
             return None;
         }
@@ -400,7 +396,7 @@ impl AddressSpace {
     pub fn extend_up(&self, start: usize, new_end: usize) -> Result<(), error::Error> {
         use core::ops::Bound::{Excluded, Unbounded};
 
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         let current = state.vmas.get(&start).copied().ok_or(error::code::ENOENT)?;
         if state.manages_vma(start) {
             return Err(error::code::EBUSY);
@@ -426,7 +422,7 @@ impl AddressSpace {
     /// - [`error::code::EINVAL`] — flag mismatch.
     /// - [`error::code::EBUSY`] — an operand is a managed user stack or guard.
     pub fn merge_with_next(&self, left_start: usize) -> Result<(), error::Error> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         let left = state
             .vmas
             .get(&left_start)
@@ -466,7 +462,7 @@ impl AddressSpace {
     ///   (`<= start` or `>= old_end`).
     /// - [`error::code::EBUSY`] — the target is a managed user stack or guard.
     pub fn split_at(&self, start: usize, addr: usize) -> Result<(), error::Error> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         let current = state.vmas.get(&start).copied().ok_or(error::code::ENOENT)?;
         if state.manages_vma(start) {
             return Err(error::code::EBUSY);
@@ -484,7 +480,7 @@ impl AddressSpace {
 
     /// Return a snapshot of the [`Vma`] covering `addr`, if any.
     pub fn find_containing(&self, addr: usize) -> Option<Vma> {
-        let state = self.state.irqsave_lock();
+        let state = self.state.lock();
         let vmas = &state.vmas;
         vmas.range(..=addr)
             .next_back()
@@ -499,7 +495,7 @@ impl AddressSpace {
     /// the tree guard and is invalidated once the closure returns — `f` must
     /// not retain the reference.
     pub fn for_each<F: FnMut(&Vma)>(&self, mut f: F) {
-        let state = self.state.irqsave_lock();
+        let state = self.state.lock();
         let vmas = &state.vmas;
         for vma in vmas.values() {
             f(vma);
@@ -507,11 +503,11 @@ impl AddressSpace {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.state.irqsave_lock().vmas.is_empty()
+        self.state.lock().vmas.is_empty()
     }
 
     pub fn count(&self) -> usize {
-        self.state.irqsave_lock().vmas.len()
+        self.state.lock().vmas.len()
     }
 
     /// `true` if a `[start, end)` range would overlap any existing VMA.
@@ -530,7 +526,7 @@ impl AddressSpace {
 
     #[cfg(paging)]
     pub fn duplicate_from(&self, parent: &AddressSpace) -> Result<(), error::Error> {
-        let parent_state = parent.state.irqsave_lock();
+        let parent_state = parent.state.lock();
         let parent_mapper = &parent_state.mapper;
         let parent_stack = parent_state.user_stack;
 
@@ -546,7 +542,7 @@ impl AddressSpace {
                 continue;
             }
             {
-                let mut state = self.state.irqsave_lock();
+                let mut state = self.state.lock_with(parent_state.irq_guard());
                 if Self::overlaps(&state.vmas, start, end) {
                     return Err(error::code::EEXIST);
                 }
@@ -578,7 +574,7 @@ impl AddressSpace {
 
         // Inherit the user-stack layout so the child resumes on a copied stack.
         if let Some(stack) = parent_stack {
-            self.state.irqsave_lock().user_stack = Some(stack);
+            self.state.lock_with(parent_state.irq_guard()).user_stack = Some(stack);
         }
         Ok(())
     }
