@@ -229,6 +229,27 @@ template("gen_esp32_qemu_runner") {
   }
 }
 
+# Downloads a file from `url` into `${target_gen_dir}` and exposes it through
+# the target's single output. The download is atomic (temp file + rename) so
+# concurrent consumers never observe a partial file.
+template("fetch_remote_file") {
+  assert(defined(invoker.url), "fetch_remote_file: needs `url`")
+  action(target_name) {
+    script = "//build/scripts/fetch_remote_file.py"
+    forward_variables_from(invoker, [ "testonly" ])
+    _filename = get_path_info(invoker.url, "name") + "." +
+                get_path_info(invoker.url, "extension")
+    _out_path = "${target_gen_dir}/${target_name}-${_filename}"
+    outputs = [ _out_path ]
+    args = [
+      "--url",
+      invoker.url,
+      "--output",
+      rebase_path(_out_path),
+    ]
+  }
+}
+
 template("gen_qemu_runner") {
   forward_variables_from(invoker, "*", [ "args" ])
   assert(defined(img))
@@ -316,6 +337,9 @@ template("gen_qemu_runner") {
       _pb_out_dir = get_label_info(_pb_label, "target_gen_dir")
       _pb_name = get_label_info(_pb_label, "name")
       _pb_path = "${_pb_out_dir}/${_pb_name}.img"
+      if (defined(prebuilt_block_img_path)) {
+        _pb_path = prebuilt_block_img_path
+      }
       inputs += [ _pb_path ]
       deps += [ _pb_label ]
       args += [

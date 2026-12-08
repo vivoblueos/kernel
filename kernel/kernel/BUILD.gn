@@ -430,3 +430,9 @@ run_qemu_check("run_unittest") {
 static_library("atomic") {
   sources = [ "src/sync/libatomic/atomic.c" ]
 }
+
+if (syscall_mode == "linux_abi") {
+  group("linux_abi") {
+    deps = [ "tests/linux_abi:linux_app_runner" ]
+  }
+}
