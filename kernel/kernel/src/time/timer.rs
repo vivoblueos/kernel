@@ -632,7 +632,11 @@ mod tests {
             tm.mode = TimerMode::Repeat(r);
             tm.callback = callback;
             iou = add_soft_timer(&mut tm).unwrap();
-            scheduler::suspend_me_until::<()>(base_deadline.add(Tick(21)), None);
+            // Expiry wakes the worker; the callback can run on a later tick.
+            let timeout = base_deadline.add(Tick(100));
+            while counter.load(Ordering::Relaxed) < 3 && !timeout.is_elapsed() {
+                scheduler::suspend_me_for::<()>(Tick(1), None);
+            }
             iou = remove_soft_timer(iou).unwrap();
         });
         assert_eq!(counter.load(Ordering::Relaxed), 3);
