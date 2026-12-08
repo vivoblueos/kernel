@@ -362,7 +362,13 @@ pub(crate) unsafe extern "C" fn enable_local_irq() {
 
 #[inline]
 pub(crate) extern "C" fn idle() {
-    unsafe { core::arch::asm!("wfi", options(nostack)) };
+    // Recheck for threads made runnable during the switch to idle.
+    // Possibiliy remaining race window:
+    // An IRQ may still enqueue work between this check and WFI.
+    // Masking local IRQs across both operations would close that window.
+    if scheduler::highest_ready_priority().is_none() {
+        unsafe { core::arch::asm!("wfi", options(nostack)) };
+    }
 }
 
 #[inline]
