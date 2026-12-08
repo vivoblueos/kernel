@@ -70,11 +70,14 @@ impl<P: PageSource> PageHeap<P> {
     pub fn alloc(&self, layout: Layout) -> Option<NonNull<u8>> {
         match classify(layout).ok()? {
             AllocationPlan::Slab(class) => {
-                {
-                    let mut guard = self.state.lock();
-                    if let Some(allocation) = guard.as_mut()?.try_alloc_small(class).ok()? {
-                        return Some(allocation.ptr);
-                    }
+                // SAFETY: the existing-slab lookup only updates bounded heap metadata.
+                // It cannot allocate pages, schedule, or return a lock guard.
+                let hit = unsafe {
+                    self.state
+                        .with_irqsave(|state| state.as_mut()?.try_alloc_small(class).ok())
+                }?;
+                if let Some(allocation) = hit {
+                    return Some(allocation.ptr);
                 }
                 let request = PageRequest {
                     pages: 1,
