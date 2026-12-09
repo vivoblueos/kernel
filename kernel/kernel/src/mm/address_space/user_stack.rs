@@ -108,6 +108,10 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         destination: usize,
         bytes: &[u8],
     ) -> Result<(), error::Error> {
+        let end = destination
+            .checked_add(bytes.len())
+            .ok_or(error::code::EINVAL)?;
+        self.ensure_stack_pages(destination, end)?;
         self.validate_stack_write(destination, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
@@ -122,6 +126,57 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             unsafe { core::ptr::copy(bytes.as_ptr().add(copied), target, len) };
             copied += len;
         }
+        Ok(())
+    }
+
+    /// Ensure stack pages touched by a kernel-side startup write are backed.
+    pub(super) fn ensure_stack_pages(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Result<(), error::Error> {
+        if start == end {
+            return Ok(());
+        }
+        let page = PageEntry::PAGE_SIZE;
+        let first = start & !(page - 1);
+        let last = (end - 1) & !(page - 1);
+        let count = (last - first) / page + 1;
+        self.stack_pages
+            .try_reserve(count)
+            .map_err(|_| error::code::ENOMEM)?;
+        let layout = self.user_stack.ok_or(error::code::ENOENT)?;
+        if start < layout.bottom() || end > layout.top() {
+            return Err(error::code::EINVAL);
+        }
+        let flags = MemFlags::READ | MemFlags::WRITE | MemFlags::USER;
+        let attributes = MemAttribute {
+            flags,
+            memory_type: MemType::Normal(CachePolicy::WriteBack),
+        };
+        let mut base = first;
+        loop {
+            if self.mapper.translate(base).is_none() {
+                // SAFETY: stack writes are bounded by the reserved stack VMA;
+                // this page belongs to its inactive address space.
+                unsafe {
+                    self.mapper.map_owned_range(
+                        VirtualAddress::new(base),
+                        page,
+                        attributes,
+                        FrameInit::Zeroed,
+                        || {},
+                    )
+                }
+                .map_err(|_| error::code::ENOMEM)?;
+                self.stack_pages.push(base);
+            }
+            if base == last {
+                break;
+            }
+            base += page;
+        }
+        debug_assert!(first >= layout.bottom() && last < layout.top());
         Ok(())
     }
 
@@ -140,6 +195,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             vmas: BTreeMap::new(),
             mapper,
             user_stack: None,
+            stack_pages: alloc::vec::Vec::new(),
             anonymous_pages: alloc::vec::Vec::new(),
         })
     }
@@ -161,25 +217,6 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         let stack = Vma::new(layout.bottom(), layout.top(), flags)?;
         self.vmas.insert(guard.start(), guard);
         self.vmas.insert(stack.start(), stack);
-        // SAFETY: the caller serializes the whole state; this range was
-        // exclusively reserved, has no users, and this table was never active.
-        let mapped = unsafe {
-            self.mapper.map_owned_range(
-                VirtualAddress::new(layout.bottom()),
-                layout.size(),
-                MemAttribute {
-                    flags,
-                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                },
-                FrameInit::Zeroed,
-                || {},
-            )
-        };
-        if mapped.is_err() {
-            self.vmas.remove(&guard.start());
-            self.vmas.remove(&stack.start());
-            return Err(error::code::ENOMEM);
-        }
         self.user_stack = Some(layout);
         Ok(layout)
     }
@@ -461,13 +498,12 @@ impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
                 );
             }
         }
-        if let Some(layout) = self.user_stack.take() {
-            // SAFETY: state destruction has exclusive access, the recorded
-            // interval owns all its backing, and tables have never been active.
+        for addr in self.stack_pages.drain(..) {
+            // A lazy stack owns only the pages recorded as resident.
             unsafe {
                 self.mapper.release_owned_range(
-                    VirtualAddress::new(layout.bottom()),
-                    layout.size(),
+                    VirtualAddress::new(addr),
+                    PageEntry::PAGE_SIZE,
                     || {},
                 );
             }
@@ -491,12 +527,8 @@ mod tests {
     fn user_stack_is_zeroed_guarded_and_owned() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let allocator = fixture.frame_allocator();
-        let seed = allocator.alloc_owned_frames(16).unwrap();
-        let ptr = kernel_phys_to_virt(seed.address()).into_raw() as *mut u8;
-        // SAFETY: this guard exclusively owns all fixture backing, before mapping.
-        unsafe { ptr.write_bytes(0xa5, 16 * P) };
-        drop(seed);
         let mut state = AddressSpaceState::new(allocator).unwrap();
+        let before = allocator.frame_stats().unwrap();
         assert!(state.user_stack.is_none());
         let layout = state.init_user_stack(TOP, 2 * P).unwrap();
         assert_eq!(
@@ -514,25 +546,23 @@ mod tests {
         assert!(state.mapper.translate(0x3d000).is_none());
         assert!(state.mapper.translate(0x3cfff).is_none());
         assert!(state.mapper.translate(0x40000).is_none());
-        let first = state.mapper.translate(0x3e000).unwrap();
-        assert_ne!(Some(first), state.mapper.translate(0x3f000));
-        for va in [0x3e000, 0x3f000] {
-            let physical = state.mapper.translate(va).unwrap();
-            let ptr = kernel_phys_to_virt(physical).into_raw() as *const u8;
-            // SAFETY: the inactive state owns these live mapped frames.
-            assert!(unsafe { core::slice::from_raw_parts(ptr, P) }
-                .iter()
-                .all(|byte| *byte == 0));
-            let entry = state.mapper.leaf_descriptor(va).unwrap();
-            assert_eq!((entry >> 6) & 3, 1); // user read/write
-            assert_ne!(entry & (1 << 11), 0); // non-global
-            assert_ne!(entry & (1usize << 53), 0); // PXN
-            assert_ne!(entry & (1usize << 54), 0); // UXN
-        }
-        assert_eq!(
-            allocator.frame_stats().unwrap().allocated,
-            PageEntry::LEVELS as usize + 2
-        );
+        assert!(state.mapper.translate(0x3e000).is_none());
+        assert!(state.mapper.translate(0x3f000).is_none());
+        assert_eq!(allocator.frame_stats().unwrap(), before);
+        state.write_user_stack(0x3f000, &[0x5a]).unwrap();
+        assert!(state.mapper.translate(0x3e000).is_none());
+        let physical = state.mapper.translate(0x3f000).unwrap();
+        let ptr = kernel_phys_to_virt(physical).into_raw() as *const u8;
+        // SAFETY: the inactive state owns this live mapped frame.
+        assert_eq!(unsafe { *ptr }, 0x5a);
+        assert!(unsafe { core::slice::from_raw_parts(ptr.add(1), P - 1) }
+            .iter()
+            .all(|byte| *byte == 0));
+        let entry = state.mapper.leaf_descriptor(0x3f000).unwrap();
+        assert_eq!((entry >> 6) & 3, 1); // user read/write
+        assert_ne!(entry & (1 << 11), 0); // non-global
+        assert_ne!(entry & (1usize << 53), 0); // PXN
+        assert_ne!(entry & (1usize << 54), 0); // UXN
         drop(state);
         assert_eq!(allocator.frame_stats().unwrap().free, 16);
     }
@@ -552,10 +582,8 @@ mod tests {
     }
 
     #[test]
-    fn user_stack_partial_oom_rolls_back_and_allows_retry() {
-        // Two backing pages plus LEVELS-1 child tables are needed beyond the root.
-        let required = PageEntry::LEVELS as usize + 1;
-        for budget in 0..required {
+    fn user_stack_reservation_does_not_allocate_backing() {
+        for budget in 0..4 {
             let fixture = Fixture::new([FrameState::Free; 16]);
             let allocator = fixture.frame_allocator();
             let mut state = AddressSpaceState::new(allocator).unwrap();
@@ -563,19 +591,18 @@ mod tests {
             state.vmas.insert(original.start(), original);
             let held = allocator.alloc_owned_frames(15 - budget).unwrap();
             let before = allocator.frame_stats().unwrap();
-            assert_eq!(state.init_user_stack(TOP, 2 * P), Err(error::code::ENOMEM));
+            state.init_user_stack(TOP, 2 * P).unwrap();
             let after = allocator.frame_stats().unwrap();
             assert_eq!(
                 (after.free, after.allocated),
                 (before.free, before.allocated)
             );
-            assert_eq!(state.vmas.len(), 1);
+            assert_eq!(state.vmas.len(), 3);
             assert_eq!(state.vmas[&0x1000], original);
-            assert!(state.user_stack.is_none());
+            assert!(state.user_stack.is_some());
             assert!(state.mapper.translate(0x3e000).is_none());
             assert!(state.mapper.translate(0x3f000).is_none());
             drop(held);
-            state.init_user_stack(TOP, 2 * P).unwrap();
             drop(state);
             assert_eq!(allocator.frame_stats().unwrap().free, 16);
         }
