@@ -130,6 +130,7 @@ struct AddressSpaceState<F: FrameAllocator> {
     vmas: BTreeMap<usize, Vma>,
     mapper: PageMapper<F>,
     user_stack: Option<UserStackLayout>,
+    stack_pages: Vec<usize>,
     anonymous_pages: Vec<usize>,
 }
 
@@ -198,17 +199,17 @@ impl AddressSpace {
         self.state.irqsave_lock().mapper.root_address()
     }
 
-    /// Allocate a fixed-size initial user stack at the user address limit.
+    /// Reserve a fixed-size initial user stack at the user address limit.
     ///
     /// The usable size must be a nonzero page multiple. One additional lower
-    /// guard page is reserved but remains unmapped. Stack pages are zeroed,
-    /// user-readable/writable and non-executable. The table must remain inactive;
+    /// guard page is reserved and remains unmapped. Stack pages are allocated
+    /// and zeroed on first access, with user read/write and no execute permission.
+    /// The table must remain inactive;
     /// this does not set a CPU stack pointer or write a process startup frame.
     ///
     /// # Errors
     /// - [`error::code::EINVAL`] — invalid size or insufficient address range.
     /// - [`error::code::EEXIST`] — a stack exists or either reservation overlaps.
-    /// - [`error::code::ENOMEM`] — backing or page-table frame allocation failed.
     #[cfg(paging)]
     pub fn init_user_stack(&self, size: usize) -> Result<UserStackLayout, error::Error> {
         let top = self.user_end();
@@ -563,6 +564,33 @@ impl AddressSpace {
                 state.vmas.insert(start, *vma);
                 if vma.anonymous {
                     state.copy_anonymous_pages(&parent_state, *vma)?;
+                    continue;
+                }
+                if parent_stack.is_some_and(|stack| start == stack.bottom() && end == stack.top()) {
+                    for &addr in parent_state.stack_pages.iter() {
+                        if addr < start || addr >= end {
+                            continue;
+                        }
+                        state
+                            .stack_pages
+                            .try_reserve(1)
+                            .map_err(|_| error::code::ENOMEM)?;
+                        // The parent is locked and the child's table is inactive.
+                        unsafe {
+                            state.mapper.duplicate_owned_range(
+                                parent_mapper,
+                                VirtualAddress::new(addr),
+                                PageEntry::PAGE_SIZE,
+                                MemAttribute {
+                                    flags: vma.flags(),
+                                    memory_type: MemType::Normal(CachePolicy::WriteBack),
+                                },
+                                || {},
+                            )
+                        }
+                        .map_err(|_| error::code::ENOMEM)?;
+                        state.stack_pages.push(addr);
+                    }
                     continue;
                 }
                 if vma.flags().is_empty() {

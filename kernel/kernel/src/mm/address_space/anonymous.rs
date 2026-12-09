@@ -88,11 +88,37 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         {
             return Err(UserFaultError::AccessDenied);
         }
-        if fault.kind != Some(PageFaultKind::Translation) || !vma.anonymous {
+        if fault.kind != Some(PageFaultKind::Translation) {
             return Err(UserFaultError::Unsupported);
         }
         let page = PageEntry::PAGE_SIZE;
         let base = addr & !(page - 1);
+        let is_stack = self
+            .user_stack
+            .is_some_and(|layout| layout.bottom() <= addr && addr < layout.top());
+        if is_stack {
+            if self.mapper.translate(base).is_some() {
+                return Ok(());
+            }
+            self.stack_pages
+                .try_reserve(1)
+                .map_err(|_| UserFaultError::OutOfMemory)?;
+            unsafe {
+                self.mapper.map_owned_range(
+                    VirtualAddress::new(base),
+                    page,
+                    attributes(vma.flags()),
+                    FrameInit::Zeroed,
+                    flush_tlb_all_inner_shareable,
+                )
+            }
+            .map_err(|_| UserFaultError::OutOfMemory)?;
+            self.stack_pages.push(base);
+            return Ok(());
+        }
+        if !vma.anonymous {
+            return Err(UserFaultError::Unsupported);
+        }
         // Another CPU may have published this page while we waited for the lock.
         // Anonymous data pages retain the VMA's permissions for their lifetime.
         if self.mapper.translate(base).is_some() {
