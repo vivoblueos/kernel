@@ -20,7 +20,7 @@ pub use loaded::{LoadedExecutable, LoadedImage};
 
 use crate::{
     error::{ErrorContext, LoadErrorKind, LoadStage, ProgramHeaderField},
-    image::{ImageLoader, PlannedImage},
+    image::{ImageLoader, PlannedImage, PublishedImage},
     memory::TargetAddress,
     profile::{LoadLimits, LoadProfile, LoadPurpose},
     CodeCache, ElfReader, ImageAllocator, LoadError, LoadResult,
@@ -170,23 +170,25 @@ pub fn plan_executable<R: ElfReader>(
         ));
     }
     let request = request.with_purpose(LoadPurpose::Executable);
-    let image = ImageLoader::new(reader, interpreted_request(request))
-        .admit()?
-        .inspect()?;
-    let interpreter_path = image
-        .interpreter_path()
-        .map_err(|error| error.at_stage(LoadStage::Plan))?;
-    let image = if interpreter_path.is_some() {
-        image.plan_for_interpreter(page_size)?
-    } else {
-        image.plan()?
-    };
-    Ok(ExecutablePlan {
-        image,
-        request,
-        page_size,
-        interpreter_path,
-    })
+    ImageLoader::new(reader, interpreted_request(request))
+        .admit()
+        .and_then(|image| image.inspect())
+        .and_then(|image| {
+            let interpreter_path = image
+                .interpreter_path()
+                .map_err(|error| error.at_stage(LoadStage::Plan))?;
+            let planned = if interpreter_path.is_some() {
+                image.plan_for_interpreter(page_size)
+            } else {
+                image.plan()
+            };
+            planned.map(|image| ExecutablePlan {
+                image,
+                request,
+                page_size,
+                interpreter_path,
+            })
+        })
 }
 
 /// Map a planned executable and its already-open interpreter, if required.
@@ -199,7 +201,7 @@ pub fn plan_executable<R: ElfReader>(
 pub fn load_executable<R, I, M, C>(
     plan: ExecutablePlan<R>,
     interpreter_reader: Option<I>,
-    mut allocator: M,
+    allocator: M,
     cache: &mut C,
 ) -> LoadResult<LoadedExecutable<M::Allocation>>
 where
@@ -221,42 +223,84 @@ where
         );
     }
     let Some(interpreter_reader) = interpreter_reader else {
-        let image = load_standalone(executable, request, allocator, cache)?;
-        let entry = image.entry().ok_or_else(missing_entry)?;
-        return Ok(LoadedExecutable {
-            program_headers: image.program_headers(),
-            entry,
-            executable_entry: entry,
-            interpreter_base: None,
-            _executable: image.into_allocation(),
-            _interpreter: None,
+        return load_standalone(executable, request, allocator, cache).and_then(|image| {
+            let entry = image.entry().ok_or_else(missing_entry)?;
+            Ok(LoadedExecutable {
+                program_headers: image.program_headers(),
+                entry,
+                executable_entry: entry,
+                interpreter_base: None,
+                _executable: image.into_allocation(),
+                _interpreter: None,
+            })
         });
     };
 
+    load_with_interpreter(
+        executable,
+        interpreter_reader,
+        request,
+        page_size,
+        allocator,
+        cache,
+    )
+}
+
+// Keep the interpreter's planning frame off the standalone load path.
+#[inline(never)]
+fn load_with_interpreter<R, I, M, C>(
+    executable: PlannedImage<R>,
+    interpreter_reader: I,
+    request: LoadRequest,
+    page_size: u64,
+    mut allocator: M,
+    cache: &mut C,
+) -> LoadResult<LoadedExecutable<M::Allocation>>
+where
+    R: ElfReader,
+    I: ElfReader,
+    M: ImageAllocator,
+    C: CodeCache + ?Sized,
+{
     let interpreter = ImageLoader::new(interpreter_reader, interpreted_request(request))
-        .admit()?
-        .inspect()?;
-    if let Some(index) = interpreter
-        .program_headers()
-        .iter()
-        .position(|header| header.r#type() == PT_INTERP)
-    {
-        return Err(interpreter_not_supported(index as u16));
-    }
-    let interpreter = interpreter.plan_for_interpreter(page_size)?;
-    let executable = executable
-        .allocate(&mut allocator)?
-        .map()?
-        .hand_off(cache)?;
-    let interpreter = interpreter.allocate(allocator)?.map()?.hand_off(cache)?;
+        .admit()
+        .and_then(|image| image.inspect())
+        .and_then(|image| {
+            if let Some(index) = image
+                .program_headers()
+                .iter()
+                .position(|header| header.r#type() == PT_INTERP)
+            {
+                return Err(interpreter_not_supported(index as u16));
+            }
+            image.plan_for_interpreter(page_size)
+        })?;
+    let executable = map_for_interpreter(executable, &mut allocator, cache)?;
+    let interpreter = map_for_interpreter(interpreter, allocator, cache)?;
     Ok(LoadedExecutable {
-        entry: interpreter.entry().ok_or_else(missing_entry)?,
-        executable_entry: executable.entry().ok_or_else(missing_entry)?,
-        program_headers: executable.program_headers(),
-        interpreter_base: Some(TargetAddress::new(interpreter.load_bias() as u64)),
-        _executable: executable.into_allocation(),
-        _interpreter: Some(interpreter.into_allocation()),
+        entry: interpreter.entry.ok_or_else(missing_entry)?,
+        executable_entry: executable.entry.ok_or_else(missing_entry)?,
+        program_headers: executable.program_headers,
+        interpreter_base: Some(TargetAddress::new(interpreter.load_bias as u64)),
+        _executable: executable.allocation,
+        _interpreter: Some(interpreter.allocation),
     })
+}
+
+fn map_for_interpreter<R, M, C>(
+    image: PlannedImage<R>,
+    allocator: M,
+    cache: &mut C,
+) -> LoadResult<PublishedImage<M::Allocation>>
+where
+    R: ElfReader,
+    M: ImageAllocator,
+    C: CodeCache + ?Sized,
+{
+    image
+        .allocate(allocator)
+        .and_then(|image| image.map())
+        .and_then(|image| image.hand_off(cache))
 }
 
 fn interpreted_request(mut request: LoadRequest) -> LoadRequest {

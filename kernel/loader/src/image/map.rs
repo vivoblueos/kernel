@@ -39,25 +39,30 @@ pub(crate) struct MappedImage<A: ImageMapping> {
     pub(super) entry: Option<TargetAddress>,
 }
 
+/// The mapping and startup addresses retained after publishing its code.
+#[must_use = "keep the published image mapped until its allocation is transferred"]
+pub(crate) struct PublishedImage<A: ImageMapping> {
+    pub(crate) allocation: A,
+    pub(crate) entry: Option<TargetAddress>,
+    pub(crate) program_headers: Option<ProgramHeaderTable>,
+    pub(crate) load_bias: i128,
+}
+
 impl<A: ImageMapping> MappedImage<A> {
     pub(crate) const fn allocation(&self) -> &A {
         &self.allocation
     }
 
+    #[cfg(test)]
     pub(crate) const fn entry(&self) -> Option<TargetAddress> {
         self.entry
     }
 
-    pub(crate) const fn program_headers(&self) -> Option<ProgramHeaderTable> {
-        self.program_headers
-    }
-
-    pub(crate) fn into_allocation(self) -> A {
-        self.allocation
-    }
-
     /// Publish executable segments before an external runtime takes over.
-    pub(crate) fn hand_off<C: CodeCache + ?Sized>(self, cache: &mut C) -> LoadResult<Self> {
+    pub(crate) fn hand_off<C: CodeCache + ?Sized>(
+        self,
+        cache: &mut C,
+    ) -> LoadResult<PublishedImage<A>> {
         self.request
             .profile()
             .check_protection_level(self.allocation.protection_level())
@@ -70,7 +75,13 @@ impl<A: ImageMapping> MappedImage<A> {
                 )
             })
             .map_err(|error| error.at_stage(LoadStage::Seal))?;
-        Ok(self)
+        let load_bias = self.load_bias();
+        Ok(PublishedImage {
+            allocation: self.allocation,
+            entry: self.entry,
+            program_headers: self.program_headers,
+            load_bias,
+        })
     }
 
     /// Signed displacement, including allocations below the ELF's link address.
