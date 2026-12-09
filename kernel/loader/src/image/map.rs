@@ -17,10 +17,11 @@
 
 use super::decode::DecodedImage;
 use crate::{
+    cache::publish_segments,
     elf::{DynamicInfo, ElfHeaderInfo, LoadSegmentInfo, RelocationRecord},
     error::{ErrorContext, LimitKind, LoadErrorKind, LoadStage},
     memory::{AllocationOffset, ImageMapping, TargetAddress, TargetRange},
-    LoadError, LoadRequest, LoadResult, ProgramHeaderTable,
+    CodeCache, LoadError, LoadRequest, LoadResult, ProgramHeaderTable,
 };
 use alloc::vec::Vec;
 
@@ -45,6 +46,31 @@ impl<A: ImageMapping> MappedImage<A> {
 
     pub(crate) const fn entry(&self) -> Option<TargetAddress> {
         self.entry
+    }
+
+    pub(crate) const fn program_headers(&self) -> Option<ProgramHeaderTable> {
+        self.program_headers
+    }
+
+    pub(crate) fn into_allocation(self) -> A {
+        self.allocation
+    }
+
+    /// Publish executable segments before an external runtime takes over.
+    pub(crate) fn hand_off<C: CodeCache + ?Sized>(self, cache: &mut C) -> LoadResult<Self> {
+        self.request
+            .profile()
+            .check_protection_level(self.allocation.protection_level())
+            .and_then(|()| {
+                publish_segments(
+                    cache,
+                    &self.segments,
+                    self.allocation.base(),
+                    self.image_range.start(),
+                )
+            })
+            .map_err(|error| error.at_stage(LoadStage::Seal))?;
+        Ok(self)
     }
 
     /// Signed displacement, including allocations below the ELF's link address.

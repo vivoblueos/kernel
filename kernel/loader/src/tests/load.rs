@@ -20,8 +20,9 @@ use super::{
 };
 use crate::{
     error::{ErrorContext, LoadErrorKind, LoadStage},
-    load_elf,
+    load_elf, load_executable,
     memory::{AllocationOffset, ImageLayout, ProtectionLevel, TargetAddress, TargetRange},
+    plan_executable,
     profile::{ElfClass, LoadLimits, LoadProfile, LoadPurpose},
     tests::support::SliceElfReader,
     CodeCache, ElfReader, ImageAllocator, ImageMapping, LoadError, LoadRequest, LoadResult,
@@ -35,7 +36,7 @@ use goblin::elf::{
         DT_STRTAB,
     },
     header::ET_EXEC,
-    program_header::PT_NOTE,
+    program_header::{PT_INTERP, PT_NOTE},
     reloc::{R_AARCH64_GLOB_DAT, R_AARCH64_RELATIVE, R_RISCV_JUMP_SLOT, R_RISCV_RELATIVE},
 };
 
@@ -76,6 +77,72 @@ fn relative(profile: LoadProfile) -> u32 {
     } else {
         R_RISCV_RELATIVE
     }
+}
+
+#[test]
+fn interpreted_load_maps_the_images_and_leaves_relocations_to_the_interpreter() {
+    let profile = LoadProfile::aarch64();
+    let mut executable = Fixture::new(profile, &[(DT_NEEDED, 1), (DT_NULL, 0)]);
+    let path = c"lib/ld.so";
+    let path_bytes = path.to_bytes_with_nul();
+    executable.number(16, u64::from(ET_EXEC), 2);
+    executable.number(56, 4, 2);
+    executable.ph(0, 1, 0);
+    executable.ph(0, 3, 0x300);
+    executable.ph(0, 4, 0x300);
+    executable.entry(BASE + 0x200);
+    executable.bytes[64 + 3 * 56..64 + 4 * 56].fill(0);
+    executable.ph(3, 0, u64::from(PT_INTERP));
+    executable.ph(3, 1, 0x180);
+    executable.ph(3, 3, path_bytes.len() as u64);
+    executable.ph(3, 4, path_bytes.len() as u64);
+    executable.bytes[0x180..0x180 + path_bytes.len()].copy_from_slice(path_bytes);
+    let mut interpreter = Fixture::new(profile, &[(DT_NULL, 0)]);
+    interpreter.entry(BASE + 0x40);
+
+    struct Published(Vec<TargetRange>);
+    impl CodeCache for Published {
+        fn synchronize(&mut self, range: TargetRange) -> LoadResult<()> {
+            self.0.push(range);
+            Ok(())
+        }
+    }
+
+    let state = Rc::new(State::default());
+    let mut cache = Published(Vec::new());
+    let plan = plan_executable(
+        Input {
+            fixture: &executable,
+            state: state.clone(),
+        },
+        request(profile),
+        16,
+    )
+    .unwrap();
+    assert_eq!(plan.interpreter_path(), Some(path));
+    assert_eq!(state.live.get(), 0);
+    let loaded = load_executable(
+        plan,
+        Some(Input {
+            fixture: &interpreter,
+            state: state.clone(),
+        }),
+        Allocator {
+            state: state.clone(),
+            base: 0x8000,
+        },
+        &mut cache,
+    )
+    .unwrap();
+    assert_eq!(loaded.executable_entry().get(), BASE + 0x200);
+    assert_eq!(loaded.program_headers().unwrap().address().get(), BASE + 64);
+    assert_eq!(loaded.entry().get(), 0x8040);
+    assert_eq!(loaded.interpreter_base().unwrap().get(), 0x8000 - BASE);
+    assert_eq!(cache.0.len(), 2);
+    assert_eq!(state.reads.get(), 0);
+    assert_eq!(state.live.get(), 2);
+    drop(loaded);
+    assert_eq!(state.live.get(), 0);
 }
 
 #[test]
