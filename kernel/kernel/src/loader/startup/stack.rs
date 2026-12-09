@@ -59,6 +59,26 @@ impl StackStart {
     pub fn sp(&self) -> usize {
         self.sp
     }
+
+    #[cfg(paging)]
+    pub fn argc(&self) -> usize {
+        self.argc
+    }
+
+    #[cfg(paging)]
+    pub fn argv(&self) -> usize {
+        self.argv
+    }
+
+    #[cfg(paging)]
+    pub fn envp(&self) -> usize {
+        self.envp
+    }
+
+    #[cfg(paging)]
+    pub fn auxv(&self) -> usize {
+        self.auxv
+    }
 }
 
 /// A checked layout borrowing the exact arguments that will be written.

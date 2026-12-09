@@ -14,12 +14,21 @@
 
 //! ELF startup parameters and stack preparation.
 
-mod stack;
+pub(crate) mod stack;
 
 use self::stack::{StackError, StartupPlan};
 use super::{
     adapters::KernelCodeCache,
     application::{Application, Group},
+};
+#[cfg(user_mode)]
+use crate::{
+    arch::page::PageEntry,
+    error,
+    mm::{
+        address_space::{AddressSpace, UserStackStart},
+        paging::PageFormat,
+    },
 };
 use crate::{
     scheduler,
@@ -27,6 +36,8 @@ use crate::{
 };
 use alloc::boxed::Box;
 use blueos_header::startup::{auxv, AuxvEntry, StartupArguments};
+#[cfg(user_mode)]
+use blueos_loader::LoadedExecutable;
 use blueos_loader::{
     memory::{TargetAddress, TargetRange},
     CodeCache, ImageMapping, LoadedImage, ProgramHeaderTable,
@@ -49,7 +60,7 @@ pub enum StartupError {
     CleanupUnavailable(CleanupError),
 }
 
-/// Standard ELF auxiliary-vector entries derived from a loaded image.
+/// ELF auxiliary-vector entries shared by flat and paged startup stacks.
 pub struct ElfAuxv {
     entries: [AuxvEntry; 6],
     first: usize,
@@ -106,6 +117,35 @@ impl ElfAuxv {
     pub fn entries(&self) -> &[AuxvEntry] {
         &self.entries[self.first..self.end]
     }
+}
+
+/// Prepare ELF startup arguments and write them into the user stack.
+#[cfg(user_mode)]
+pub(crate) fn build_elf_user_stack(
+    address_space: &AddressSpace,
+    image: &LoadedExecutable<impl ImageMapping>,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    execfn: &[u8],
+) -> Result<UserStackStart, error::Error> {
+    let auxv = ElfAuxv::new(
+        image.executable_entry(),
+        image.program_headers(),
+        image.interpreter_base(),
+        Some(PageEntry::PAGE_SIZE),
+    )
+    .map_err(|_| error::code::EINVAL)?;
+    #[cfg(virtio)]
+    let random = crate::devices::virtio::startup_random_bytes();
+    #[cfg(not(virtio))]
+    let random = None;
+    address_space.build_user_stack(&StartupArguments {
+        argv,
+        envp,
+        auxv: auxv.entries(),
+        execfn: Some(execfn),
+        random: random.as_ref(),
+    })
 }
 
 /// Owns an image and a stack containing its native ELF startup frame.

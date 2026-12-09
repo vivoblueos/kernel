@@ -33,8 +33,8 @@ static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 /// that loads becomes the init process; if none loads, the embedded
 /// [`LAUNCHER_ELF`] is used instead.
 ///
-/// Per path 3, the user table is activated for the duration of the loader
-/// pipeline so `write_image`, `zero_image`, and `CodeCache::synchronize`
+/// The user table is activated while the loader maps the prepared ELF images
+/// so `write_image`, `zero_image`, and `CodeCache::synchronize`
 /// translate user VAs through hardware `TTBR0`, then deactivated before the
 /// thread is forged — the first context switch re-activates it and `eret`s to
 /// EL0 at the entry.
@@ -55,8 +55,7 @@ pub fn init_user_app() {
     };
     let aspace = proc.address_space().clone();
 
-    // Prepare the initial user stack: backing pages, then the argc/argv/envp/auxv
-    // startup frame. The returned SP is the 16-byte-aligned first EL0 SP.
+    // Allocate backing once. Each candidate builds its frame from the loaded ELF.
     let stack_size = blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize;
     if let Err(err) = aspace.init_user_stack(stack_size) {
         log::warn!("init_user_app: init_user_stack failed: {}", err);
@@ -73,24 +72,11 @@ pub fn init_user_app() {
             Ok(file) => file,
             Err(_) => continue,
         };
-        let argv = [init_name.as_bytes()];
-        let start = match aspace.build_user_stack(&argv, &[], &[]) {
-            Ok(start) => start,
-            Err(err) => {
-                log::warn!(
-                    "init_user_app: build_user_stack({}) failed: {}",
-                    init_name,
-                    err
-                );
-                continue;
-            }
-        };
         if spawn_user_elf(
             &proc,
             &aspace,
             stack_size,
             init_name,
-            start.sp(),
             VfsElfReader::new(&file),
         ) {
             return;
@@ -104,19 +90,11 @@ pub fn init_user_app() {
     #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
     {
         use crate::loader::adapters::SliceElfReader;
-        let start = match aspace.build_user_stack(&[b"exec_launcher"], &[], &[]) {
-            Ok(start) => start,
-            Err(err) => {
-                log::warn!("init_user_app: build_user_stack failed: {}", err);
-                return;
-            }
-        };
         spawn_user_elf(
             &proc,
             &aspace,
             stack_size,
             "exec_launcher",
-            start.sp(),
             SliceElfReader::new(LAUNCHER_ELF),
         );
     }
@@ -132,33 +110,11 @@ fn spawn_user_elf<R: blueos_loader::ElfReader>(
     aspace: &Arc<crate::mm::address_space::AddressSpace>,
     stack_size: usize,
     name: &str,
-    sp: usize,
     reader: R,
 ) -> bool {
-    use crate::{arch::Aarch64CodeCache, mm::AddressSpaceImageAllocator};
-    use blueos_loader::{memory::TargetAddress, profile, LoadRequest, LoadedImage};
-
-    // Path 3: activate the user table for the duration of the loader pipeline
-    // so write_image/zero_image and CodeCache::synchronize translate user VAs
-    // through hardware TTBR0 rather than software walks. This runs before
-    // start_schedule, so this activation is a non-concurrent transient — no
-    // scheduler, no other cores, no threads can touch TTBR0 in parallel.
-    crate::arch::switch_user_address_space(None, Some(aspace.root_address()));
-
-    let loaded: LoadedImage<_> = match blueos_loader::load_elf(
-        reader,
-        LoadRequest::new(
-            profile::LoadProfile::aarch64(),
-            profile::LoadLimits::DEFAULT,
-        ),
-        AddressSpaceImageAllocator::new(aspace.clone()),
-        &mut Aarch64CodeCache::new(),
-    ) {
+    let loaded = match crate::loader::load_user_elf(reader, aspace, None) {
         Ok(loaded) => loaded,
         Err(err) => {
-            // Deactivate before returning so a failed load does not leak an
-            // active user table into the rest of bring-up.
-            crate::arch::switch_user_address_space(Some(aspace.root_address()), None);
             log::warn!(
                 "init_user_app: loader pipeline failed for {}: {:?}",
                 name,
@@ -168,20 +124,21 @@ fn spawn_user_elf<R: blueos_loader::ElfReader>(
         }
     };
 
-    // Load done: drop back to kernel-only TTBR0 (TTBR1 is unchanged). Entry
-    // extraction, kernel-stack allocation, and spawn are all kernel-side and
-    // never touch user VAs. The scheduler re-activates this table on the first
-    // context switch into the user thread.
-    crate::arch::switch_user_address_space(Some(aspace.root_address()), None);
-
-    let entry: TargetAddress = match loaded.entry() {
-        Some(entry) => entry,
-        None => {
-            log::warn!("init_user_app: {} has no entry point", name);
+    let pc = loaded.entry().get() as usize;
+    let argv = [name.as_bytes()];
+    let sp = match crate::loader::startup::build_elf_user_stack(
+        aspace,
+        &loaded,
+        &argv,
+        &[],
+        name.as_bytes(),
+    ) {
+        Ok(start) => start.sp(),
+        Err(err) => {
+            log::warn!("init_user_app: build_user_stack({}) failed: {}", name, err);
             return false;
         }
     };
-    let pc = entry.get() as usize;
 
     // Kernel-side stack for the user thread's saved context.
     let kstack = match crate::thread::Stack::from_size(stack_size) {
@@ -191,22 +148,21 @@ fn spawn_user_elf<R: blueos_loader::ElfReader>(
             return false;
         }
     };
-    // `.start()` enqueues the thread ready (GlobalQueueVisitor::add +
-    // queue_ready_thread); the first schedule picks it up.
-    let node = crate::thread::Builder::user(pc, sp)
-        .set_stack(kstack)
-        .start();
-    if !proc.add_thread(node) {
+    use crate::{scheduler, thread};
+    let mut node = thread::Builder::user(pc, sp).set_stack(kstack).build();
+    if !proc.add_thread(node.clone()) {
+        thread::GlobalQueueVisitor::remove(&mut node);
         log::warn!("init_user_app: user thread already linked to a process");
+        return false;
     }
-
-    // Leak the loaded image: it owns the `AddressSpaceImageMapping` that backs
-    // the user pages the thread now executes. `LoadedImage` has no
-    // take-ownership accessor (the old `into_mapping()` was removed), so forget
-    // the whole image — its `Drop` is skipped, which in turn skips the
-    // mapping's `Drop` (the `release_image` in `AddressSpaceImageMapping::drop`),
-    // keeping the backing alive for the life of the booted image. A clean
-    // teardown path is D-trap-fault/exit work.
+    if let Err(state) = scheduler::queue_ready_thread(thread::IDLE, node.clone()) {
+        proc.remove_thread(&mut node);
+        thread::GlobalQueueVisitor::remove(&mut node);
+        log::warn!("init_user_app: failed to queue the user thread: {}", state);
+        return false;
+    }
+    let interpreter_base = loaded.interpreter_base();
+    // Keep the startup mappings live until address-space ownership is available.
     core::mem::forget(loaded);
     log::info!(
         "init_user_app: spawned user process {} at pc={:#x} sp={:#x}",
@@ -214,5 +170,12 @@ fn spawn_user_elf<R: blueos_loader::ElfReader>(
         pc,
         sp
     );
+    if let Some(base) = interpreter_base {
+        log::info!(
+            "init_user_app: starting ELF interpreter at pc={:#x} base={:#x}",
+            pc,
+            base.get()
+        );
+    }
     true
 }

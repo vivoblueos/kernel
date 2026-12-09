@@ -12,21 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Kernel host adapters for standalone image loading.
+//! Kernel host adapters for loading ELF images.
 //!
-//! The loader core stays independent of kernel types. This module supplies the
-//! flat memory mapping, instruction publication and native profile, then hands
-//! the owning `LoadedImage` back to the caller. Startup storage retains that
-//! image and its ABI buffers. Application starts and observes the thread group,
-//! while the application libc executes initialization and finalization.
+//! The loader core stays independent of kernel types. This module supplies
+//! memory mapping, instruction publication and the native profile. Flat
+//! applications keep their image and ABI buffers in startup storage. User-mode
+//! callers supply an address space and receive the mapped executable and its
+//! optional interpreter.
 
 pub mod adapters;
 pub(crate) mod application;
 mod load;
-mod startup;
+pub(crate) mod startup;
 
 pub use adapters::flat_memory::init_fixed_regions;
 pub use application::{Application, ApplicationError, ApplicationExit, ApplicationState};
 pub use blueos_header::startup::StartupArguments;
+#[cfg(user_mode)]
+pub(crate) use load::load_user_elf;
 pub use load::{board_load_profile, load_image, load_request};
 pub use startup::{ElfAuxv, StartupError, StartupStorage};
