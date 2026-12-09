@@ -27,5 +27,6 @@ mod startup;
 
 pub use adapters::flat_memory::init_fixed_regions;
 pub use application::{Application, ApplicationError, ApplicationExit, ApplicationState};
+pub use blueos_header::startup::StartupArguments;
 pub use load::{board_load_profile, load_image, load_request};
-pub use startup::{StartupArguments, StartupError, StartupStorage};
+pub use startup::{ElfAuxv, StartupError, StartupStorage};
