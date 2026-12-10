@@ -629,17 +629,17 @@ impl Thread {
         self.process = process;
     }
 
-    const fn new(kind: ThreadKind) -> Self {
+    const fn new(kind: ThreadKind, stack: Stack, priority: ThreadPriority, state: Uint) -> Self {
         Self {
             cleanup: None,
-            stack: Stack::new(),
-            state: AtomicUint::new(IDLE),
+            stack,
+            state: AtomicUint::new(state),
             lock: ISpinLock::new(),
             sched_node: IlistHead::<Thread, OffsetOfSchedNode>::new(),
             global: UniqueListHead::new(),
             saved_sp: AtomicUsize::new(0),
-            priority: AtomicU32::new(0),
-            origin_priority: 0,
+            priority: AtomicU32::new(priority),
+            origin_priority: priority,
             preempt_count: AtomicUint::new(0),
             #[cfg(thread_stats)]
             stats: ThreadStats::new(),
@@ -814,9 +814,7 @@ impl Thread {
     /// the guard, hardware exception stacking (cortex-m) may touch this no-access region
     /// and trigger MemManage (for example DACCVIOL/MSTKERR); if fault handling
     /// cannot proceed, the fault may escalate to HardFault.
-    pub(crate) fn init(&mut self, stack: Stack, entry: Entry) -> &mut Self {
-        unsafe { self.set_state(IDLE) };
-        self.stack = stack;
+    pub(crate) fn init(&mut self, entry: Entry) -> &mut Self {
         // TODO: Stack sanity check.
         let maybe_sp = self.stack.top() as usize
             - (core::mem::size_of::<arch::Context>() + core::mem::align_of::<arch::Context>());
@@ -846,7 +844,7 @@ impl Thread {
             Entry::C(f) => {
                 ctx.init();
                 ctx.set_return_address(run_simple_c as *const () as usize)
-                    .set_arg(0, unsafe { f as usize });
+                    .set_arg(0, f as usize);
             }
             Entry::Closure(boxed) => {
                 ctx.init();
@@ -861,8 +859,8 @@ impl Thread {
             Entry::Posix(f, arg) => {
                 ctx.init();
                 ctx.set_return_address(run_posix as *const () as usize)
-                    .set_arg(0, unsafe { f as usize })
-                    .set_arg(1, unsafe { arg as usize });
+                    .set_arg(0, f as usize)
+                    .set_arg(1, arg as usize);
             }
         };
         // Set saved_sp ONLY AFTER ctx is fully initialized (mepc, gp, args).

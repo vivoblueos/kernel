@@ -59,7 +59,7 @@ impl SoftTimerWorker {
         Self {
             waker: AtomicUsize::new(0),
             timers: SpinLockIrq::new(TimerManager::new()),
-            storage: SystemThreadStorage::new(ThreadKind::SoftTimer),
+            storage: SystemThreadStorage::new(),
             thread: MaybeUninit::zeroed(),
         }
     }
