@@ -229,11 +229,11 @@ template("gen_esp32_qemu_runner") {
   }
 }
 
-# Downloads a file from `url` into `${target_gen_dir}` and exposes it through
-# the target's single output. The download is atomic (temp file + rename) so
-# concurrent consumers never observe a partial file.
+# Downloads a file from `url` into `${target_gen_dir}` and verifies it against
+# `sha256` before atomically publishing the target's single output.
 template("fetch_remote_file") {
   assert(defined(invoker.url), "fetch_remote_file: needs `url`")
+  assert(defined(invoker.sha256), "fetch_remote_file: needs `sha256`")
   action(target_name) {
     script = "//build/scripts/fetch_remote_file.py"
     forward_variables_from(invoker, [ "testonly" ])
@@ -244,6 +244,8 @@ template("fetch_remote_file") {
     args = [
       "--url",
       invoker.url,
+      "--sha256",
+      invoker.sha256,
       "--output",
       rebase_path(_out_path),
     ]

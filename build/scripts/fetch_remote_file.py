@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ import sys
 import urllib.request
 
 
-def fetch(url: str, output: str) -> None:
+def fetch(url: str, output: str, expected_sha256: str) -> None:
     dest_dir = os.path.dirname(os.path.abspath(output))
     os.makedirs(dest_dir, exist_ok=True)
     tmp_path = f"{output}.{os.getpid()}.tmp"
@@ -48,6 +49,14 @@ def fetch(url: str, output: str) -> None:
             )
         else:
             urllib.request.urlretrieve(url, tmp_path)
+        digest = hashlib.sha256()
+        with open(tmp_path, "rb") as downloaded:
+            for block in iter(lambda: downloaded.read(1024 * 1024), b""):
+                digest.update(block)
+        actual_sha256 = digest.hexdigest()
+        if actual_sha256 != expected_sha256.lower():
+            raise ValueError(f"SHA-256 mismatch: expected {expected_sha256}, "
+                             f"got {actual_sha256}")
         os.replace(tmp_path, output)
     except Exception as exc:
         if os.path.exists(tmp_path):
@@ -59,11 +68,14 @@ def main():
     parser = argparse.ArgumentParser(
         description="Download a remote file as a GN action output")
     parser.add_argument("--url", required=True, help="Remote file URL")
+    parser.add_argument("--sha256",
+                        required=True,
+                        help="Expected SHA-256 digest")
     parser.add_argument("--output",
                         required=True,
                         help="Local destination path")
     args = parser.parse_args()
-    fetch(args.url, args.output)
+    fetch(args.url, args.output, args.sha256)
     return 0
 
 

@@ -32,6 +32,7 @@ reload_autoconf_and_build("linux_app") {
 
 fetch_remote_file("linux_app_rootfs") {
   url = "https://github.com/vivoblueos/toolchain/releases/download/v0.9.0/rootfs-2026_12_07_10_00.ext4"
+  sha256 = "ea8e3003dcf16d0536271b46ed3faac236bb2283087466cd2fb4652784a7abf6"
 }
 
 _rootfs_outputs = get_target_outputs(":linux_app_rootfs")
