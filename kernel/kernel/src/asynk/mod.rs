@@ -73,7 +73,7 @@ const TASKLET_POLLING: usize = 2;
 const TASKLET_WOKEN: usize = 3;
 const TASKLET_COMPLETED: usize = 4;
 
-static mut POLLER_STORAGE: SystemThreadStorage = SystemThreadStorage::new(ThreadKind::AsyncPoller);
+static mut POLLER_STORAGE: SystemThreadStorage = SystemThreadStorage::new();
 static mut POLLER: MaybeUninit<ThreadNode> = MaybeUninit::zeroed();
 static POLLER_WAKER: AtomicUsize = AtomicUsize::new(0);
 static_arc! {

@@ -629,10 +629,10 @@ impl Thread {
         self.process = process;
     }
 
-    const fn new(kind: ThreadKind) -> Self {
+    const fn new(kind: ThreadKind, stack: Stack) -> Self {
         Self {
             cleanup: None,
-            stack: Stack::new(),
+            stack,
             state: AtomicUint::new(IDLE),
             lock: ISpinLock::new(),
             sched_node: IlistHead::<Thread, OffsetOfSchedNode>::new(),
@@ -814,9 +814,8 @@ impl Thread {
     /// the guard, hardware exception stacking (cortex-m) may touch this no-access region
     /// and trigger MemManage (for example DACCVIOL/MSTKERR); if fault handling
     /// cannot proceed, the fault may escalate to HardFault.
-    pub(crate) fn init(&mut self, stack: Stack, entry: Entry) -> &mut Self {
+    pub(crate) fn init(&mut self, entry: Entry) -> &mut Self {
         unsafe { self.set_state(IDLE) };
-        self.stack = stack;
         // TODO: Stack sanity check.
         let maybe_sp = self.stack.top() as usize
             - (core::mem::size_of::<arch::Context>() + core::mem::align_of::<arch::Context>());
