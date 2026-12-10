@@ -26,9 +26,7 @@ pub mod semaphore;
 pub mod spinlock;
 pub use mqueue::MessageQueue;
 pub use mutex::{Mutex, MutexGuard};
-pub use rwspinlock::{
-    ISpinLock, RwSpinLock, RwSpinLockGuard, RwSpinLockReadGuard, RwSpinLockWriteGuard,
-};
+pub use rwspinlock::{RwSpinLock, RwSpinLockGuard, RwSpinLockReadGuard, RwSpinLockWriteGuard};
 pub use semaphore::Semaphore;
 pub use spinlock::{SpinLock, SpinLockGuard, SpinLockIrq, SpinLockIrqGuard};
 pub mod barrier;

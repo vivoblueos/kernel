@@ -14,11 +14,10 @@
 
 use crate::{
     support::DisableInterruptGuard,
-    types::{IRwLock, IntrusiveAdapter, NestedAdapter, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    types::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
-use blueos_infra::nolock::{INoLock, NoLock, NoLockReadGuard, NoLockWriteGuard};
+use blueos_infra::nolock::{NoLock, NoLockReadGuard, NoLockWriteGuard};
 use core::{
-    marker::PhantomData,
     ops::{Deref, DerefMut},
     sync::atomic::{compiler_fence, Ordering},
 };
@@ -222,47 +221,3 @@ impl<'a, T: 'a + ?Sized> RwSpinLockGuard<'a, T> {
 
 unsafe impl<T: ?Sized + Send> Send for RwSpinLock<T> {}
 unsafe impl<T: ?Sized + Sync> Sync for RwSpinLock<T> {}
-
-#[derive(Default, Debug)]
-struct ISpinLockOffset<T: Sized, A: const IntrusiveAdapter<T>>(PhantomData<T>, PhantomData<A>);
-
-impl<T: Sized, A: const IntrusiveAdapter<T>> const IntrusiveAdapter<ISpinLock<T, A>>
-    for ISpinLockOffset<T, A>
-{
-    fn offset() -> usize {
-        core::mem::offset_of!(ISpinLock<T, A>, lock)
-    }
-}
-
-#[allow(clippy::type_complexity)]
-#[derive(Default, Debug)]
-pub struct ISpinLock<T: Sized, A: const IntrusiveAdapter<T>> {
-    #[cfg(smp)]
-    lock: IRwLock<T, NestedAdapter<T, A, ISpinLock<T, A>, ISpinLockOffset<T, A>>>,
-    #[cfg(not(smp))]
-    lock: INoLock<T, NestedAdapter<T, A, ISpinLock<T, A>, ISpinLockOffset<T, A>>>,
-}
-
-impl<T: Sized, A: const IntrusiveAdapter<T>> ISpinLock<T, A> {
-    pub const fn new() -> Self {
-        Self {
-            #[cfg(smp)]
-            lock: IRwLock::new(),
-            #[cfg(not(smp))]
-            lock: INoLock::new(),
-        }
-    }
-
-    #[inline]
-    pub fn irqsave_lock(&self) -> RwSpinLockGuard<'_, T> {
-        let irq_guard = DisableInterruptGuard::new();
-        compiler_fence(Ordering::SeqCst);
-        RwSpinLockGuard {
-            lock_guard: self.lock.write(),
-            irq_guard: Some(irq_guard),
-        }
-    }
-}
-
-unsafe impl<T: Sized + Send, A: const IntrusiveAdapter<T>> Send for ISpinLock<T, A> {}
-unsafe impl<T: Sized + Sync, A: const IntrusiveAdapter<T>> Sync for ISpinLock<T, A> {}
