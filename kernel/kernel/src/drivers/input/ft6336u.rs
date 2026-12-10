@@ -21,10 +21,11 @@ use crate::{
         bus::{Bus, BusWrapper},
         gpio::{GeneralGpio, Level},
         i2c_core::block_i2c::BlockI2c,
+        io_lock::DeviceLock,
         Device, DeviceClass, DeviceData, DeviceId, DeviceManager,
     },
     drivers::{DriverModule, InitDriver, Result as DriverResult},
-    sync::{KernelDelay, SpinLock},
+    sync::KernelDelay,
 };
 use alloc::{string::String, sync::Arc};
 
@@ -50,13 +51,13 @@ pub const FT6336U_REPORT_SIZE: usize = 12;
 const FT6336U_REPORT_VERSION: u8 = 1;
 
 pub struct Ft6336uDevice<T: blueos_hal::i2c::I2c<I2cConfig, ()>> {
-    touch: SpinLock<FT6336U<BusWrapper<BlockI2c<T>>>>,
+    touch: DeviceLock<FT6336U<BusWrapper<BlockI2c<T>>>>,
 }
 
 impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>> Ft6336uDevice<T> {
     fn new(touch: FT6336U<BusWrapper<BlockI2c<T>>>) -> Self {
         Self {
-            touch: SpinLock::new(touch),
+            touch: DeviceLock::new(touch),
         }
     }
 
@@ -77,7 +78,7 @@ impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>> Ft6336uDevice<T> {
     }
 }
 
-impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>> Device for Ft6336uDevice<T> {
+impl<T: blueos_hal::i2c::I2c<I2cConfig, ()> + Sync> Device for Ft6336uDevice<T> {
     fn name(&self) -> String {
         String::from(FT6336U_DEVICE_NAME)
     }
@@ -124,8 +125,8 @@ pub struct Ft6336uConfig<G: blueos_hal::gpio::OutputPin> {
     pub rst: &'static G,
 }
 
-impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>, G: blueos_hal::gpio::OutputPin> InitDriver<BlockI2c<T>>
-    for Ft6336uConfig<G>
+impl<T: blueos_hal::i2c::I2c<I2cConfig, ()> + Sync, G: blueos_hal::gpio::OutputPin>
+    InitDriver<BlockI2c<T>> for Ft6336uConfig<G>
 {
     type Data = ();
     fn init(self, bus: &Bus<BlockI2c<T>>) -> DriverResult<Self::Data> {
@@ -184,7 +185,7 @@ impl<G> Ft6336uDriverModule<G> {
     }
 }
 
-impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>, G: blueos_hal::gpio::OutputPin>
+impl<T: blueos_hal::i2c::I2c<I2cConfig, ()> + Sync, G: blueos_hal::gpio::OutputPin>
     DriverModule<BlockI2c<T>> for Ft6336uDriverModule<G>
 {
     type Data = Ft6336uConfig<G>;
