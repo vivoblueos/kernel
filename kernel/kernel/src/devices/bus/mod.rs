@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::DeviceData;
 use crate::sync::RwSpinLock;
-use alloc::boxed::Box;
 use blueos_infra::tinyarc::TinyArc;
 
 pub struct BusWrapper<B: BusInterface>(pub(crate) TinyArc<RwSpinLock<B>>);
@@ -25,8 +25,7 @@ impl<B: BusInterface> Clone for BusWrapper<B> {
 }
 
 pub struct Bus<B: BusInterface> {
-    devices: RwSpinLock<super::DeviceList>,
-    // FIXME: RwSpinLock is not a efficient way to protect bus interface
+    devices: &'static [&'static DeviceData],
     pub intf: BusWrapper<B>,
 }
 
@@ -36,23 +35,11 @@ unsafe impl<B: BusInterface> Sync for Bus<B> {}
 pub trait BusInterface: Sized {}
 
 impl<B: BusInterface> Bus<B> {
-    pub fn new(intf: B) -> Self {
+    pub fn new(intf: B, devices: &'static [&'static DeviceData]) -> Self {
         Self {
-            devices: RwSpinLock::new(super::DeviceList::new()),
+            devices,
             intf: BusWrapper(TinyArc::new(RwSpinLock::new(intf))),
         }
-    }
-
-    /// # Safety
-    ///
-    /// The caller must ensure limited number of devices are registered to the bus,
-    /// and the devices won't be unregistered.
-    pub fn register_device(&self, dev: &'static super::DeviceData) -> crate::drivers::Result<()> {
-        let mut devices = self.devices.write();
-
-        let device_node = Box::leak(Box::new(super::DeviceDataNode::new(dev)));
-        super::DeviceList::insert_after(&mut devices, &mut device_node.node);
-        Ok(())
     }
 
     pub fn probe_driver<
@@ -60,12 +47,11 @@ impl<B: BusInterface> Bus<B> {
         M: crate::drivers::DriverModule<B, Data = T>,
     >(
         &self,
-        dev: &M,
+        _module: &M,
     ) -> crate::drivers::Result<T> {
-        let devices = self.devices.read();
-        let it = super::DeviceListIterator::new(&devices, None);
-        for node in it {
-            if let Ok(driver) = M::probe(unsafe { node.as_ref() }.owner().data) {
+        // Registration used to prepend each device. Keep last-listed-first probing.
+        for device in self.devices.iter().rev() {
+            if let Ok(driver) = M::probe(device) {
                 return Ok(driver);
             }
         }
