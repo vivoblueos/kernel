@@ -55,6 +55,31 @@ pub struct Semaphore {
     sema_node: SemaNode,
 }
 
+/// A priority wait queue for a condition managed by the caller. Keep the
+/// semaphore private: its Arc owns the wait entries' host for thread cleanup,
+/// but no permit operations or resets can race with this queue.
+pub(crate) struct WaitChannel(Arc<Semaphore>);
+
+impl WaitChannel {
+    pub(crate) fn new() -> Self {
+        Self(Semaphore::create())
+    }
+
+    /// Check under the queue lock to close the check-to-suspend window.
+    /// The predicate runs with local IRQs masked and must not block.
+    #[cold]
+    pub(crate) fn wait_until(&self, mut ready: impl FnMut() -> bool) {
+        debug_assert!(!irq::is_in_irq());
+        let w = self.0.state.lock();
+        assert!(self.0.wait_slow::<scheduler::InsertByPrio>(w, |_| ready()));
+    }
+
+    #[cold]
+    pub(crate) fn notify_one(&self) {
+        Semaphore::wake_waiter(self.0.state.lock());
+    }
+}
+
 impl Semaphore {
     pub const fn new() -> Self {
         Self {
@@ -132,14 +157,18 @@ impl Semaphore {
         if w.try_acquire() {
             return true;
         }
-        self.acquire_notimeout_slow::<M>(w)
+        self.wait_slow::<M>(w, SemaphoreState::try_acquire)
     }
 
     // Keep wait-entry/timer setup out of the uncontended path's stack frame.
     // The existing payload borrow and IRQ lease are passed in, never reacquired.
     #[cold]
     #[inline(never)]
-    fn acquire_notimeout_slow<'a, M>(&'a self, mut w: SpinLockIrqGuard<'a, SemaphoreState>) -> bool
+    fn wait_slow<'a, M>(
+        &'a self,
+        mut w: SpinLockIrqGuard<'a, SemaphoreState>,
+        mut ready: impl FnMut(&mut SemaphoreState) -> bool,
+    ) -> bool
     where
         M: InsertModeTrait,
     {
@@ -154,7 +183,7 @@ impl Semaphore {
                     w.counter,
                 );
             }
-            if w.try_acquire() {
+            if ready(&mut w) {
                 return true;
             }
             with_iou!(|borrowed_wait_entry| {

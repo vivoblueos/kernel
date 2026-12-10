@@ -29,7 +29,6 @@ use crate::{
         DeviceManager,
     },
     drivers::flash::spi_flash_cmd::{FlashError, SpiFlashCmd},
-    sync::RwSpinLock,
 };
 #[cfg(all(use_embedded_hal_v1, spi_core))]
 use crate::{
@@ -200,11 +199,11 @@ impl<SPI: SpiDevice<u8> + Send> SpiFlashBlockDriver<SPI> {
     }
 }
 
-impl<SPI: SpiDevice<u8> + Send + Sync> ErrorType for SpiFlashBlockDriver<SPI> {
+impl<SPI: SpiDevice<u8>> ErrorType for SpiFlashBlockDriver<SPI> {
     type Error = BlockError<FlashBlockError>;
 }
 
-impl<SPI: SpiDevice<u8> + Send + Sync> BlockDriverOps for SpiFlashBlockDriver<SPI> {
+impl<SPI: SpiDevice<u8> + Send> BlockDriverOps for SpiFlashBlockDriver<SPI> {
     fn capacity(&self) -> u64 {
         self.capacity_bytes / FLASH_SECTOR_SIZE as u64
     }
@@ -273,7 +272,7 @@ impl<SPI: SpiDevice<u8> + Send + Sync> BlockDriverOps for SpiFlashBlockDriver<SP
 /// Initialize the SPI NOR Flash block device and register it under `name`.
 pub fn init_spi_flash<SPI>(spi: SPI, name: &str) -> Result<(), ErrorKind>
 where
-    SPI: SpiDevice<u8> + Send + Sync + 'static,
+    SPI: SpiDevice<u8> + Send + 'static,
 {
     let mut flash_cmd = SpiFlashCmd::new(spi);
 
@@ -292,7 +291,7 @@ where
 
     let block = Block::<BlockError<FlashBlockError>, { FLASH_SECTOR_SIZE as usize }>::new(
         name,
-        Arc::new(RwSpinLock::new(block_driver)),
+        block_driver,
     )?;
 
     DeviceManager::get()
@@ -347,7 +346,7 @@ where
         let block_driver = SpiFlashBlockDriver::new(flash_cmd, capacity_bytes);
         let block = Block::<BlockError<FlashBlockError>, { FLASH_SECTOR_SIZE as usize }>::new(
             self.name,
-            Arc::new(RwSpinLock::new(block_driver)),
+            block_driver,
         )
         .map_err(|_| crate::error::code::EOVERFLOW)?;
 
@@ -404,10 +403,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::devices::block::{Block, BlockDriverOps, BlockError, ErrorType};
+    use crate::{
+        devices::block::{Block, BlockDriverOps, BlockError, ErrorType},
+        sync::SpinLock,
+    };
     use alloc::sync::Arc;
     use blueos_test_macro::test;
-    use core::cell::UnsafeCell;
     use embedded_hal::spi::{ErrorKind, Operation, SpiDevice};
 
     const TEST_SECTOR_SIZE: usize = FLASH_SECTOR_SIZE as usize;
@@ -430,7 +431,7 @@ mod tests {
     }
 
     struct MockSpiDevice {
-        shared: Arc<UnsafeCell<MockSpiShared>>,
+        shared: Arc<SpinLock<MockSpiShared>>,
     }
 
     struct MockSpiShared {
@@ -440,9 +441,6 @@ mod tests {
         should_fail: bool,
         transaction_count: usize,
     }
-
-    unsafe impl Send for MockSpiDevice {}
-    unsafe impl Sync for MockSpiDevice {}
 
     #[derive(Debug, Clone, Copy)]
     struct MockSpiError;
@@ -459,9 +457,7 @@ mod tests {
 
     impl SpiDevice<u8> for MockSpiDevice {
         fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
-            let shared = self.shared.get();
-            // SAFETY: single-threaded test context, accessed exclusively.
-            let shared = unsafe { &mut *shared };
+            let mut shared = self.shared.lock();
             shared.transaction_count += 1;
 
             if shared.should_fail {
@@ -504,7 +500,7 @@ mod tests {
     }
 
     impl MockSpiDevice {
-        fn new(shared: Arc<UnsafeCell<MockSpiShared>>) -> Self {
+        fn new(shared: Arc<SpinLock<MockSpiShared>>) -> Self {
             MockSpiDevice { shared }
         }
     }
@@ -522,20 +518,19 @@ mod tests {
     }
 
     fn with_shared<R>(
-        shared: &Arc<UnsafeCell<MockSpiShared>>,
+        shared: &Arc<SpinLock<MockSpiShared>>,
         f: impl FnOnce(&mut MockSpiShared) -> R,
     ) -> R {
-        // SAFETY: test-only, single-threaded context.
-        f(unsafe { &mut *shared.get() })
+        f(&mut shared.lock())
     }
 
     fn create_block_driver(
         capacity_bytes: u64,
     ) -> (
         SpiFlashBlockDriver<MockSpiDevice>,
-        Arc<UnsafeCell<MockSpiShared>>,
+        Arc<SpinLock<MockSpiShared>>,
     ) {
-        let shared = Arc::new(UnsafeCell::new(MockSpiShared::new()));
+        let shared = Arc::new(SpinLock::new(MockSpiShared::new()));
         let mock = MockSpiDevice::new(Arc::clone(&shared));
         let flash_cmd = SpiFlashCmd::new(mock);
         let driver = SpiFlashBlockDriver::new(flash_cmd, capacity_bytes);
