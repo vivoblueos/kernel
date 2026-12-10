@@ -510,14 +510,9 @@ pub extern "C" fn osThreadResume(thread_id: osThreadId_t) -> osStatus_t {
 
     let t = unsafe { &mut *(thread_id as *const _ as *mut Os2Thread) };
     let thread = t.inner();
-    let mut th = thread.lock();
-    // Can't resume current thread from itself.
-    if let Some(alien_ptr) = scheduler::current_thread_ref().get_alien_ptr()
-        && core::ptr::eq(t, alien_ptr.as_ptr() as *mut Os2Thread)
-    {
+    if core::ptr::eq(&**thread, scheduler::current_thread_ref()) {
         return osStatus_t_osErrorResource;
     }
-    drop(th);
     scheduler::queue_ready_thread(thread::SUSPENDED, thread.clone());
     osStatus_t_osOK
 }
