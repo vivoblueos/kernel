@@ -232,7 +232,7 @@ fn init_user_app() {
         arch::Aarch64CodeCache, loader::adapters::SliceElfReader, mm::AddressSpaceImageAllocator,
     };
     use alloc::sync::Arc;
-    use blueos_loader::{memory::TargetAddress, profile, LoadRequest, LoadedImage};
+    use blueos_loader::{memory::TargetAddress, profile, ImageMapping, LoadRequest, LoadedImage};
 
     let root = crate::process::ProcessManager::get().root_process();
     let proc = match crate::process::ProcessManager::get().create_process(Arc::downgrade(root)) {
@@ -291,6 +291,24 @@ fn init_user_app() {
             return;
         }
     };
+
+    let image_end = usize::try_from(loaded.allocation().base().get())
+        .ok()
+        .and_then(|base| {
+            usize::try_from(loaded.allocation().len())
+                .ok()
+                .and_then(|len| base.checked_add(len))
+        });
+    let Some(image_end) = image_end else {
+        arch::switch_user_address_space(Some(aspace.root_address()), None);
+        log::warn!("init_user_app: image end overflow");
+        return;
+    };
+    if aspace.initialize_brk(image_end).is_err() {
+        arch::switch_user_address_space(Some(aspace.root_address()), None);
+        log::warn!("init_user_app: could not initialize process break");
+        return;
+    }
 
     // Load done: drop back to kernel-only TTBR0 (TTBR1 is unchanged). Entry
     // extraction, kernel-stack allocation, and spawn are all kernel-side and

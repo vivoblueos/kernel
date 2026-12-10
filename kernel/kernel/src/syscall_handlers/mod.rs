@@ -726,7 +726,7 @@ fn execve_impl(
             vfs,
         };
         use alloc::{sync::Arc, vec, vec::Vec};
-        use blueos_loader::{memory::TargetAddress, profile, LoadRequest};
+        use blueos_loader::{memory::TargetAddress, profile, ImageMapping, LoadRequest};
 
         // --- 1. Copy path / argv / envp out of user memory -----------------
         if path.is_null() {
@@ -811,6 +811,22 @@ fn execve_impl(
                 return -(libc::ENOEXEC as c_long);
             }
         };
+
+        let image_end = usize::try_from(loaded.allocation().base().get())
+            .ok()
+            .and_then(|base| {
+                usize::try_from(loaded.allocation().len())
+                    .ok()
+                    .and_then(|len| base.checked_add(len))
+            });
+        let Some(image_end) = image_end else {
+            arch::switch_user_address_space(Some(new_aspace.root_address()), None);
+            return -(libc::ENOMEM as c_long);
+        };
+        if new_aspace.initialize_brk(image_end).is_err() {
+            arch::switch_user_address_space(Some(new_aspace.root_address()), None);
+            return -(libc::ENOMEM as c_long);
+        }
 
         // Load complete: drop back to kernel-only TTBR0 for stack-frame
         // construction and entry extraction (all kernel-side work).
