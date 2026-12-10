@@ -60,6 +60,28 @@ fn attributes(flags: MemFlags) -> MemAttribute {
 }
 
 impl<F: FrameAllocator> AddressSpaceState<F> {
+    /// Detach a shared page before writing through either its user mapping or
+    /// the kernel's direct mapping. The caller holds the address-space lock.
+    pub(super) fn make_page_private(
+        &mut self,
+        base: usize,
+        flags: MemFlags,
+    ) -> Result<bool, error::Error> {
+        if !self.cow_pages.contains(&base) {
+            return Ok(false);
+        }
+        unsafe {
+            self.mapper.copy_on_write(
+                VirtualAddress::new(base),
+                attributes(flags),
+                flush_tlb_all_inner_shareable,
+            )
+        }
+        .map_err(|_| error::code::ENOMEM)?;
+        self.cow_pages.retain(|&cow| cow != base);
+        Ok(true)
+    }
+
     fn resolve_page_fault(&mut self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
         let addr = fault
             .fault_address
@@ -83,9 +105,18 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 return Err(UserFaultError::Unsupported)
             }
         };
-        if fault.kind == Some(PageFaultKind::Permission)
-            || !vma.flags().contains(MemFlags::USER | access)
-        {
+        if fault.kind == Some(PageFaultKind::Permission) {
+            let base = addr & !(PageEntry::PAGE_SIZE - 1);
+            if fault.access == FaultAccess::Write
+                && self
+                    .make_page_private(base, vma.flags())
+                    .map_err(|_| UserFaultError::OutOfMemory)?
+            {
+                return Ok(());
+            }
+            return Err(UserFaultError::AccessDenied);
+        }
+        if !vma.flags().contains(MemFlags::USER | access) {
             return Err(UserFaultError::AccessDenied);
         }
         if fault.kind != Some(PageFaultKind::Translation) {
@@ -145,7 +176,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
     pub(super) fn copy_anonymous_pages(
         &mut self,
-        parent: &Self,
+        parent: &mut Self,
         vma: Vma,
     ) -> Result<(), error::Error> {
         for &addr in parent
@@ -156,13 +187,39 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             self.anonymous_pages
                 .try_reserve(1)
                 .map_err(|_| error::code::ENOMEM)?;
+            let writable = vma.flags().contains(MemFlags::WRITE);
+            if writable {
+                self.cow_pages
+                    .try_reserve(1)
+                    .map_err(|_| error::code::ENOMEM)?;
+                parent
+                    .cow_pages
+                    .try_reserve(1)
+                    .map_err(|_| error::code::ENOMEM)?;
+                self.cow_pages.push(addr);
+                parent.cow_pages.push(addr);
+            }
+            let flags = if writable {
+                vma.flags() & !MemFlags::WRITE
+            } else {
+                vma.flags()
+            };
+            unsafe {
+                parent.mapper.reprotect_range(
+                    VirtualAddress::new(addr),
+                    PageEntry::PAGE_SIZE,
+                    attributes(flags),
+                    flush_tlb_all_inner_shareable,
+                )
+            }
+            .map_err(|_| error::code::ENOMEM)?;
             // The parent is locked and the child's table is still inactive.
             unsafe {
-                self.mapper.duplicate_owned_range(
+                self.mapper.duplicate_shared_range(
                     &parent.mapper,
                     VirtualAddress::new(addr),
                     PageEntry::PAGE_SIZE,
-                    attributes(vma.flags()),
+                    attributes(flags),
                     || {},
                 )
             }
