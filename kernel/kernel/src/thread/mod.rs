@@ -26,7 +26,7 @@ use crate::{
         mqueue::MessageQueue,
         mutex::{MutexList, MutexListIterator},
         semaphore::Semaphore,
-        ISpinLock, Mutex, RwSpinLockGuard, SpinLockIrq, SpinLockIrqGuard,
+        Mutex, SpinLockIrq, SpinLockIrqGuard,
     },
     thread::builder::GlobalQueue,
     time::Tick,
@@ -213,7 +213,6 @@ impl Stack {
 
 impl_simple_intrusive_adapter!(OffsetOfSchedNode, Thread, sched_node);
 impl_simple_intrusive_adapter!(OffsetOfGlobal, Thread, global);
-impl_simple_intrusive_adapter!(OffsetOfLock, Thread, lock);
 #[cfg(enable_process)]
 impl_simple_intrusive_adapter!(OffsetOfProcessNode, Thread, process_node);
 
@@ -234,9 +233,7 @@ pub const SUSPENDED: Uint = 3;
 // When a thread is retired.
 pub const RETIRED: Uint = 4;
 
-// ThreadStats is protected by thread scheduler.
-// ThreadStats is protected by thread scheduler.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ThreadStats {
     start: u64,
     cycles: u64,
@@ -291,8 +288,6 @@ impl core::fmt::Debug for SignalContext {
 pub struct Thread {
     global: GlobalQueueListHead,
     sched_node: IlistHead<Thread, OffsetOfSchedNode>,
-    // Cleanup function will be invoked when retiring.
-    cleanup: Option<Cleanup>,
     kind: ThreadKind,
     // Thread owns Stack::Alloc. It calls dealloc when dropping its self.
     stack: Stack,
@@ -302,27 +297,11 @@ pub struct Thread {
     // This value may change at runtime. Atomic so a priority boost (PR-B
     // PI) is visible to another core without taking Thread.lock().
     priority: AtomicU32,
-    // This is the static priority of this thread.
-    origin_priority: ThreadPriority,
     state: AtomicUint,
     // The high bit records a signal delivery request. The remaining bits
     // count preemption guards, including a suspended scheduler operation.
     preempt_count: AtomicUint,
-    // FIXME: Using a rusty lock looks not flexible. Now we are using
-    // a C-style intrusive lock. It's conventional to declare which
-    // fields this lock is protecting. lock is protecting the
-    // whole struct except those atomic fields.
-    lock: ISpinLock<Thread, OffsetOfLock>,
-    #[cfg(thread_stats)]
-    stats: ThreadStats,
-    #[cfg(event_flags)]
-    event_flags_mode: EventFlagsMode,
-    #[cfg(event_flags)]
-    event_flags_mask: u32,
-    // An opaque pointer used by C extensions. Must be noted, these C extensions
-    // are aware of kernel's APIs, while POSIX are not. So librs' POSIX
-    // implementation should not rely on this field.
-    alien_ptr: Option<NonNull<core::ffi::c_void>>,
+    inner: SpinLockIrq<ThreadInner>,
     // The sync object this thread is blocked on (Mutex / Sema / Event / Mq).
     // Drives priority-inheritance chain walking for the Mutex variant.
     pending_blocker: ArcCas<PendRef>,
@@ -338,12 +317,6 @@ pub struct Thread {
     // - Lock mutex's spinlock
     // - Check mutex's pending queue
     acquired_mutexes: SpinLockIrq<MutexList>,
-    signal_context: Option<Box<SignalContext>>,
-    // A weak reference to the process this thread belongs to. Kernel/system
-    // threads that are not owned by any process carry a dangling `Weak`
-    // (constructed via `Weak::new()`, whose `upgrade()` returns `None`).
-    #[cfg(enable_process)]
-    process: Weak<Process>,
     // Intrusive node linking this thread into its owning process's thread
     // list. Protected by the process's `threads` spinlock.
     #[cfg(enable_process)]
@@ -353,6 +326,37 @@ pub struct Thread {
     wait_error: AtomicI32,
     #[cfg(round_robin)]
     rr: RoundRobin,
+}
+
+#[derive(Debug)]
+struct ThreadInner {
+    // Cleanup function will be invoked when retiring.
+    cleanup: Option<Cleanup>,
+    // This is the static priority of this thread.
+    origin_priority: ThreadPriority,
+    #[cfg(thread_stats)]
+    stats: ThreadStats,
+    #[cfg(event_flags)]
+    event_flags_mode: EventFlagsMode,
+    #[cfg(event_flags)]
+    event_flags_mask: u32,
+    // An opaque pointer used by C extensions. Must be noted, these C extensions
+    // are aware of kernel's APIs, while POSIX are not. So librs' POSIX
+    // implementation should not rely on this field.
+    alien_ptr: Option<NonNull<core::ffi::c_void>>,
+    signal_context: Option<Box<SignalContext>>,
+    // A weak reference to the process this thread belongs to. Kernel/system
+    // threads that are not owned by any process carry a dangling `Weak`
+    // (constructed via `Weak::new()`, whose `upgrade()` returns `None`).
+    #[cfg(enable_process)]
+    process: Weak<Process>,
+}
+
+/// Serializes compound thread updates with local kernel IRQs masked.
+#[must_use]
+pub struct ThreadGuard<'a> {
+    thread: &'a Thread,
+    inner: SpinLockIrqGuard<'a, ThreadInner>,
 }
 
 #[cfg(round_robin)]
@@ -396,14 +400,16 @@ impl Thread {
 
     #[cfg(thread_stats)]
     #[inline]
-    pub fn stats(&self) -> &ThreadStats {
-        &self.stats
+    pub fn stats(&self) -> ThreadStats {
+        self.inner.lock().stats
     }
 
-    // FIXME: rustc miscompiles it if not inlined.
     #[inline]
-    pub fn lock(&self) -> RwSpinLockGuard<'_, Self> {
-        self.lock.irqsave_lock()
+    pub fn lock(&self) -> ThreadGuard<'_> {
+        ThreadGuard {
+            thread: self,
+            inner: self.inner.lock(),
+        }
     }
 
     #[inline(always)]
@@ -500,12 +506,6 @@ impl Thread {
     }
 
     #[inline]
-    pub fn set_priority(&mut self, p: ThreadPriority) -> &mut Self {
-        self.priority.store(p, Ordering::Release);
-        self
-    }
-
-    #[inline]
     pub fn set_kind(&mut self, kind: ThreadKind) -> &mut Self {
         self.kind = kind;
         self
@@ -520,23 +520,6 @@ impl Thread {
     pub fn set_stack(&mut self, stack: Stack) -> &mut Self {
         self.stack = stack;
         self
-    }
-
-    #[inline]
-    pub fn take_cleanup(&mut self) -> Option<Cleanup> {
-        self.cleanup.take()
-    }
-
-    #[inline]
-    pub fn set_cleanup(&mut self, cleanup: Entry) {
-        self.cleanup = Some(Cleanup::Inline(cleanup));
-    }
-
-    /// Install a prepared callback for ordinary worker execution at retirement.
-    /// Prepare it with DeferredCleanup::new outside this thread's lock. The
-    /// worker does not inherit this thread's Process or fd table.
-    pub fn set_deferred_cleanup(&mut self, cleanup: DeferredCleanup) {
-        self.cleanup = Some(Cleanup::Deferred(cleanup));
     }
 
     #[inline]
@@ -619,41 +602,38 @@ impl Thread {
 
     #[cfg(enable_process)]
     pub fn process(&self) -> Option<alloc::sync::Arc<Process>> {
-        self.process.upgrade()
-    }
-
-    /// Set the owning process. Called by `Process::add_thread`/
-    /// `Process::remove_thread` while holding the thread's spinlock.
-    #[cfg(enable_process)]
-    pub fn set_process(&mut self, process: Weak<Process>) {
-        self.process = process;
+        // SAFETY: cloning Weak<Process> only increments its weak count. The
+        // owned snapshot remains valid if another CPU detaches the thread.
+        let process = unsafe { self.inner.with_irqsave(|inner| inner.process.clone()) };
+        process.upgrade()
     }
 
     const fn new(kind: ThreadKind, stack: Stack) -> Self {
         Self {
-            cleanup: None,
             stack,
             state: AtomicUint::new(IDLE),
-            lock: ISpinLock::new(),
+            inner: SpinLockIrq::new(ThreadInner {
+                cleanup: None,
+                origin_priority: 0,
+                #[cfg(thread_stats)]
+                stats: ThreadStats::new(),
+                #[cfg(event_flags)]
+                event_flags_mode: EventFlagsMode::empty(),
+                #[cfg(event_flags)]
+                event_flags_mask: 0,
+                alien_ptr: None,
+                signal_context: None,
+                #[cfg(enable_process)]
+                process: Weak::new(),
+            }),
             sched_node: IlistHead::<Thread, OffsetOfSchedNode>::new(),
             global: UniqueListHead::new(),
             saved_sp: AtomicUsize::new(0),
             priority: AtomicU32::new(0),
-            origin_priority: 0,
             preempt_count: AtomicUint::new(0),
-            #[cfg(thread_stats)]
-            stats: ThreadStats::new(),
             kind,
-            #[cfg(event_flags)]
-            event_flags_mode: EventFlagsMode::empty(),
-            #[cfg(event_flags)]
-            event_flags_mask: 0,
-            alien_ptr: None,
             pending_blocker: ArcCas::new(None),
             acquired_mutexes: SpinLockIrq::new(MutexList::new()),
-            signal_context: None,
-            #[cfg(enable_process)]
-            process: Weak::new(),
             #[cfg(enable_process)]
             process_node: ThreadListNode::new(),
             wait_error: AtomicI32::new(0),
@@ -772,6 +752,40 @@ impl Thread {
         self
     }
 
+    #[cfg(thread_stats)]
+    #[inline]
+    pub fn start_cycles(&self) -> u64 {
+        self.stats().start_cycles()
+    }
+
+    #[cfg(thread_stats)]
+    #[inline]
+    pub fn get_cycles(&self) -> u64 {
+        self.stats().get_cycles()
+    }
+
+    #[cfg(event_flags)]
+    #[inline]
+    pub fn event_flags_mode(&self) -> EventFlagsMode {
+        self.lock().event_flags_mode()
+    }
+
+    #[cfg(event_flags)]
+    #[inline]
+    pub fn event_flags_mask(&self) -> u32 {
+        self.lock().event_flags_mask()
+    }
+
+    #[inline]
+    pub fn get_alien_ptr(&self) -> Option<NonNull<core::ffi::c_void>> {
+        self.lock().get_alien_ptr()
+    }
+
+    #[inline]
+    pub fn origin_priority(&self) -> ThreadPriority {
+        self.lock().origin_priority()
+    }
+
     #[cfg(round_robin)]
     pub fn this_round_start_at(&self) -> Tick {
         self.rr.this_round_start_at.get()
@@ -810,17 +824,42 @@ impl Thread {
         self.rr.time_slices.set(current);
         current
     }
+}
+
+impl ThreadGuard<'_> {
+    #[inline]
+    pub fn set_priority(&mut self, p: ThreadPriority) -> &mut Self {
+        self.thread.priority.store(p, Ordering::Release);
+        self
+    }
+
+    #[inline]
+    pub fn take_cleanup(&mut self) -> Option<Cleanup> {
+        self.inner.cleanup.take()
+    }
+
+    #[inline]
+    pub fn set_cleanup(&mut self, cleanup: Entry) {
+        self.inner.cleanup = Some(Cleanup::Inline(cleanup));
+    }
+
+    /// Install a prepared callback for ordinary worker execution at retirement.
+    /// Prepare it with DeferredCleanup::new outside this thread's lock. The
+    /// worker does not inherit this thread's Process or fd table.
+    pub fn set_deferred_cleanup(&mut self, cleanup: DeferredCleanup) {
+        self.inner.cleanup = Some(Cleanup::Deferred(cleanup));
+    }
+
+    /// Set the owning process. Called by `Process::add_thread`/
+    /// `Process::remove_thread` while holding the thread's spinlock.
+    #[cfg(enable_process)]
+    pub fn set_process(&mut self, process: Weak<Process>) {
+        self.inner.process = process;
+    }
+
     #[inline]
     fn get_or_create_signal_context(&mut self) -> &mut SignalContext {
-        match self.signal_context {
-            Some(ref mut ctx) => ctx,
-            _ => {
-                let mut ctx = Box::new(SignalContext::default());
-                ctx.active = false;
-                self.signal_context = Some(ctx);
-                self.signal_context.as_mut().unwrap()
-            }
-        }
+        self.inner.signal_context.get_or_insert_with(Box::default)
     }
 
     pub fn kill_with_once_handler(&mut self, signum: i32, f: impl FnOnce() + 'static) -> bool {
@@ -835,8 +874,9 @@ impl Thread {
         let sig_ctx = self.get_or_create_signal_context();
         let old = sig_ctx.pending_signals;
         sig_ctx.pending_signals |= 1 << signum;
-        self.preempt_count
-            .fetch_or(Self::SIGNAL_PENDING, Ordering::Release);
+        self.thread
+            .preempt_count
+            .fetch_or(Thread::SIGNAL_PENDING, Ordering::Release);
         // Return false if there is signum pending.
         (old & 1 << signum) == 0
     }
@@ -852,7 +892,7 @@ impl Thread {
     }
 
     pub(crate) fn activate_signal_context(&mut self) -> bool {
-        let saved_sp = self.saved_sp();
+        let saved_sp = self.thread.saved_sp();
         let sig_ctx = self.get_or_create_signal_context();
         // Nested signal handling is not supported.
         if sig_ctx.active {
@@ -867,7 +907,7 @@ impl Thread {
     }
 
     fn is_in_signal_context(&self) -> bool {
-        let Some(ref ctx) = self.signal_context else {
+        let Some(ref ctx) = self.inner.signal_context else {
             return false;
         };
         ctx.active
@@ -880,11 +920,11 @@ impl Thread {
         let ctx = saved_sp as *mut arch::Context;
         unsafe { core::ptr::copy(&sig_ctx.thread_context as *const _, ctx, 1) };
         sig_ctx.active = false;
-        self.set_saved_sp(saved_sp);
+        self.thread.set_saved_sp(saved_sp);
     }
 
     pub(crate) fn signal_handler_sp(&mut self) -> usize {
-        let saved_sp = self.saved_sp();
+        let saved_sp = self.thread.saved_sp();
         debug_assert_eq!(saved_sp % core::mem::align_of::<Context>(), 0);
         saved_sp - core::mem::size_of::<Context>()
     }
@@ -906,11 +946,11 @@ impl Thread {
     /// and trigger MemManage (for example DACCVIOL/MSTKERR); if fault handling
     /// cannot proceed, the fault may escalate to HardFault.
     pub(crate) fn init(&mut self, entry: Entry) -> &mut Self {
-        unsafe { self.set_state(IDLE) };
+        unsafe { self.thread.set_state(IDLE) };
         // TODO: Stack sanity check.
-        let maybe_sp = self.stack.top() as usize
+        let maybe_sp = self.thread.stack.top() as usize
             - (core::mem::size_of::<arch::Context>() + core::mem::align_of::<arch::Context>());
-        self.acquired_mutexes.lock().init();
+        self.thread.acquired_mutexes.lock().init();
 
         let region = Region {
             base: maybe_sp,
@@ -959,88 +999,55 @@ impl Thread {
         // Otherwise, on SMP another hart's spin_until_ready_to_run() could
         // observe saved_sp != 0 but mepc = 0, then context-switch into a
         // jump to 0x0.
-        self.set_saved_sp(ctx as *const _ as usize);
+        self.thread.set_saved_sp(ctx as *const _ as usize);
         self
     }
 
     #[cfg(thread_stats)]
     #[inline]
     pub fn increment_cycles(&mut self, cycles: u64) {
-        self.stats.increment_cycles(cycles);
+        self.inner.stats.increment_cycles(cycles);
     }
 
     #[cfg(thread_stats)]
     #[inline]
     pub fn set_start_cycles(&mut self, cycles: u64) {
-        self.stats.set_start_cycles(cycles);
-    }
-
-    #[cfg(thread_stats)]
-    #[inline]
-    pub fn start_cycles(&self) -> u64 {
-        self.stats.start_cycles()
-    }
-
-    #[cfg(thread_stats)]
-    #[inline]
-    pub fn get_cycles(&self) -> u64 {
-        self.stats.get_cycles()
-    }
-
-    #[cfg(event_flags)]
-    #[inline]
-    pub fn event_flags_mode(&self) -> EventFlagsMode {
-        self.event_flags_mode
-    }
-
-    #[cfg(event_flags)]
-    #[inline]
-    pub fn event_flags_mask(&self) -> u32 {
-        self.event_flags_mask
+        self.inner.stats.set_start_cycles(cycles);
     }
 
     #[cfg(event_flags)]
     #[inline]
     pub fn set_event_flags_mode(&mut self, mode: EventFlagsMode) {
-        self.event_flags_mode = mode;
+        self.inner.event_flags_mode = mode;
     }
 
     #[cfg(event_flags)]
     #[inline]
     pub fn set_event_flags_mask(&mut self, mask: u32) {
-        self.event_flags_mask = mask;
+        self.inner.event_flags_mask = mask;
     }
 
     #[inline]
     pub fn set_alien_ptr(&mut self, ptr: NonNull<core::ffi::c_void>) {
-        self.alien_ptr = Some(ptr);
+        self.inner.alien_ptr = Some(ptr);
     }
 
     #[inline]
     pub fn reset_alien_ptr(&mut self) -> &mut Self {
-        self.alien_ptr = None;
+        self.inner.alien_ptr = None;
         self
     }
 
     #[inline]
-    pub fn get_alien_ptr(&self) -> Option<NonNull<core::ffi::c_void>> {
-        self.alien_ptr
-    }
-
-    #[inline]
-    pub fn origin_priority(&self) -> ThreadPriority {
-        self.origin_priority
-    }
-
-    #[inline]
     pub fn set_origin_priority(&mut self, p: ThreadPriority) -> &mut Self {
-        self.origin_priority = p;
+        self.inner.origin_priority = p;
         self
     }
 
     #[inline]
     pub fn pending_signals(&mut self) -> u32 {
-        self.signal_context
+        self.inner
+            .signal_context
             .as_ref()
             .map_or_else(|| 0, |c| c.pending_signals)
     }
@@ -1052,25 +1059,27 @@ impl Thread {
 
     #[inline]
     pub fn clear_signal(&mut self, signum: i32) -> &Self {
-        let Some(c) = &mut self.signal_context else {
+        let Some(c) = &mut self.inner.signal_context else {
             return self;
         };
         c.pending_signals &= !(1 << signum);
         if c.pending_signals == 0 {
-            self.preempt_count
-                .fetch_and(Self::PREEMPT_COUNT_MASK, Ordering::Release);
+            self.thread
+                .preempt_count
+                .fetch_and(Thread::PREEMPT_COUNT_MASK, Ordering::Release);
         }
         self
     }
 
     #[inline]
     pub fn clear_all_signals(&mut self) -> &Self {
-        let Some(c) = &mut self.signal_context else {
+        let Some(c) = &mut self.inner.signal_context else {
             return self;
         };
         c.pending_signals = 0;
-        self.preempt_count
-            .fetch_and(Self::PREEMPT_COUNT_MASK, Ordering::Release);
+        self.thread
+            .preempt_count
+            .fetch_and(Thread::PREEMPT_COUNT_MASK, Ordering::Release);
         self
     }
 
@@ -1094,17 +1103,43 @@ impl Thread {
 
     #[inline]
     pub fn recover_priority(&mut self) -> &mut Self {
-        self.priority.store(self.origin_priority, Ordering::Release);
+        self.thread
+            .priority
+            .store(self.inner.origin_priority, Ordering::Release);
         self
     }
 
     #[inline]
     pub fn promote_priority_to(&mut self, target_priority: ThreadPriority) -> bool {
-        if target_priority >= self.priority.load(Ordering::Relaxed) {
+        if target_priority >= self.thread.priority.load(Ordering::Relaxed) {
             return false;
         }
-        self.priority.store(target_priority, Ordering::Release);
+        self.thread
+            .priority
+            .store(target_priority, Ordering::Release);
         true
+    }
+
+    #[inline]
+    pub fn get_alien_ptr(&self) -> Option<NonNull<core::ffi::c_void>> {
+        self.inner.alien_ptr
+    }
+
+    #[inline]
+    pub fn origin_priority(&self) -> ThreadPriority {
+        self.inner.origin_priority
+    }
+
+    #[cfg(event_flags)]
+    #[inline]
+    pub fn event_flags_mask(&self) -> u32 {
+        self.inner.event_flags_mask
+    }
+
+    #[cfg(event_flags)]
+    #[inline]
+    pub fn event_flags_mode(&self) -> EventFlagsMode {
+        self.inner.event_flags_mode
     }
 }
 

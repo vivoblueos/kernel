@@ -26,9 +26,9 @@ use blueos::{
     sync::{
         atomic_wait, atomic_wake,
         event_flags::{EventFlags, EventFlagsMode},
-        ConstBarrier, RwSpinLockGuard,
+        ConstBarrier,
     },
-    thread::{self, Entry, GlobalQueueVisitor, Thread},
+    thread::{self, Entry, GlobalQueueVisitor, Thread, ThreadGuard},
     time,
     time::Tick,
     types::{Arc, ThreadPriority, Uint},
@@ -68,7 +68,7 @@ impl Os2Thread {
         to self.inner() {
             pub fn priority(&self) -> ThreadPriority;
             pub fn state(&self) -> Uint;
-            pub fn lock(&self) -> RwSpinLockGuard<'_, Thread>;
+            pub fn lock(&self) -> ThreadGuard<'_>;
             pub fn stack_size(&self) -> usize;
             pub fn stack_base(&self) -> usize;
             pub fn saved_stack_usage(&self) -> usize;
