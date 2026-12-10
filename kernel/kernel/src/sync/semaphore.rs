@@ -260,7 +260,7 @@ impl Semaphore {
         let w = self.pending.lock();
         let old = self.counter.get();
         #[cfg(debugging_scheduler)]
-        {
+        if scheduler::is_schedule_ready() {
             use crate::arch;
             crate::trace!(
                 "[TH:0x{:x}] reads counter to release: {}",
