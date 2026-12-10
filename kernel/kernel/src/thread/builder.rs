@@ -148,8 +148,6 @@ impl Builder {
             Entry::User { .. } => ThreadKind::User,
             _ => ThreadKind::Normal,
         };
-        let thread = ThreadNode::new(Thread::new(kind));
-        let mut w = thread.lock();
         let stack =
             self.stack
                 .take()
@@ -157,7 +155,9 @@ impl Builder {
                     Some(s) => s,
                     None => panic!("thread stack allocation failed (OOM)"),
                 });
-        w.init(stack, self.entry);
+        let thread = ThreadNode::new(Thread::new(kind, stack));
+        let mut w = thread.lock();
+        w.init(self.entry);
         w.set_origin_priority(self.priority);
         w.set_priority(self.priority);
         drop(w);
@@ -190,14 +190,14 @@ pub(crate) struct SystemThreadStack {
 
 #[derive(Debug)]
 pub(crate) struct SystemThreadStorage {
-    pub(crate) arc: ArcInner<Thread>,
+    arc: MaybeUninit<ArcInner<Thread>>,
     pub(crate) stack: SystemThreadStack,
 }
 
 impl SystemThreadStorage {
-    pub(crate) const fn new(kind: ThreadKind) -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
-            arc: ArcInner::<Thread>::new(Thread::new(kind)),
+            arc: MaybeUninit::uninit(),
             stack: SystemThreadStack {
                 rep: [0u8; SYSTEM_THREAD_STACK_SIZE],
             },
@@ -215,27 +215,22 @@ pub(crate) fn build_static_thread(
     entry: Entry,
     kind: ThreadKind,
 ) -> ThreadNode {
-    let inner = &s.arc;
-    let stack = &mut s.stack;
+    let stack = Stack::from_raw(s.stack.rep.as_mut_ptr(), s.stack.rep.len())
+        .expect("Invalid system thread stack");
+    let inner = s.arc.write(ArcInner::new(Thread::new(kind, stack)));
     let arc = unsafe { ThreadNode::from_static_inner_ref(inner) };
-    debug_assert_eq!(ThreadNode::strong_count(&arc), 1);
-    let _id = Thread::id(&arc);
     let mut w = arc.lock();
-    let Some(stack) = Stack::from_raw(stack.rep.as_mut_ptr(), stack.rep.len()) else {
-        panic!("Invalid stack");
-    };
-    w.init(stack, entry);
+    w.init(entry);
     w.set_origin_priority(p);
     w.set_priority(p);
-    w.set_kind(kind);
     debug_assert!((thread::IDLE..=thread::RETIRED).contains(&init_state));
-    unsafe { w.set_state(init_state) };
+    unsafe { arc.set_state(init_state) };
     debug!(
         "System thread 0x{:x} created: sp: 0x{:x}, stack base: {:?}, stack size: {}, context size: {}",
-        id,
-        w.saved_sp(),
-        stack.rep.as_ptr(),
-        stack.rep.len(),
+        Thread::id(&arc),
+        arc.saved_sp(),
+        arc.stack.base(),
+        arc.stack.size(),
         core::mem::size_of::<arch::Context>(),
     );
     drop(w);
