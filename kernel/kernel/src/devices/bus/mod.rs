@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::DeviceData;
 use crate::sync::RwSpinLock;
-use alloc::boxed::Box;
+use crate::sync::SpinLockIrq;
+use alloc::vec::Vec;
 use blueos_infra::tinyarc::TinyArc;
 
 pub struct BusWrapper<B: BusInterface>(pub(crate) TinyArc<RwSpinLock<B>>);
@@ -25,8 +27,7 @@ impl<B: BusInterface> Clone for BusWrapper<B> {
 }
 
 pub struct Bus<B: BusInterface> {
-    devices: RwSpinLock<super::DeviceList>,
-    // FIXME: RwSpinLock is not a efficient way to protect bus interface
+    devices: SpinLockIrq<Vec<&'static DeviceData>>,
     pub intf: BusWrapper<B>,
 }
 
@@ -38,20 +39,18 @@ pub trait BusInterface: Sized {}
 impl<B: BusInterface> Bus<B> {
     pub fn new(intf: B) -> Self {
         Self {
-            devices: RwSpinLock::new(super::DeviceList::new()),
+            devices: SpinLockIrq::new(Vec::new()),
             intf: BusWrapper(TinyArc::new(RwSpinLock::new(intf))),
         }
     }
 
-    /// # Safety
-    ///
-    /// The caller must ensure limited number of devices are registered to the bus,
-    /// and the devices won't be unregistered.
-    pub fn register_device(&self, dev: &'static super::DeviceData) -> crate::drivers::Result<()> {
-        let mut devices = self.devices.write();
-
-        let device_node = Box::leak(Box::new(super::DeviceDataNode::new(dev)));
-        super::DeviceList::insert_after(&mut devices, &mut device_node.node);
+    /// Append a permanent descriptor in thread or boot context. A probe
+    /// already in progress keeps its original list and registration order.
+    pub fn register_device(&self, dev: &'static DeviceData) -> crate::drivers::Result<()> {
+        let mut list = self.devices.lock();
+        list.try_reserve(1)
+            .map_err(|_| crate::error::code::ENOMEM)?;
+        list.push(dev);
         Ok(())
     }
 
@@ -60,13 +59,24 @@ impl<B: BusInterface> Bus<B> {
         M: crate::drivers::DriverModule<B, Data = T>,
     >(
         &self,
-        dev: &M,
+        _module: &M,
     ) -> crate::drivers::Result<T> {
-        let devices = self.devices.read();
-        let it = super::DeviceListIterator::new(&devices, None);
-        for node in it {
-            if let Ok(driver) = M::probe(unsafe { node.as_ref() }.owner().data) {
-                return Ok(driver);
+        // Registration only appends permanent descriptors. Fix the upper
+        // bound on the first pass and copy a bounded batch of references
+        // per lock acquisition. Driver callbacks run without the lock.
+        const BATCH: usize = 8;
+        let mut end = usize::MAX;
+        while end != 0 {
+            let devices = self.devices.lock();
+            let prefix = &devices[..end.min(devices.len())];
+            end = prefix.len().saturating_sub(BATCH);
+            let mut newest = prefix[end..].iter().rev().copied();
+            let batch: [_; BATCH] = core::array::from_fn(|_| newest.next());
+            drop(devices);
+            for device in batch.into_iter().flatten() {
+                if let Ok(driver) = M::probe(device) {
+                    return Ok(driver);
+                }
             }
         }
 

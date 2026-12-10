@@ -14,11 +14,6 @@
 
 use crate::{devices::bus::BusInterface, error::Error};
 use alloc::{collections::BTreeMap, string::String, sync::Arc};
-use blueos_infra::{
-    impl_simple_intrusive_adapter,
-    list::typed_atomic_ilist::{AtomicListHead, AtomicListIterator},
-    tinyarc::TinyArc,
-};
 use core::{
     fmt::Debug,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -318,40 +313,17 @@ pub enum DeviceData {
     Zephyr,
 }
 
-pub const fn new_native_device_data(config: &'static dyn core::any::Any) -> DeviceData {
+pub const fn new_native_device_data(config: &'static (dyn core::any::Any + Sync)) -> DeviceData {
     DeviceData::Native(NativeDevice::new(config))
 }
 
-type DeviceList = AtomicListHead<DeviceDataNode, Node>;
-type DeviceListIterator = AtomicListIterator<DeviceDataNode, Node>;
-
-impl_simple_intrusive_adapter!(Node, DeviceDataNode, node);
-
-#[repr(C)]
-struct DeviceDataNode {
-    pub node: DeviceList,
-    pub data: &'static DeviceData,
-}
-
-impl DeviceDataNode {
-    pub const fn new(data: &'static DeviceData) -> Self {
-        Self {
-            node: DeviceList::new(),
-            data,
-        }
-    }
-}
-
 pub struct NativeDevice {
-    config: &'static dyn core::any::Any,
+    config: &'static (dyn core::any::Any + Sync),
     is_attached: AtomicBool,
 }
 
-unsafe impl Send for NativeDevice {}
-unsafe impl Sync for NativeDevice {}
-
 impl NativeDevice {
-    pub const fn new(config: &'static dyn core::any::Any) -> Self {
+    pub const fn new(config: &'static (dyn core::any::Any + Sync)) -> Self {
         Self {
             config,
             is_attached: AtomicBool::new(false),
@@ -359,7 +331,8 @@ impl NativeDevice {
     }
 
     pub fn config<T: 'static>(&self) -> Option<&'static T> {
-        self.config.downcast_ref::<T>()
+        let config: &dyn core::any::Any = self.config;
+        config.downcast_ref::<T>()
     }
 
     pub fn is_attached(&self) -> bool {
@@ -409,6 +382,7 @@ mod tests {
     impl DriverModule<DummyBus> for DummyDriverModule {
         type Data = DummyConfig;
         fn probe(dev: &DeviceData) -> Result<Self::Data> {
+            assert!(!crate::sync::execution_guard_held());
             match dev {
                 DeviceData::Native(native_dev) => {
                     if let Some(config) = native_dev.config::<DummyConfig>() {
@@ -429,10 +403,32 @@ mod tests {
 
     #[test]
     fn test_device_match() {
-        let mut dummy_bus = super::bus::Bus::new(DummyBus);
-        dummy_bus
-            .register_device(&DUMMY_DEVICE_DATA)
-            .expect("Failed to register device");
+        static SECOND: DummyConfig = DummyConfig { base_addr: 0x2000 };
+        static SECOND_DEVICE: DeviceData = new_native_device_data(&SECOND);
+        let dummy_bus = Bus::new(DummyBus);
+        assert!(dummy_bus.probe_driver(&DummyDriverModule).is_err());
+        dummy_bus.register_device(&SECOND_DEVICE).unwrap();
+        assert_eq!(
+            dummy_bus
+                .probe_driver(&DummyDriverModule)
+                .unwrap()
+                .base_addr,
+            0x2000
+        );
+        // Exercise a match beyond the first batch and a subsequent
+        // registration taking precedence over all older entries.
+        static MISS: DeviceData = DeviceData::Zephyr;
+        for _ in 0..10 {
+            dummy_bus.register_device(&MISS).unwrap();
+        }
+        assert_eq!(
+            dummy_bus
+                .probe_driver(&DummyDriverModule)
+                .unwrap()
+                .base_addr,
+            0x2000
+        );
+        dummy_bus.register_device(&DUMMY_DEVICE_DATA).unwrap();
         let driver = dummy_bus.probe_driver(&DummyDriverModule);
         assert!(driver.is_ok());
         let driver = driver.unwrap().init(&dummy_bus);
