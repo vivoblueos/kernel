@@ -17,9 +17,11 @@ mod trap;
 
 use crate::{
     boards, irq as sysirq, mm::PhysicalAddress, scheduler, scheduler::ContextSwitchHookHolder,
+    support::DisableInterruptGuard,
 };
 use core::{
     cell::Cell,
+    intrinsics::unlikely,
     mem::offset_of,
     sync::atomic::{compiler_fence, Ordering},
 };
@@ -362,6 +364,13 @@ pub(crate) unsafe extern "C" fn enable_local_irq() {
 
 #[inline]
 pub(crate) extern "C" fn idle() {
+    // Recheck for threads made runnable during the switch to idle.
+    // Keep IRQs masked through WFI so an IRQ arriving after the check stays
+    // pending. An individually enabled IRQ can wake WFI with MIE clear.
+    let _irq = DisableInterruptGuard::new();
+    if unlikely(scheduler::highest_ready_priority().is_some()) {
+        return;
+    }
     unsafe { core::arch::asm!("wfi", options(nostack)) };
 }
 
