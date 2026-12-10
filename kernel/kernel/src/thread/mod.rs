@@ -720,6 +720,97 @@ impl Thread {
     }
 
     #[inline]
+    pub fn priority(&self) -> ThreadPriority {
+        self.priority.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn disable_preempt(&self) -> bool {
+        let previous = self.preempt_count.fetch_add(1, Ordering::Release);
+        debug_assert_ne!(
+            previous & Self::PREEMPT_COUNT_MASK,
+            Self::PREEMPT_COUNT_MASK
+        );
+        previous & Self::PREEMPT_COUNT_MASK == 0
+    }
+
+    #[inline]
+    pub fn enable_preempt(&self) -> bool {
+        let prev = self.preempt_count.fetch_sub(1, Ordering::Release);
+        debug_assert_ne!(
+            prev & Self::PREEMPT_COUNT_MASK,
+            0,
+            "enable_preempt underflow: preempt_count was 0 before decrement"
+        );
+        prev & Self::PREEMPT_COUNT_MASK == 1
+    }
+
+    /// Complete a scheduler operation in the resumed thread. A sender marks
+    /// the existing counter, so the usual decrement also tells us whether
+    /// delivery is needed, without a separate load or thread lock on yield.
+    #[inline]
+    pub(crate) fn finish_resumption(&self) {
+        let previous = self.preempt_count.fetch_sub(1, Ordering::Release);
+        debug_assert_ne!(previous & Self::PREEMPT_COUNT_MASK, 0);
+        if core::intrinsics::unlikely(previous == (Self::SIGNAL_PENDING | 1)) {
+            crate::signal::handle_signals();
+        }
+    }
+
+    #[inline]
+    pub fn preempt_count(&self) -> Uint {
+        self.preempt_count.load(Ordering::Acquire) & Self::PREEMPT_COUNT_MASK
+    }
+
+    pub unsafe fn set_preempt_count(&self, val: Uint) -> &Self {
+        debug_assert_eq!(val & Self::SIGNAL_PENDING, 0);
+        self.preempt_count
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |old| {
+                Some((old & Self::SIGNAL_PENDING) | val)
+            })
+            .unwrap();
+        self
+    }
+
+    #[cfg(round_robin)]
+    pub fn this_round_start_at(&self) -> Tick {
+        self.rr.this_round_start_at.get()
+    }
+
+    #[cfg(round_robin)]
+    pub fn set_this_round_start_at(&self, moment: Tick) -> &Self {
+        self.rr.this_round_start_at.set(moment);
+        self
+    }
+
+    #[cfg(round_robin)]
+    pub fn remaining_time_slices(&self) -> Tick {
+        self.rr.time_slices.get()
+    }
+
+    #[cfg(round_robin)]
+    pub fn elapse_time_slices(&self, elapsed: Tick) -> Tick {
+        let old = self.rr.time_slices.get();
+        let diff = if elapsed.0 >= old.0 {
+            Tick(0)
+        } else {
+            Tick(old.0 - elapsed.0)
+        };
+        self.rr.time_slices.set(diff);
+        diff
+    }
+
+    #[cfg(round_robin)]
+    pub fn refresh_time_slices(&self) -> Tick {
+        let mut current = self.rr.time_slices.get();
+        if current.0 != 0 {
+            return current;
+        }
+        current = Tick(blueos_kconfig::CONFIG_ROBIN_SLICE as usize);
+        self.rr.time_slices.set(current);
+        current
+    }
+    #[inline]
     fn get_or_create_signal_context(&mut self) -> &mut SignalContext {
         match self.signal_context {
             Some(ref mut ctx) => ctx,
@@ -872,59 +963,6 @@ impl Thread {
         self
     }
 
-    #[inline]
-    pub fn priority(&self) -> ThreadPriority {
-        self.priority.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub fn disable_preempt(&self) -> bool {
-        let previous = self.preempt_count.fetch_add(1, Ordering::Release);
-        debug_assert_ne!(
-            previous & Self::PREEMPT_COUNT_MASK,
-            Self::PREEMPT_COUNT_MASK
-        );
-        previous & Self::PREEMPT_COUNT_MASK == 0
-    }
-
-    #[inline]
-    pub fn enable_preempt(&self) -> bool {
-        let prev = self.preempt_count.fetch_sub(1, Ordering::Release);
-        debug_assert_ne!(
-            prev & Self::PREEMPT_COUNT_MASK,
-            0,
-            "enable_preempt underflow: preempt_count was 0 before decrement"
-        );
-        prev & Self::PREEMPT_COUNT_MASK == 1
-    }
-
-    /// Complete a scheduler operation in the resumed thread. A sender marks
-    /// the existing counter, so the usual decrement also tells us whether
-    /// delivery is needed, without a separate load or thread lock on yield.
-    #[inline]
-    pub(crate) fn finish_resumption(&self) {
-        let previous = self.preempt_count.fetch_sub(1, Ordering::Release);
-        debug_assert_ne!(previous & Self::PREEMPT_COUNT_MASK, 0);
-        if core::intrinsics::unlikely(previous == (Self::SIGNAL_PENDING | 1)) {
-            crate::signal::handle_signals();
-        }
-    }
-
-    #[inline]
-    pub fn preempt_count(&self) -> Uint {
-        self.preempt_count.load(Ordering::Acquire) & Self::PREEMPT_COUNT_MASK
-    }
-
-    pub unsafe fn set_preempt_count(&self, val: Uint) -> &Self {
-        debug_assert_eq!(val & Self::SIGNAL_PENDING, 0);
-        self.preempt_count
-            .fetch_update(Ordering::Release, Ordering::Relaxed, |old| {
-                Some((old & Self::SIGNAL_PENDING) | val)
-            })
-            .unwrap();
-        self
-    }
-
     #[cfg(thread_stats)]
     #[inline]
     pub fn increment_cycles(&mut self, cycles: u64) {
@@ -1067,45 +1105,6 @@ impl Thread {
         }
         self.priority.store(target_priority, Ordering::Release);
         true
-    }
-
-    #[cfg(round_robin)]
-    pub fn this_round_start_at(&self) -> Tick {
-        self.rr.this_round_start_at.get()
-    }
-
-    #[cfg(round_robin)]
-    pub fn set_this_round_start_at(&self, moment: Tick) -> &Self {
-        self.rr.this_round_start_at.set(moment);
-        self
-    }
-
-    #[cfg(round_robin)]
-    pub fn remaining_time_slices(&self) -> Tick {
-        self.rr.time_slices.get()
-    }
-
-    #[cfg(round_robin)]
-    pub fn elapse_time_slices(&self, elapsed: Tick) -> Tick {
-        let old = self.rr.time_slices.get();
-        let diff = if elapsed.0 >= old.0 {
-            Tick(0)
-        } else {
-            Tick(old.0 - elapsed.0)
-        };
-        self.rr.time_slices.set(diff);
-        diff
-    }
-
-    #[cfg(round_robin)]
-    pub fn refresh_time_slices(&self) -> Tick {
-        let mut current = self.rr.time_slices.get();
-        if current.0 != 0 {
-            return current;
-        }
-        current = Tick(blueos_kconfig::CONFIG_ROBIN_SLICE as usize);
-        self.rr.time_slices.set(current);
-        current
     }
 }
 
