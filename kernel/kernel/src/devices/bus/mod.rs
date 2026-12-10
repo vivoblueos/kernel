@@ -12,13 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::DeviceData;
-use crate::sync::RwSpinLock;
+use super::{io_lock::DeviceLock, DeviceData};
 use crate::sync::SpinLockIrq;
-use alloc::vec::Vec;
-use blueos_infra::tinyarc::TinyArc;
+use alloc::{sync::Arc, vec::Vec};
 
-pub struct BusWrapper<B: BusInterface>(pub(crate) TinyArc<RwSpinLock<B>>);
+pub struct BusWrapper<B: BusInterface>(pub(crate) Arc<DeviceLock<B>>);
 
 impl<B: BusInterface> Clone for BusWrapper<B> {
     fn clone(&self) -> Self {
@@ -31,16 +29,13 @@ pub struct Bus<B: BusInterface> {
     pub intf: BusWrapper<B>,
 }
 
-unsafe impl<B: BusInterface> Send for Bus<B> {}
-unsafe impl<B: BusInterface> Sync for Bus<B> {}
-
 pub trait BusInterface: Sized {}
 
 impl<B: BusInterface> Bus<B> {
     pub fn new(intf: B) -> Self {
         Self {
             devices: SpinLockIrq::new(Vec::new()),
-            intf: BusWrapper(TinyArc::new(RwSpinLock::new(intf))),
+            intf: BusWrapper(Arc::new(DeviceLock::new(intf))),
         }
     }
 
@@ -81,5 +76,88 @@ impl<B: BusInterface> Bus<B> {
         }
 
         Err(crate::error::code::ENODEV)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{scheduler, sync, thread, time::Tick};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[blueos_test_macro::test]
+    fn shared_bus_transaction_allows_sleep_and_serializes_waiters() {
+        struct Controller(u32);
+        impl BusInterface for Controller {}
+
+        let bus = Bus::new(Controller(0));
+        let done = alloc::sync::Arc::new(AtomicUsize::new(0));
+        let mut first = bus.intf.0.lock();
+        first.0 = 1;
+        let peer = bus.intf.clone();
+        let worker_done = done.clone();
+        let worker = thread::spawn(move || {
+            let mut second = peer.0.lock();
+            assert_eq!(second.0, 2);
+            second.0 = 3;
+            drop(second);
+            worker_done.store(1, Ordering::Release);
+            sync::wake(&worker_done);
+        })
+        .unwrap();
+
+        let deadline = Tick::after(Tick(100));
+        scheduler::suspend_me_for::<()>(Tick(1), None);
+        while worker.state() != thread::SUSPENDED {
+            assert!(!deadline.is_elapsed(), "device waiter did not block");
+            scheduler::suspend_me_for::<()>(Tick(1), None);
+        }
+        assert!(!sync::execution_guard_held());
+        assert_eq!(first.0, 1);
+        first.0 = 2;
+        drop(first);
+        sync::wait_until(1, &done);
+        assert_eq!(bus.intf.0.lock().0, 3);
+    }
+
+    #[blueos_test_macro::test]
+    fn contended_handoff_reaches_all_waiters() {
+        // Cell is Send but not Sync. The bus must serialize every access.
+        struct Controller(core::cell::Cell<usize>);
+        impl BusInterface for Controller {}
+        let bus = Bus::new(Controller(core::cell::Cell::new(0)));
+        let first = bus.intf.0.lock();
+        let done = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        for _ in 0..3 {
+            let peer = bus.intf.clone();
+            let done = done.clone();
+            workers.push(
+                thread::spawn(move || {
+                    for _ in 0..32 {
+                        let guard = peer.0.lock();
+                        let previous = guard.0.get();
+                        scheduler::yield_me();
+                        guard.0.set(previous + 1);
+                    }
+                    done.fetch_add(1, Ordering::Release);
+                })
+                .unwrap(),
+            );
+        }
+        let deadline = Tick::after(Tick(500));
+        while workers
+            .iter()
+            .any(|worker| worker.state() != thread::SUSPENDED)
+        {
+            assert!(!deadline.is_elapsed(), "waiters did not park");
+            scheduler::suspend_me_for::<()>(Tick(1), None);
+        }
+        drop(first);
+        while done.load(Ordering::Acquire) != workers.len() {
+            assert!(!deadline.is_elapsed(), "lost device wakeup");
+            scheduler::suspend_me_for::<()>(Tick(1), None);
+        }
+        assert_eq!(bus.intf.0.lock().0.get(), 3 * 32);
     }
 }
