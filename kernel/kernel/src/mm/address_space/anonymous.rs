@@ -24,6 +24,7 @@ use crate::{
         CachePolicy, MemAttribute, MemFlags, MemType, VirtualAddress, MAX_USERSPACE_VADDR,
     },
 };
+use alloc::vec::Vec;
 
 impl AddressSpace {
     /// Reserve page-aligned private user data. Backing is allocated on first access
@@ -34,10 +35,12 @@ impl AddressSpace {
         end: usize,
         flags: MemFlags,
     ) -> Result<Vma, error::Error> {
-        let read = MemFlags::USER | MemFlags::READ;
+        let allowed = MemFlags::USER | MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE;
         if !start.is_multiple_of(PageEntry::PAGE_SIZE)
             || !end.is_multiple_of(PageEntry::PAGE_SIZE)
-            || !(flags == read || flags == (read | MemFlags::WRITE))
+            || !flags.contains(MemFlags::USER)
+            || flags.bits() & !allowed.bits() != 0
+            || flags.contains(MemFlags::WRITE | MemFlags::EXECUTE)
         {
             return Err(error::code::EINVAL);
         }
@@ -47,9 +50,112 @@ impl AddressSpace {
         Ok(vma)
     }
 
+    /// Atomically reserve a private anonymous mapping near the top of the user
+    /// address space, leaving the low image and heap area available.
+    pub fn reserve_anonymous_auto(
+        &self,
+        len: usize,
+        flags: MemFlags,
+    ) -> Result<usize, error::Error> {
+        validate_anonymous_flags(flags)?;
+        let page = PageEntry::PAGE_SIZE;
+        if len == 0 || !len.is_multiple_of(page) {
+            return Err(error::code::EINVAL);
+        }
+        let mut state = self.state.irqsave_lock();
+        let start = state
+            .find_free_range_high(self.mmap_min, self.user_end(), len, page)
+            .ok_or(error::code::ENOMEM)?;
+        let end = start.checked_add(len).ok_or(error::code::ENOMEM)?;
+        self.validate_range(start, end)?;
+        let mut vma = Vma::new(start, end, flags)?;
+        vma.anonymous = true;
+        state.vmas.insert(start, vma);
+        Ok(start)
+    }
+
+    /// Reserve an exact anonymous range, optionally replacing anonymous VMAs.
+    /// The check, unmap and insertion run under one address-space lock.
+    pub fn reserve_anonymous_fixed(
+        &self,
+        start: usize,
+        len: usize,
+        flags: MemFlags,
+        replace: bool,
+    ) -> Result<(), error::Error> {
+        validate_anonymous_flags(flags)?;
+        let page = PageEntry::PAGE_SIZE;
+        if len == 0 || !start.is_multiple_of(page) || !len.is_multiple_of(page) {
+            return Err(error::code::EINVAL);
+        }
+        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
+        self.validate_range(start, end)?;
+        let mut state = self.state.irqsave_lock();
+        if replace {
+            state.unmap_anonymous(start, len)?;
+        } else if AddressSpace::overlaps(&state.vmas, start, end) {
+            return Err(error::code::EEXIST);
+        }
+        let mut vma = Vma::new(start, end, flags)?;
+        vma.anonymous = true;
+        state.vmas.insert(start, vma);
+        Ok(())
+    }
+
+    /// Initialize the process break at the first page after the loaded image.
+    pub fn initialize_brk(&self, image_end: usize) -> Result<(), error::Error> {
+        let page = PageEntry::PAGE_SIZE;
+        let start = image_end.checked_add(page - 1).ok_or(error::code::EINVAL)? & !(page - 1);
+        if start == 0 || start >= self.user_end() {
+            return Err(error::code::EINVAL);
+        }
+        let mut state = self.state.irqsave_lock();
+        if state.heap_start != 0 || AddressSpace::overlaps(&state.vmas, start, start + page) {
+            return Err(error::code::EEXIST);
+        }
+        state.heap_start = start;
+        state.heap_break = start;
+        Ok(())
+    }
+
+    /// Linux `brk`: return the resulting break, or the old break on failure.
+    pub fn set_brk(&self, requested: usize) -> usize {
+        self.state.irqsave_lock().set_brk(requested)
+    }
+
+    /// Unmap a page-aligned interval occupied only by anonymous mappings.
+    /// Holes are ignored. Loaded image and managed stack mappings are protected.
+    pub fn unmap_anonymous(&self, start: usize, len: usize) -> Result<(), error::Error> {
+        self.state.irqsave_lock().unmap_anonymous(start, len)
+    }
+
+    /// Eagerly back an anonymous mapping and copy an initial byte image into it.
+    /// Used for private file mappings until a shared page cache is available.
+    pub fn populate_anonymous(
+        &self,
+        start: usize,
+        len: usize,
+        data: &[u8],
+    ) -> Result<(), error::Error> {
+        self.state
+            .irqsave_lock()
+            .populate_anonymous(start, len, data)
+    }
+
     pub(crate) fn resolve_page_fault(&self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
         self.state.irqsave_lock().resolve_page_fault(fault)
     }
+}
+
+fn validate_anonymous_flags(flags: MemFlags) -> Result<(), error::Error> {
+    let allowed = MemFlags::USER | MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE;
+    if !flags.contains(MemFlags::USER)
+        || flags.bits() & !allowed.bits() != 0
+        || flags.contains(MemFlags::WRITE | MemFlags::EXECUTE)
+    {
+        return Err(error::code::EINVAL);
+    }
+    Ok(())
 }
 
 fn attributes(flags: MemFlags) -> MemAttribute {
@@ -80,6 +186,216 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         .map_err(|_| error::code::ENOMEM)?;
         self.cow_pages.retain(|&cow| cow != base);
         Ok(true)
+    }
+
+    fn populate_anonymous(
+        &mut self,
+        start: usize,
+        len: usize,
+        data: &[u8],
+    ) -> Result<(), error::Error> {
+        let page = PageEntry::PAGE_SIZE;
+        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
+        if len == 0 || !start.is_multiple_of(page) || !len.is_multiple_of(page) || data.len() > len
+        {
+            return Err(error::code::EINVAL);
+        }
+        let vma = self
+            .vmas
+            .range(..=start)
+            .next_back()
+            .map(|(_, vma)| *vma)
+            .filter(|vma| vma.anonymous && vma.start() <= start && vma.end() >= end)
+            .ok_or(error::code::EINVAL)?;
+        let count = len / page;
+        self.anonymous_pages
+            .try_reserve(count)
+            .map_err(|_| error::code::ENOMEM)?;
+        for addr in (start..end).step_by(page) {
+            if self.mapper.translate(addr).is_none() {
+                unsafe {
+                    self.mapper.map_owned_range(
+                        VirtualAddress::new(addr),
+                        page,
+                        attributes(vma.flags()),
+                        FrameInit::Zeroed,
+                        flush_tlb_all_inner_shareable,
+                    )
+                }
+                .map_err(|_| error::code::ENOMEM)?;
+                self.anonymous_pages.push(addr);
+            }
+        }
+        let mut copied = 0;
+        while copied < data.len() {
+            let va = start + copied;
+            let chunk = (page - va % page).min(data.len() - copied);
+            let physical = self.mapper.translate(va).expect("populated anonymous page");
+            let destination = crate::mm::kernel_phys_to_virt(physical).into_raw() as *mut u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr().add(copied), destination, chunk)
+            };
+            copied += chunk;
+        }
+        Ok(())
+    }
+
+    fn set_brk(&mut self, requested: usize) -> usize {
+        let old = self.heap_break;
+        if requested == 0 || self.heap_start == 0 || requested == old {
+            return old;
+        }
+        let page = PageEntry::PAGE_SIZE;
+        let Some(new_end) = requested.checked_add(page - 1).map(|v| v & !(page - 1)) else {
+            return old;
+        };
+        let old_end = old.checked_add(page - 1).map(|v| v & !(page - 1));
+        let Some(old_end) = old_end else {
+            return old;
+        };
+        if requested < self.heap_start || new_end > MAX_USERSPACE_VADDR.saturating_add(1) {
+            return old;
+        }
+        if new_end > old_end {
+            let overlaps_next = self
+                .vmas
+                .range(self.heap_start..new_end)
+                .any(|(&start, vma)| start != self.heap_start && vma.start() < new_end);
+            if overlaps_next {
+                return old;
+            }
+            if let Some(vma) = self.vmas.get(&self.heap_start) {
+                if !vma.anonymous || vma.end() != old_end {
+                    return old;
+                }
+                if self
+                    .vmas
+                    .get_mut(&self.heap_start)
+                    .unwrap()
+                    .set_end(new_end)
+                    .is_err()
+                {
+                    return old;
+                }
+            } else if new_end > self.heap_start {
+                let Ok(mut vma) = Vma::new(
+                    self.heap_start,
+                    new_end,
+                    MemFlags::USER | MemFlags::READ | MemFlags::WRITE,
+                ) else {
+                    return old;
+                };
+                vma.anonymous = true;
+                self.vmas.insert(self.heap_start, vma);
+            }
+        } else if new_end < old_end {
+            if !requested.is_multiple_of(page) {
+                let base = requested & !(page - 1);
+                if let Some(physical) = self.mapper.translate(base) {
+                    let tail = page - (requested - base);
+                    let ptr = crate::mm::kernel_phys_to_virt(physical).into_raw() as *mut u8;
+                    unsafe { ptr.add(requested - base).write_bytes(0, tail) };
+                }
+            }
+            let mut index = 0;
+            while index < self.anonymous_pages.len() {
+                let addr = self.anonymous_pages[index];
+                if addr >= new_end && addr < old_end {
+                    unsafe {
+                        self.mapper.release_owned_range(
+                            VirtualAddress::new(addr),
+                            page,
+                            flush_tlb_all_inner_shareable,
+                        )
+                    };
+                    self.anonymous_pages.remove(index);
+                    self.cow_pages.retain(|&cow| cow != addr);
+                } else {
+                    index += 1;
+                }
+            }
+            if new_end == self.heap_start {
+                self.vmas.remove(&self.heap_start);
+            } else if let Some(vma) = self.vmas.get_mut(&self.heap_start) {
+                vma.set_end(new_end)
+                    .expect("the retained break interval is nonempty");
+            }
+        }
+        self.heap_break = requested;
+        requested
+    }
+
+    fn unmap_anonymous(&mut self, start: usize, len: usize) -> Result<(), error::Error> {
+        let page = PageEntry::PAGE_SIZE;
+        if len == 0 || !start.is_multiple_of(page) {
+            return Err(error::code::EINVAL);
+        }
+        let rounded = len.checked_add(page - 1).ok_or(error::code::EINVAL)? & !(page - 1);
+        let end = start.checked_add(rounded).ok_or(error::code::EINVAL)?;
+        if start > MAX_USERSPACE_VADDR || end > MAX_USERSPACE_VADDR + 1 {
+            return Err(error::code::EINVAL);
+        }
+        if self.heap_start != 0 {
+            let heap_end = self
+                .heap_break
+                .checked_add(page - 1)
+                .ok_or(error::code::EINVAL)?
+                & !(page - 1);
+            if start < heap_end && end > self.heap_start {
+                return Err(error::code::EINVAL);
+            }
+        }
+        let overlap_count = self
+            .vmas
+            .range(..end)
+            .filter(|(_, vma)| vma.end() > start)
+            .count();
+        let mut overlaps = Vec::new();
+        overlaps
+            .try_reserve(overlap_count)
+            .map_err(|_| error::code::ENOMEM)?;
+        overlaps.extend(
+            self.vmas
+                .range(..end)
+                .filter_map(|(&vstart, &vma)| (vma.end() > start).then_some((vstart, vma))),
+        );
+        if overlaps
+            .iter()
+            .any(|(vstart, vma)| !vma.anonymous || self.manages_vma(*vstart))
+        {
+            return Err(error::code::EINVAL);
+        }
+        let mut index = 0;
+        while index < self.anonymous_pages.len() {
+            let addr = self.anonymous_pages[index];
+            if addr >= start && addr < end {
+                unsafe {
+                    self.mapper.release_owned_range(
+                        VirtualAddress::new(addr),
+                        page,
+                        flush_tlb_all_inner_shareable,
+                    )
+                };
+                self.anonymous_pages.remove(index);
+                self.cow_pages.retain(|&cow| cow != addr);
+            } else {
+                index += 1;
+            }
+        }
+        for (vstart, vma) in overlaps {
+            self.vmas.remove(&vstart);
+            if vma.start() < start {
+                let mut left = vma;
+                left.set_end(start)?;
+                self.vmas.insert(left.start(), left);
+            }
+            if vma.end() > end {
+                let mut right = Vma::new(end, vma.end(), vma.flags())?;
+                right.anonymous = true;
+                self.vmas.insert(end, right);
+            }
+        }
+        Ok(())
     }
 
     fn resolve_page_fault(&mut self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {

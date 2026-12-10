@@ -209,6 +209,8 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             anonymous_pages: alloc::vec::Vec::new(),
             cow_pages: alloc::vec::Vec::new(),
             fork_shared_pages: alloc::vec::Vec::new(),
+            heap_start: 0,
+            heap_break: 0,
         })
     }
 
@@ -269,6 +271,30 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             }
         }
         None
+    }
+
+    pub(super) fn find_free_range_high(
+        &self,
+        floor: usize,
+        ceil: usize,
+        len: usize,
+        align: usize,
+    ) -> Option<usize> {
+        if len == 0 || align == 0 || !align.is_power_of_two() || ceil < floor {
+            return None;
+        }
+        let mut cursor = ceil;
+        for (&start, vma) in self.vmas.range(..ceil).rev() {
+            let candidate = cursor.checked_sub(len)? & !(align - 1);
+            if candidate >= vma.end() && candidate >= floor {
+                return Some(candidate);
+            }
+            cursor = start;
+        }
+        cursor
+            .checked_sub(len)
+            .map(|value| value & !(align - 1))
+            .filter(|candidate| *candidate >= floor)
     }
 
     /// Back an exclusively reserved `[start, start+len)` image range with

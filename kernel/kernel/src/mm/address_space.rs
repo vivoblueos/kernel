@@ -135,6 +135,8 @@ struct AddressSpaceState<F: FrameAllocator> {
     anonymous_pages: Vec<usize>,
     cow_pages: Vec<usize>,
     fork_shared_pages: Vec<usize>,
+    heap_start: usize,
+    heap_break: usize,
 }
 
 #[cfg(not(paging))]
@@ -249,6 +251,14 @@ impl AddressSpace {
         self.state
             .irqsave_lock()
             .find_free_range(self.mmap_min, self.user_end(), len, align)
+    }
+
+    /// Find a free range scanning down from the highest user address.
+    #[cfg(paging)]
+    pub fn find_free_range_high(&self, len: usize, align: usize) -> Option<usize> {
+        self.state
+            .irqsave_lock()
+            .find_free_range_high(self.mmap_min, self.user_end(), len, align)
     }
 
     /// Back an exclusively reserved `[start, start+len)` image range with
@@ -558,6 +568,8 @@ impl AddressSpace {
             .try_reserve(parent_state.stack_pages.len())
             .map_err(|_| error::code::ENOMEM)?;
         stack_pages.extend(parent_state.stack_pages.iter().copied());
+        let heap_start = parent_state.heap_start;
+        let heap_break = parent_state.heap_break;
 
         for (start, vma) in vmas {
             let end = vma.end();
@@ -700,6 +712,11 @@ impl AddressSpace {
         // Inherit the user-stack layout so the child resumes on a copied stack.
         if let Some(stack) = parent_stack {
             self.state.irqsave_lock().user_stack = Some(stack);
+        }
+        {
+            let mut state = self.state.irqsave_lock();
+            state.heap_start = heap_start;
+            state.heap_break = heap_break;
         }
         Ok(())
     }
