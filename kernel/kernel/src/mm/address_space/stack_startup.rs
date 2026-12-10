@@ -125,7 +125,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         // Back only pages touched by the startup image. Check the whole image
         // before modifying a byte; the caller holds the state lock throughout.
         self.ensure_stack_pages(plan.start.sp, layout.top())?;
-        self.validate_stack_write(plan.start.sp, layout.top() - plan.start.sp)?;
+        self.prepare_stack_write(plan.start.sp, layout.top() - plan.start.sp)?;
 
         self.write_stack_word(plan.start.sp, argv.len())?;
         let mut strings = layout.top();

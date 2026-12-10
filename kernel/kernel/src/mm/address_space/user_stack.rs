@@ -77,8 +77,8 @@ impl UserStackLayout {
 impl<F: FrameAllocator> AddressSpaceState<F> {
     /// Validate every destination page before a write. The caller holds the
     /// state lock across this check and the copy, so mappings cannot disappear.
-    pub(super) fn validate_stack_write(
-        &self,
+    pub(super) fn prepare_stack_write(
+        &mut self,
         destination: usize,
         len: usize,
     ) -> Result<(), error::Error> {
@@ -95,9 +95,19 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         {
             return Err(error::code::EIO);
         }
+        self.prepare_write_pages(destination, end, vma.flags())
+    }
+
+    fn prepare_write_pages(
+        &mut self,
+        destination: usize,
+        end: usize,
+        flags: MemFlags,
+    ) -> Result<(), error::Error> {
         let mut cursor = destination;
         while cursor < end {
             self.mapper.translate(cursor).ok_or(error::code::EIO)?;
+            self.make_page_private(cursor & !(PageEntry::PAGE_SIZE - 1), flags)?;
             cursor += (PageEntry::PAGE_SIZE - cursor % PageEntry::PAGE_SIZE).min(end - cursor);
         }
         Ok(())
@@ -112,7 +122,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .checked_add(bytes.len())
             .ok_or(error::code::EINVAL)?;
         self.ensure_stack_pages(destination, end)?;
-        self.validate_stack_write(destination, bytes.len())?;
+        self.prepare_stack_write(destination, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
             let va = destination + copied;
@@ -197,6 +207,8 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             user_stack: None,
             stack_pages: alloc::vec::Vec::new(),
             anonymous_pages: alloc::vec::Vec::new(),
+            cow_pages: alloc::vec::Vec::new(),
+            fork_shared_pages: alloc::vec::Vec::new(),
         })
     }
 
@@ -324,7 +336,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     /// a per-page permission record: the page table is the live authority, and
     /// `translate` (used by read/write/zero) succeeds only while a leaf is valid.
     /// So the VMA's flags are left at the loader's initial READ|WRITE|USER and
-    /// are not rewritten here — `validate_image_read`/`validate_image_write`
+    /// are not rewritten here — `validate_image_read`/`prepare_image_write`
     /// additionally require a valid leaf on every page, which is the real gate.
     pub(super) fn protect_image(
         &mut self,
@@ -392,7 +404,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         destination: usize,
         bytes: &[u8],
     ) -> Result<(), error::Error> {
-        self.validate_image_write(destination, bytes.len())?;
+        self.prepare_image_write(destination, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
             let va = destination + copied;
@@ -415,7 +427,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         destination: usize,
         len: usize,
     ) -> Result<(), error::Error> {
-        self.validate_image_write(destination, len)?;
+        self.prepare_image_write(destination, len)?;
         let mut zeroed = 0;
         while zeroed < len {
             let va = destination + zeroed;
@@ -431,7 +443,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
     /// Validate every destination page before an image write. The caller holds
     /// the state lock across this check and the copy, so mappings cannot vanish.
-    fn validate_image_write(&self, destination: usize, len: usize) -> Result<(), error::Error> {
+    fn prepare_image_write(&mut self, destination: usize, len: usize) -> Result<(), error::Error> {
         if len == 0 {
             return Ok(());
         }
@@ -449,12 +461,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         {
             return Err(error::code::EIO);
         }
-        let mut cursor = destination;
-        while cursor < end {
-            self.mapper.translate(cursor).ok_or(error::code::EIO)?;
-            cursor += (PageEntry::PAGE_SIZE - cursor % PageEntry::PAGE_SIZE).min(end - cursor);
-        }
-        Ok(())
+        self.prepare_write_pages(destination, end, vma.flags())
     }
 
     /// Validate every source page before an image read. The caller holds the
@@ -490,6 +497,15 @@ impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
     fn drop(&mut self) {
         for addr in self.anonymous_pages.drain(..) {
             // All threads have switched away before the last owner can drop.
+            unsafe {
+                self.mapper.release_owned_range(
+                    VirtualAddress::new(addr),
+                    PageEntry::PAGE_SIZE,
+                    || {},
+                );
+            }
+        }
+        for addr in self.fork_shared_pages.drain(..) {
             unsafe {
                 self.mapper.release_owned_range(
                     VirtualAddress::new(addr),
