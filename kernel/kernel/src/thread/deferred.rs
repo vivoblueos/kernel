@@ -196,7 +196,10 @@ mod tests {
         })
         .unwrap();
         thread.lock().set_deferred_cleanup(cleanup);
-        assert!(matches!(thread.lock().cleanup, Some(Cleanup::Deferred(_))));
+        assert!(matches!(
+            thread.lock().inner.cleanup,
+            Some(Cleanup::Deferred(_))
+        ));
         assert_eq!(scheduler::queue_ready_thread(IDLE, thread), Ok(()));
         wait_for(&done, 2);
     }
