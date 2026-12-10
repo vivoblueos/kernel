@@ -153,7 +153,7 @@ fn prepare_signal_handling(t: &ThreadNode) {
     if !l.activate_signal_context() {
         return;
     };
-    let ctx = l.saved_sp() as *mut arch::Context;
+    let ctx = t.saved_sp() as *mut arch::Context;
     let ctx = unsafe { &mut *ctx };
     // Update ctx so that signal context will be restored.
     ctx.set_return_address(arch::switch_stack as *const () as usize)

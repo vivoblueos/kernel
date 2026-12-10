@@ -684,8 +684,8 @@ fn fork_impl() -> core::ffi::c_long {
         .build();
 
         {
-            let mut w = child_thread.lock();
-            let dst = w.saved_sp() as *mut ArchContext;
+            let _guard = child_thread.lock();
+            let dst = child_thread.saved_sp() as *mut ArchContext;
             unsafe { core::ptr::write(dst, child_ctx) };
         }
 
