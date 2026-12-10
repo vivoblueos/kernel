@@ -54,10 +54,11 @@ fn duration_to_ns_saturated(d: Duration) -> i64 {
 fn thread_cpu_cycles(thread: &Thread) -> u64 {
     #[cfg(thread_stats)]
     {
-        let mut total = thread.get_cycles();
+        let stats = thread.stats();
+        let mut total = stats.get_cycles();
         // Include the cycles accumulated since the thread started running.
         let now = time::current_clock_cycles();
-        total = total.saturating_add(now.saturating_sub(thread.start_cycles()));
+        total = total.saturating_add(now.saturating_sub(stats.start_cycles()));
         total
     }
     #[cfg(not(thread_stats))]
