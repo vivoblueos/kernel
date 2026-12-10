@@ -14,6 +14,8 @@
 
 #[cfg(enable_vfs)]
 use crate::vfs::fd_manager::FdManager;
+#[cfg(all(enable_process, enable_vfs))]
+use crate::vfs::{default_process_fs, Dcache};
 use crate::{
     error::Error,
     mm::address_space::AddressSpace,
@@ -233,6 +235,12 @@ struct ProcessTopology {
     state: ProcessState,
 }
 
+#[cfg(all(enable_process, enable_vfs))]
+struct ProcessFs {
+    cwd: Arc<Dcache>,
+    root: Arc<Dcache>,
+}
+
 pub struct Process {
     pid: Pid,
     // Parent/child topology. Read with `irqsave_read()`, mutate with
@@ -246,6 +254,9 @@ pub struct Process {
     // This process's open-file table.
     #[cfg(enable_vfs)]
     fd_manager: SpinLock<FdManager>,
+    // This process's filesystem anchors (per-process cwd/root).
+    #[cfg(all(enable_process, enable_vfs))]
+    fs: SpinLock<ProcessFs>,
 }
 
 // SAFETY: `Process` would otherwise be `!Send` only because `threads` holds a
@@ -253,7 +264,7 @@ pub struct Process {
 // a raw `NonNull`). A process never actually migrates across cores by being
 // *moved* as a Rust value: once created it is pinned behind an `Arc` whose
 // storage is never moved or dropped, and every field that can be touched
-// concurrently (`topology`, `threads`, `fd_manager`) is already guarded by a
+// concurrently (`topology`, `threads`, `fd_manager`, `fs`) is already guarded by a
 // `SpinLock` whose irqsave read/write guards serialize access. The remaining
 // fields (`pid`, `address_space`) are `Send + Sync`. So it is sound to move the owning
 // `Arc<Process>` between threads and to share `&Process` across cores — which
@@ -265,6 +276,8 @@ unsafe impl Sync for Process {}
 
 impl Process {
     pub fn new(pid: Pid, parent: Weak<Process>) -> Result<Arc<Self>, crate::error::Error> {
+        #[cfg(all(enable_process, enable_vfs))]
+        let (fs_cwd, fs_root) = default_process_fs();
         let arc = Arc::new(Self {
             pid,
             topology: SpinLock::new(ProcessTopology {
@@ -277,6 +290,11 @@ impl Process {
 
             #[cfg(enable_vfs)]
             fd_manager: SpinLock::new(FdManager::new()),
+            #[cfg(all(enable_process, enable_vfs))]
+            fs: SpinLock::new(ProcessFs {
+                cwd: fs_cwd,
+                root: fs_root,
+            }),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable by any
         // other thread, so this `&mut Process` aliases no live reference.
@@ -293,6 +311,8 @@ impl Process {
         let child_as = Arc::new(AddressSpace::new()?);
         #[cfg(paging)]
         AddressSpace::duplicate_from(&child_as, &parent.address_space)?;
+        #[cfg(all(enable_process, enable_vfs))]
+        let (fs_cwd, fs_root) = default_process_fs();
         let arc = Arc::new(Self {
             pid,
             topology: SpinLock::new(ProcessTopology {
@@ -304,6 +324,11 @@ impl Process {
             address_space: child_as,
             #[cfg(enable_vfs)]
             fd_manager: SpinLock::new(parent.fd_manager.irqsave_lock().clone()),
+            #[cfg(all(enable_process, enable_vfs))]
+            fs: SpinLock::new(ProcessFs {
+                cwd: fs_cwd,
+                root: fs_root,
+            }),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable.
         let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
@@ -410,6 +435,34 @@ impl Process {
         // duration of this swap.
         let this = unsafe { (self as *const Process).cast_mut().as_mut().unwrap() };
         core::mem::replace(&mut this.address_space, new)
+    }
+
+    /// This process's cwd anchor for relative-path resolution. Only present
+    /// when VFS and process support are enabled.
+    #[cfg(all(enable_process, enable_vfs))]
+    pub fn cwd(&self) -> Arc<Dcache> {
+        self.fs.irqsave_lock().cwd.clone()
+    }
+
+    /// This process's root anchor for absolute-path resolution
+    /// (chroot-equivalent). Only present when VFS and process support are enabled.
+    #[cfg(all(enable_process, enable_vfs))]
+    pub fn root(&self) -> Arc<Dcache> {
+        self.fs.irqsave_lock().root.clone()
+    }
+
+    /// Update this process's cwd anchor. Only present when VFS and process
+    /// support are enabled.
+    #[cfg(all(enable_process, enable_vfs))]
+    pub fn set_cwd(&self, dir: Arc<Dcache>) {
+        self.fs.irqsave_lock().cwd = dir;
+    }
+
+    /// Update this process's root anchor. Only present when VFS and process
+    /// support are enabled.
+    #[cfg(all(enable_process, enable_vfs))]
+    pub fn set_root(&self, dir: Arc<Dcache>) {
+        self.fs.irqsave_lock().root = dir;
     }
 
     /// Add a thread to this process's thread list.

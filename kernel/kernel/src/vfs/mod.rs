@@ -15,7 +15,6 @@
 use crate::{
     error::Error,
     vfs::{
-        dcache::Dcache,
         fs::FileSystem,
         inode_mode::{InodeFileType, InodeMode},
         mount::get_mount_manager,
@@ -49,7 +48,10 @@ pub mod syscalls;
 mod tmpfs;
 mod utils;
 use alloc::string::String;
+pub(crate) use dcache::Dcache;
 pub use file::{AccessMode, File, FileOps};
+#[cfg(enable_process)]
+pub(crate) use path::default_process_fs;
 pub use path::open_path;
 #[cfg(enable_net)]
 pub use sockfs::{alloc_sock_fd, free_sock_fd, get_sock_by_fd, sock_attach_to_fd};
@@ -80,7 +82,7 @@ fn ensure_mount_directory(parent: &alloc::sync::Arc<Dcache>, name: &str) -> Resu
 pub fn vfs_init() -> Result<(), Error> {
     debug!("Initializing VFS...");
     root::init()?;
-    let cwd = path::get_working_dir();
+    let cwd = root::get_root_dir().clone();
 
     // /dev is a temporary filesystem
     let dev_name = String::from("dev");
@@ -90,7 +92,7 @@ pub fn vfs_init() -> Result<(), Error> {
     let devfs_mount_point = Dcache::new(devfs.root_inode(), dev_name, cwd.get_weak_ref());
     devfs_mount_point.mount(devfs)?;
     debug!("Mounted devfs at '/dev'");
-    devfs::init()?;
+    devfs::init(devfs_mount_point.clone())?;
 
     #[cfg(not(enable_process))]
     fd_manager::SHARED_FDS.try_call_once(|| -> Result<_, Error> {
