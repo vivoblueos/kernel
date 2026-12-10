@@ -33,10 +33,12 @@ def reload_kconfig(kconfig_path, autoconf_path, app_conf_path):
     kconf.write_config(autoconf_path)
 
 
-def gen_ninja_workspace(ninja_dir, board, build_type, defconfig_files):
+def gen_ninja_workspace(ninja_dir, board, build_type, defconfig_files,
+                        syscall_mode):
     gn_cmd = ['gn', 'gen', ninja_dir]
     gn_cmd += [
-        f'--args=board=\"{board}\" defconfig_files=\"{defconfig_files}\" build_type=\"{build_type}\"'
+        f'--args=board=\"{board}\" defconfig_files=\"{defconfig_files}\" '
+        f'build_type=\"{build_type}\" syscall_mode=\"{syscall_mode}\"'
     ]
     subprocess.run(gn_cmd, check=True)
 
@@ -51,6 +53,7 @@ if __name__ == "__main__":
     parser.add_argument("--defconfig_files", help="defconfig files")
     parser.add_argument("--board", help="target board")
     parser.add_argument("--build_type", help="build type")
+    parser.add_argument("--syscall_mode", help="syscall mode")
     parser.add_argument("--ninja_dir", help="ninja build directory")
     parser.add_argument("--output_dir", help="output dir path")
     parser.add_argument("target_name", help="ninja target name")
@@ -58,7 +61,7 @@ if __name__ == "__main__":
 
     try:
         gen_ninja_workspace(args.ninja_dir, args.board, args.build_type,
-                            args.defconfig_files)
+                            args.defconfig_files, args.syscall_mode)
         build_with_ninja(args.ninja_dir, args.target_name)
         target_name = args.target_name[:-len("_pass")]
         bin_file = args.ninja_dir + '/bin/' + args.target_name + '.bin'

@@ -321,6 +321,19 @@ impl InodeOps for Ext4Inode {
             .map_err(Into::into)
     }
 
+    fn readlink(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        if self.type_() != InodeFileType::SymLink {
+            return Err(code::EINVAL);
+        }
+        // `read_inode` returns the stored target path for a symlink inode,
+        // covering both inline ("fast") and block-backed targets.
+        self.filesystem()?
+            .core
+            .lock()
+            .read_inode(self.number, 0, buf)
+            .map_err(Into::into)
+    }
+
     fn write_at(&self, offset: usize, buf: &[u8], _nonblock: bool) -> Result<usize, Error> {
         if self.type_() != InodeFileType::Regular {
             return Err(code::EISDIR);
