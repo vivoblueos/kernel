@@ -112,23 +112,25 @@ impl EventFlags {
         let mut need_schedule = false;
         for val in w.iter() {
             let thread = &val.thread;
-            let event_mask = thread.event_flags_mask();
-            let event_mode = thread.event_flags_mode();
+            let mut waiter = thread.lock();
+            let event_mask = waiter.event_flags_mask();
+            let event_mode = waiter.event_flags_mode();
             let mut need_wake = false;
             if event_mode.contains(EventFlagsMode::ANY)
                 && (event_mask & flags != 0 || event_mask == 0)
             {
                 // set event_flags_mask as received event.
-                thread.lock().set_event_flags_mask(event_mask & flags);
+                waiter.set_event_flags_mask(event_mask & flags);
                 need_wake = true;
             } else if event_mode.contains(EventFlagsMode::ALL) && event_mask & flags == event_mask {
                 need_wake = true;
             }
 
             if need_wake {
-                if !thread.event_flags_mode().contains(EventFlagsMode::NO_CLEAR) {
-                    clear_flags |= thread.event_flags_mask();
+                if !event_mode.contains(EventFlagsMode::NO_CLEAR) {
+                    clear_flags |= waiter.event_flags_mask();
                 }
+                drop(waiter);
                 need_schedule = true;
                 scheduler::wake_suspended_thread_with(thread, w.irq_guard());
             }
