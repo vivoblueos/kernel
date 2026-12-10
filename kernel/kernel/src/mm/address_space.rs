@@ -15,6 +15,8 @@
 extern crate alloc;
 
 #[cfg(paging)]
+mod anonymous;
+#[cfg(paging)]
 mod user_stack;
 #[cfg(paging)]
 pub use user_stack::UserStackLayout;
@@ -32,7 +34,7 @@ use crate::{
         paging::{
             first_fit::FirstFitFrameAllocator, mapper::PageMapper, FrameAllocator, PageFormat,
         },
-        MemAttribute, PhysicalAddress, VirtualAddress,
+        MemAttribute, PhysicalAddress, VirtualAddress, MAX_USERSPACE_VADDR,
     },
 };
 use crate::{error, mm::MemFlags, sync::SpinLock};
@@ -52,6 +54,8 @@ pub struct Vma {
     start: usize,
     end: usize,
     flags: MemFlags,
+    #[cfg(paging)]
+    anonymous: bool,
 }
 
 impl Vma {
@@ -61,7 +65,13 @@ impl Vma {
         if start >= end {
             return Err(error::code::EINVAL);
         }
-        Ok(Self { start, end, flags })
+        Ok(Self {
+            start,
+            end,
+            flags,
+            #[cfg(paging)]
+            anonymous: false,
+        })
     }
 
     pub fn start(&self) -> usize {
@@ -120,6 +130,8 @@ struct AddressSpaceState<F: FrameAllocator> {
     vmas: BTreeMap<usize, Vma>,
     mapper: PageMapper<F>,
     user_stack: Option<UserStackLayout>,
+    stack_pages: Vec<usize>,
+    anonymous_pages: Vec<usize>,
 }
 
 #[cfg(not(paging))]
@@ -141,9 +153,8 @@ type State = AddressSpaceState;
 
 /// A process's independent virtual address space.
 ///
-/// Paging spaces own inactive page tables and any initialized user-stack backing.
-/// Destruction releases backing before the tables. Hardware activation and TLB
-/// lifetime management must be integrated before installing the root on a CPU.
+/// A paging space owns its page tables, initial user stack and resident anonymous
+/// pages. The scheduler switches away from its root before the last owner drops.
 #[must_use = "dropping an address space releases its inactive mappings and tables"]
 pub struct AddressSpace {
     state: SpinLock<State>,
@@ -188,17 +199,17 @@ impl AddressSpace {
         self.state.irqsave_lock().mapper.root_address()
     }
 
-    /// Allocate a fixed-size initial user stack at the user address limit.
+    /// Reserve a fixed-size initial user stack at the user address limit.
     ///
     /// The usable size must be a nonzero page multiple. One additional lower
-    /// guard page is reserved but remains unmapped. Stack pages are zeroed,
-    /// user-readable/writable and non-executable. The table must remain inactive;
+    /// guard page is reserved and remains unmapped. Stack pages are allocated
+    /// and zeroed on first access, with user read/write and no execute permission.
+    /// The table must remain inactive;
     /// this does not set a CPU stack pointer or write a process startup frame.
     ///
     /// # Errors
     /// - [`error::code::EINVAL`] — invalid size or insufficient address range.
     /// - [`error::code::EEXIST`] — a stack exists or either reservation overlaps.
-    /// - [`error::code::ENOMEM`] — backing or page-table frame allocation failed.
     #[cfg(paging)]
     pub fn init_user_stack(&self, size: usize) -> Result<UserStackLayout, error::Error> {
         let top = self.user_end();
@@ -330,7 +341,7 @@ impl AddressSpace {
     pub fn user_end(&self) -> usize {
         #[cfg(paging)]
         {
-            1usize << PageEntry::VIRT_ADDR_BITS
+            MAX_USERSPACE_VADDR + 1
         }
         #[cfg(not(paging))]
         {
@@ -551,6 +562,37 @@ impl AddressSpace {
                     return Err(error::code::EEXIST);
                 }
                 state.vmas.insert(start, *vma);
+                if vma.anonymous {
+                    state.copy_anonymous_pages(&parent_state, *vma)?;
+                    continue;
+                }
+                if parent_stack.is_some_and(|stack| start == stack.bottom() && end == stack.top()) {
+                    for &addr in parent_state.stack_pages.iter() {
+                        if addr < start || addr >= end {
+                            continue;
+                        }
+                        state
+                            .stack_pages
+                            .try_reserve(1)
+                            .map_err(|_| error::code::ENOMEM)?;
+                        // The parent is locked and the child's table is inactive.
+                        unsafe {
+                            state.mapper.duplicate_owned_range(
+                                parent_mapper,
+                                VirtualAddress::new(addr),
+                                PageEntry::PAGE_SIZE,
+                                MemAttribute {
+                                    flags: vma.flags(),
+                                    memory_type: MemType::Normal(CachePolicy::WriteBack),
+                                },
+                                || {},
+                            )
+                        }
+                        .map_err(|_| error::code::ENOMEM)?;
+                        state.stack_pages.push(addr);
+                    }
+                    continue;
+                }
                 if vma.flags().is_empty() {
                     continue;
                 }
