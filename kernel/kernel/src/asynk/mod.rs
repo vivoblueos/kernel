@@ -66,7 +66,8 @@ impl Tasklet {
     }
 }
 
-type AsyncWorkQueue = ArcBufferingQueue<Tasklet, TaskletNode, 2>;
+const READY_QUEUES: usize = 2;
+type AsyncWorkQueue = ArcBufferingQueue<Tasklet, TaskletNode, READY_QUEUES>;
 const TASKLET_IDLE: usize = 0;
 const TASKLET_QUEUED: usize = 1;
 const TASKLET_POLLING: usize = 2;
@@ -228,10 +229,11 @@ fn finish_pending_poll(task: Arc<Tasklet>) {
 
 fn poll_inner() {
     loop {
-        let Some(task) = ({
-            let mut w = ASYNC_WORK_QUEUE.advance_active_queue();
-            w.pop_front()
-        }) else {
+        // Several wakes can land in one queue before we poll. Check every
+        // queue before sleeping, including the one from the previous turn.
+        let Some(task) =
+            (0..READY_QUEUES).find_map(|_| ASYNC_WORK_QUEUE.advance_active_queue().pop_front())
+        else {
             break;
         };
 
