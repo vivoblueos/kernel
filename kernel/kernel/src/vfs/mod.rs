@@ -49,6 +49,8 @@ pub mod syscalls;
 mod tmpfs;
 mod utils;
 use alloc::string::String;
+#[cfg(paging)]
+pub(crate) use file::MappedFile;
 pub use file::{AccessMode, File, FileOps};
 pub use path::open_path;
 #[cfg(enable_net)]
