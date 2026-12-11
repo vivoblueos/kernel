@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Demand-zero user data pages.
+//! Private anonymous and file mappings, heap growth, and user fault dispatch.
 
-use super::{AddressSpace, AddressSpaceState, PageEntry, Vma};
+use super::{AddressSpace, AddressSpaceState, Backing, PageEntry, Vma};
 use crate::{
     arch::mmu::flush_tlb_all_inner_shareable,
     error,
@@ -26,80 +26,86 @@ use crate::{
 };
 use alloc::vec::Vec;
 
+pub(crate) enum Placement {
+    Hint(Option<usize>),
+    Fixed { start: usize, replace: bool },
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum FaultAction {
+    Resolved,
+    #[cfg(enable_vfs)]
+    ReadFile(super::file_mapping::FilePage),
+}
+
 impl AddressSpace {
-    /// Reserve page-aligned private user data. Backing is allocated on first access
-    /// and remains owned by the address space until destruction.
+    /// Reserve anonymous user pages at the requested address.
     pub fn reserve_anonymous(
         &self,
         start: usize,
         end: usize,
         flags: MemFlags,
     ) -> Result<Vma, error::Error> {
-        let allowed = MemFlags::USER | MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE;
-        if !start.is_multiple_of(PageEntry::PAGE_SIZE)
-            || !end.is_multiple_of(PageEntry::PAGE_SIZE)
-            || !flags.contains(MemFlags::USER)
-            || flags.bits() & !allowed.bits() != 0
-            || flags.contains(MemFlags::WRITE | MemFlags::EXECUTE)
-        {
-            return Err(error::code::EINVAL);
-        }
-        let mut vma = Vma::new(start, end, flags)?;
-        vma.anonymous = true;
-        self.insert(vma)?;
-        Ok(vma)
+        let len = end.checked_sub(start).ok_or(error::code::EINVAL)?;
+        self.map_private(
+            Placement::Fixed {
+                start,
+                replace: false,
+            },
+            len,
+            flags,
+            Backing::Anonymous,
+        )
     }
 
-    /// Atomically reserve a private anonymous mapping near the top of the user
-    /// address space, leaving the low image and heap area available.
-    pub fn reserve_anonymous_auto(
+    pub(crate) fn map_private(
         &self,
+        placement: Placement,
         len: usize,
         flags: MemFlags,
-    ) -> Result<usize, error::Error> {
-        validate_anonymous_flags(flags)?;
+        backing: Backing,
+    ) -> Result<Vma, error::Error> {
+        validate_private_flags(flags)?;
         let page = PageEntry::PAGE_SIZE;
         if len == 0 || !len.is_multiple_of(page) {
             return Err(error::code::EINVAL);
         }
-        let mut state = self.state.irqsave_lock();
-        let start = state
-            .find_free_range_high(self.mmap_min, self.user_end(), len, page)
-            .ok_or(error::code::ENOMEM)?;
-        let end = start.checked_add(len).ok_or(error::code::ENOMEM)?;
-        self.validate_range(start, end)?;
-        let mut vma = Vma::new(start, end, flags)?;
-        vma.anonymous = true;
-        state.vmas.insert(start, vma);
-        Ok(start)
-    }
-
-    /// Reserve an exact anonymous range, optionally replacing anonymous VMAs.
-    /// The check, unmap and insertion run under one address-space lock.
-    pub fn reserve_anonymous_fixed(
-        &self,
-        start: usize,
-        len: usize,
-        flags: MemFlags,
-        replace: bool,
-    ) -> Result<(), error::Error> {
-        validate_anonymous_flags(flags)?;
-        let page = PageEntry::PAGE_SIZE;
-        if len == 0 || !start.is_multiple_of(page) || !len.is_multiple_of(page) {
+        #[cfg(enable_vfs)]
+        if let Backing::File { offset, .. } = &backing
+            && (!offset.is_multiple_of(page) || offset.checked_add(len).is_none())
+        {
             return Err(error::code::EINVAL);
         }
-        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
-        self.validate_range(start, end)?;
         let mut state = self.state.irqsave_lock();
-        if replace {
-            state.unmap_anonymous(start, len)?;
-        } else if AddressSpace::overlaps(&state.vmas, start, end) {
-            return Err(error::code::EEXIST);
-        }
-        let mut vma = Vma::new(start, end, flags)?;
-        vma.anonymous = true;
-        state.vmas.insert(start, vma);
-        Ok(())
+        let start = match placement {
+            Placement::Fixed { start, replace } => {
+                let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
+                self.validate_range(start, end)?;
+                if !start.is_multiple_of(page) {
+                    return Err(error::code::EINVAL);
+                }
+                if replace {
+                    state.unmap_private(start, len)?;
+                } else if Self::overlaps(&state.vmas, start, end) {
+                    return Err(error::code::EEXIST);
+                }
+                start
+            }
+            Placement::Hint(hint) => hint
+                .filter(|&start| {
+                    start >= self.mmap_min
+                        && start.is_multiple_of(page)
+                        && start.checked_add(len).is_some_and(|end| {
+                            end <= self.user_end() && !Self::overlaps(&state.vmas, start, end)
+                        })
+                })
+                .or_else(|| state.find_free_range_high(self.mmap_min, self.user_end(), len, page))
+                .ok_or(error::code::ENOMEM)?,
+        };
+        let mut vma = Vma::new(start, start + len, flags)?;
+        vma.backing = backing;
+        state.vmas.insert(start, vma.clone());
+        Ok(vma)
     }
 
     /// Initialize the process break at the first page after the loaded image.
@@ -123,31 +129,30 @@ impl AddressSpace {
         self.state.irqsave_lock().set_brk(requested)
     }
 
-    /// Unmap a page-aligned interval occupied only by anonymous mappings.
+    /// Unmap a page-aligned interval occupied only by private mmap mappings.
     /// Holes are ignored. Loaded image and managed stack mappings are protected.
-    pub fn unmap_anonymous(&self, start: usize, len: usize) -> Result<(), error::Error> {
-        self.state.irqsave_lock().unmap_anonymous(start, len)
-    }
-
-    /// Eagerly back an anonymous mapping and copy an initial byte image into it.
-    /// Used for private file mappings until a shared page cache is available.
-    pub fn populate_anonymous(
-        &self,
-        start: usize,
-        len: usize,
-        data: &[u8],
-    ) -> Result<(), error::Error> {
-        self.state
-            .irqsave_lock()
-            .populate_anonymous(start, len, data)
+    pub fn unmap_private(&self, start: usize, len: usize) -> Result<(), error::Error> {
+        self.state.irqsave_lock().unmap_private(start, len)
     }
 
     pub(crate) fn resolve_page_fault(&self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
-        self.state.irqsave_lock().resolve_page_fault(fault)
+        let mut state = self.state.irqsave_lock();
+        #[cfg(enable_vfs)]
+        while let FaultAction::ReadFile(page) = state.resolve_page_fault(fault)? {
+            let allocator = *state.mapper.allocator();
+            drop(state);
+            if page.populate(self, allocator)? {
+                return Ok(());
+            }
+            state = self.state.irqsave_lock();
+        }
+        #[cfg(not(enable_vfs))]
+        state.resolve_page_fault(fault)?;
+        Ok(())
     }
 }
 
-fn validate_anonymous_flags(flags: MemFlags) -> Result<(), error::Error> {
+fn validate_private_flags(flags: MemFlags) -> Result<(), error::Error> {
     let allowed = MemFlags::USER | MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE;
     if !flags.contains(MemFlags::USER)
         || flags.bits() & !allowed.bits() != 0
@@ -158,7 +163,7 @@ fn validate_anonymous_flags(flags: MemFlags) -> Result<(), error::Error> {
     Ok(())
 }
 
-fn attributes(flags: MemFlags) -> MemAttribute {
+pub(super) fn attributes(flags: MemFlags) -> MemAttribute {
     MemAttribute {
         flags,
         memory_type: MemType::Normal(CachePolicy::WriteBack),
@@ -188,58 +193,6 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         Ok(true)
     }
 
-    fn populate_anonymous(
-        &mut self,
-        start: usize,
-        len: usize,
-        data: &[u8],
-    ) -> Result<(), error::Error> {
-        let page = PageEntry::PAGE_SIZE;
-        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
-        if len == 0 || !start.is_multiple_of(page) || !len.is_multiple_of(page) || data.len() > len
-        {
-            return Err(error::code::EINVAL);
-        }
-        let vma = self
-            .vmas
-            .range(..=start)
-            .next_back()
-            .map(|(_, vma)| *vma)
-            .filter(|vma| vma.anonymous && vma.start() <= start && vma.end() >= end)
-            .ok_or(error::code::EINVAL)?;
-        let count = len / page;
-        self.anonymous_pages
-            .try_reserve(count)
-            .map_err(|_| error::code::ENOMEM)?;
-        for addr in (start..end).step_by(page) {
-            if self.mapper.translate(addr).is_none() {
-                unsafe {
-                    self.mapper.map_owned_range(
-                        VirtualAddress::new(addr),
-                        page,
-                        attributes(vma.flags()),
-                        FrameInit::Zeroed,
-                        flush_tlb_all_inner_shareable,
-                    )
-                }
-                .map_err(|_| error::code::ENOMEM)?;
-                self.anonymous_pages.push(addr);
-            }
-        }
-        let mut copied = 0;
-        while copied < data.len() {
-            let va = start + copied;
-            let chunk = (page - va % page).min(data.len() - copied);
-            let physical = self.mapper.translate(va).expect("populated anonymous page");
-            let destination = crate::mm::kernel_phys_to_virt(physical).into_raw() as *mut u8;
-            unsafe {
-                core::ptr::copy_nonoverlapping(data.as_ptr().add(copied), destination, chunk)
-            };
-            copied += chunk;
-        }
-        Ok(())
-    }
-
     fn set_brk(&mut self, requested: usize) -> usize {
         let old = self.heap_break;
         if requested == 0 || self.heap_start == 0 || requested == old {
@@ -265,7 +218,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 return old;
             }
             if let Some(vma) = self.vmas.get(&self.heap_start) {
-                if !vma.anonymous || vma.end() != old_end {
+                if vma.backing != Backing::Anonymous || vma.end() != old_end {
                     return old;
                 }
                 if self
@@ -285,7 +238,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 ) else {
                     return old;
                 };
-                vma.anonymous = true;
+                vma.backing = Backing::Anonymous;
                 self.vmas.insert(self.heap_start, vma);
             }
         } else if new_end < old_end {
@@ -298,8 +251,8 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 }
             }
             let mut index = 0;
-            while index < self.anonymous_pages.len() {
-                let addr = self.anonymous_pages[index];
+            while index < self.private_pages.len() {
+                let addr = self.private_pages[index];
                 if addr >= new_end && addr < old_end {
                     unsafe {
                         self.mapper.release_owned_range(
@@ -308,7 +261,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                             flush_tlb_all_inner_shareable,
                         )
                     };
-                    self.anonymous_pages.remove(index);
+                    self.private_pages.remove(index);
                     self.cow_pages.retain(|&cow| cow != addr);
                 } else {
                     index += 1;
@@ -325,7 +278,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         requested
     }
 
-    fn unmap_anonymous(&mut self, start: usize, len: usize) -> Result<(), error::Error> {
+    fn unmap_private(&mut self, start: usize, len: usize) -> Result<(), error::Error> {
         let page = PageEntry::PAGE_SIZE;
         if len == 0 || !start.is_multiple_of(page) {
             return Err(error::code::EINVAL);
@@ -357,17 +310,18 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         overlaps.extend(
             self.vmas
                 .range(..end)
-                .filter_map(|(&vstart, &vma)| (vma.end() > start).then_some((vstart, vma))),
+                .filter(|(_, vma)| vma.end() > start)
+                .map(|(&vstart, vma)| (vstart, vma.clone())),
         );
         if overlaps
             .iter()
-            .any(|(vstart, vma)| !vma.anonymous || self.manages_vma(*vstart))
+            .any(|(_, vma)| vma.backing == Backing::Reserved)
         {
             return Err(error::code::EINVAL);
         }
         let mut index = 0;
-        while index < self.anonymous_pages.len() {
-            let addr = self.anonymous_pages[index];
+        while index < self.private_pages.len() {
+            let addr = self.private_pages[index];
             if addr >= start && addr < end {
                 unsafe {
                     self.mapper.release_owned_range(
@@ -376,7 +330,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                         flush_tlb_all_inner_shareable,
                     )
                 };
-                self.anonymous_pages.remove(index);
+                self.private_pages.remove(index);
                 self.cow_pages.retain(|&cow| cow != addr);
             } else {
                 index += 1;
@@ -385,20 +339,24 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         for (vstart, vma) in overlaps {
             self.vmas.remove(&vstart);
             if vma.start() < start {
-                let mut left = vma;
+                let mut left = vma.clone();
                 left.set_end(start)?;
                 self.vmas.insert(left.start(), left);
             }
             if vma.end() > end {
-                let mut right = Vma::new(end, vma.end(), vma.flags())?;
-                right.anonymous = true;
+                let mut right = vma;
+                #[cfg(enable_vfs)]
+                if let Backing::File { offset, .. } = &mut right.backing {
+                    *offset += end - vstart;
+                }
+                right.set_start(end)?;
                 self.vmas.insert(end, right);
             }
         }
         Ok(())
     }
 
-    fn resolve_page_fault(&mut self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
+    fn resolve_page_fault(&mut self, fault: &PageFaultInfo) -> Result<FaultAction, UserFaultError> {
         let addr = fault
             .fault_address
             .ok_or(UserFaultError::Unsupported)?
@@ -410,7 +368,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .vmas
             .range(..=addr)
             .next_back()
-            .map(|(_, vma)| *vma)
+            .map(|(_, vma)| vma.clone())
             .filter(|vma| vma.contains(addr))
             .ok_or(UserFaultError::Unmapped)?;
         let access = match fault.access {
@@ -428,7 +386,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                     .make_page_private(base, vma.flags())
                     .map_err(|_| UserFaultError::OutOfMemory)?
             {
-                return Ok(());
+                return Ok(FaultAction::Resolved);
             }
             return Err(UserFaultError::AccessDenied);
         }
@@ -445,7 +403,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .is_some_and(|layout| layout.bottom() <= addr && addr < layout.top());
         if is_stack {
             if self.mapper.translate(base).is_some() {
-                return Ok(());
+                return Ok(FaultAction::Resolved);
             }
             self.stack_pages
                 .try_reserve(1)
@@ -461,17 +419,19 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             }
             .map_err(|_| UserFaultError::OutOfMemory)?;
             self.stack_pages.push(base);
-            return Ok(());
+            return Ok(FaultAction::Resolved);
         }
-        if !vma.anonymous {
+        if vma.backing == Backing::Reserved {
             return Err(UserFaultError::Unsupported);
         }
-        // Another CPU may have published this page while we waited for the lock.
-        // Anonymous data pages retain the VMA's permissions for their lifetime.
         if self.mapper.translate(base).is_some() {
-            return Ok(());
+            return Ok(FaultAction::Resolved);
         }
-        self.anonymous_pages
+        #[cfg(enable_vfs)]
+        if let Some(page) = super::file_mapping::FilePage::at(&vma, base) {
+            return Ok(FaultAction::ReadFile(page));
+        }
+        self.private_pages
             .try_reserve(1)
             .map_err(|_| UserFaultError::OutOfMemory)?;
         // The VMA owns the whole page. Initialization precedes publication of
@@ -486,21 +446,21 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             )
         }
         .map_err(|_| UserFaultError::OutOfMemory)?;
-        self.anonymous_pages.push(base);
-        Ok(())
+        self.private_pages.push(base);
+        Ok(FaultAction::Resolved)
     }
 
-    pub(super) fn copy_anonymous_pages(
+    pub(super) fn copy_private_pages(
         &mut self,
         parent: &mut Self,
         vma: Vma,
     ) -> Result<(), error::Error> {
         for &addr in parent
-            .anonymous_pages
+            .private_pages
             .iter()
             .filter(|&&addr| vma.contains(addr))
         {
-            self.anonymous_pages
+            self.private_pages
                 .try_reserve(1)
                 .map_err(|_| error::code::ENOMEM)?;
             let writable = vma.flags().contains(MemFlags::WRITE);
@@ -540,7 +500,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 )
             }
             .map_err(|_| error::code::ENOMEM)?;
-            self.anonymous_pages.push(addr);
+            self.private_pages.push(addr);
         }
         Ok(())
     }
@@ -595,7 +555,7 @@ mod tests {
         parent.release_image(start, 2 * p);
         parent.write_image(end - 1, &[0xa5]).unwrap();
         parent.resolve_page_fault(&last).unwrap();
-        assert_eq!(parent.state.irqsave_lock().anonymous_pages.len(), 1);
+        assert_eq!(parent.state.irqsave_lock().private_pages.len(), 1);
 
         // The ordinary reservation carries no backing and is not part of this fork.
         parent.remove(2 * p).unwrap();
@@ -607,7 +567,7 @@ mod tests {
         child.write_image(end - 1, &[1]).unwrap();
         parent.read_image(end - 1, &mut byte).unwrap();
         assert_eq!(byte, [0xa5]);
-        assert_eq!(child.state.irqsave_lock().anonymous_pages.len(), 1);
+        assert_eq!(child.state.irqsave_lock().private_pages.len(), 1);
         child
             .resolve_page_fault(&translation(start, FaultAccess::Read))
             .unwrap();
@@ -640,7 +600,7 @@ mod tests {
         start.wait();
         done.wait();
         let state = space.state.irqsave_lock();
-        assert_eq!(state.anonymous_pages.as_slice(), &[base]);
+        assert_eq!(state.private_pages.as_slice(), &[base]);
         assert!(state.mapper.translate(base).is_some());
     }
 
@@ -652,14 +612,14 @@ mod tests {
         let mut state = AddressSpaceState::new(allocator).unwrap();
         let p = PageEntry::PAGE_SIZE;
         let mut vma = Vma::new(p, 2 * p, MemFlags::USER | MemFlags::READ).unwrap();
-        vma.anonymous = true;
+        vma.backing = Backing::Anonymous;
         state.vmas.insert(p, vma);
         let free = allocator.frame_stats().unwrap().free;
         assert_eq!(
             state.resolve_page_fault(&translation(p, FaultAccess::Read)),
             Err(UserFaultError::OutOfMemory)
         );
-        assert!(state.anonymous_pages.is_empty());
+        assert!(state.private_pages.is_empty());
         assert!(state.mapper.translate(p).is_none());
         assert_eq!(allocator.frame_stats().unwrap().free, free);
     }

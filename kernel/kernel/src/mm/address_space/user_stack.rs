@@ -14,7 +14,7 @@
 
 //! Initial user-stack backing and layout for inactive address spaces.
 
-use super::{AddressSpace, AddressSpaceState, PageEntry, Vma};
+use super::{AddressSpace, AddressSpaceState, Backing, PageEntry, Vma};
 use crate::{
     error,
     mm::{
@@ -191,7 +191,9 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     }
 
     pub(super) fn manages_vma(&self, start: usize) -> bool {
-        self.vmas.get(&start).is_some_and(|vma| vma.anonymous)
+        self.vmas
+            .get(&start)
+            .is_some_and(|vma| vma.backing != Backing::Reserved)
             || self
                 .user_stack
                 .is_some_and(|layout| start == layout.guard_start() || start == layout.bottom())
@@ -206,7 +208,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             mapper,
             user_stack: None,
             stack_pages: alloc::vec::Vec::new(),
-            anonymous_pages: alloc::vec::Vec::new(),
+            private_pages: alloc::vec::Vec::new(),
             cow_pages: alloc::vec::Vec::new(),
             fork_shared_pages: alloc::vec::Vec::new(),
             heap_start: 0,
@@ -340,7 +342,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         if !self
             .vmas
             .get(&start)
-            .is_some_and(|vma| !vma.anonymous && vma.len() == len)
+            .is_some_and(|vma| vma.backing == Backing::Reserved && vma.len() == len)
         {
             return;
         }
@@ -378,7 +380,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .vmas
             .range(..=start)
             .next_back()
-            .is_some_and(|(_, vma)| !vma.anonymous && end <= vma.end());
+            .is_some_and(|(_, vma)| vma.backing == Backing::Reserved && end <= vma.end());
         if !in_image {
             return Err(error::code::EINVAL);
         }
@@ -478,7 +480,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .vmas
             .range(..=destination)
             .next_back()
-            .map(|(_, vma)| *vma)
+            .map(|(_, vma)| vma)
             .filter(|vma| vma.contains(destination) && vma.end() >= end)
             .ok_or(error::code::EIO)?;
         if !vma
@@ -504,7 +506,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .vmas
             .range(..=source)
             .next_back()
-            .map(|(_, vma)| *vma)
+            .map(|(_, vma)| vma)
             .filter(|vma| vma.contains(source) && vma.end() >= end)
             .ok_or(error::code::EIO)?;
         if !vma.flags().contains(MemFlags::READ | MemFlags::USER) {
@@ -521,7 +523,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
 impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
     fn drop(&mut self) {
-        for addr in self.anonymous_pages.drain(..) {
+        for addr in self.private_pages.drain(..) {
             // All threads have switched away before the last owner can drop.
             unsafe {
                 self.mapper.release_owned_range(
@@ -630,7 +632,7 @@ mod tests {
             let allocator = fixture.frame_allocator();
             let mut state = AddressSpaceState::new(allocator).unwrap();
             let original = Vma::new(0x1000, 0x2000, MemFlags::READ).unwrap();
-            state.vmas.insert(original.start(), original);
+            state.vmas.insert(original.start(), original.clone());
             let held = allocator.alloc_owned_frames(15 - budget).unwrap();
             let before = allocator.frame_stats().unwrap();
             state.init_user_stack(TOP, 2 * P).unwrap();

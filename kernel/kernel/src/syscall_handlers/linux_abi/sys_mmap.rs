@@ -27,26 +27,6 @@ const MAP_POPULATE: usize = 0x8000;
 const MAP_STACK: usize = 0x20000;
 const MAP_FIXED_NOREPLACE: usize = 0x100000;
 
-fn finish_mapping(
-    aspace: &crate::mm::address_space::AddressSpace,
-    start: usize,
-    len: usize,
-    data: Option<&[u8]>,
-    populate: bool,
-) -> isize {
-    if (data.is_some() || populate)
-        && aspace
-            .populate_anonymous(start, len, data.unwrap_or(&[]))
-            .is_err()
-    {
-        if let Err(error) = aspace.unmap_anonymous(start, len) {
-            log::warn!("mmap rollback failed for {start:#x}+{len:#x}: {error:?}");
-        }
-        return -(libc::ENOMEM as isize);
-    }
-    start as isize
-}
-
 #[inline]
 pub fn do_mmap(
     addr: usize,
@@ -56,7 +36,11 @@ pub fn do_mmap(
     fd: i32,
     offset: isize,
 ) -> isize {
-    use crate::mm::{address_space::MMAP_MIN_DEFAULT, MemFlags};
+    use crate::mm::{
+        address_space::{Backing, Placement, MMAP_MIN_DEFAULT},
+        page_fault::{FaultAccess, PageFaultInfo, PageFaultKind},
+        MemFlags, VirtualAddress,
+    };
 
     let Some(process) = crate::process::current_process() else {
         return -(libc::EPERM as isize);
@@ -107,40 +91,24 @@ pub fn do_mmap(
         mem_flags |= MemFlags::EXECUTE;
     }
     let aspace = process.address_space();
-    let file_data: Option<alloc::vec::Vec<u8>> = if anonymous {
-        None
+    let backing = if anonymous {
+        Backing::Anonymous
     } else {
         #[cfg(enable_vfs)]
         {
-            let file_ops = process.fd_manager().irqsave_lock().get_file_ops(fd);
-            let Some(file_ops) = file_ops else {
+            let Some(ops) = process.fd_manager().irqsave_lock().get_file_ops(fd) else {
                 return -(libc::EBADF as isize);
             };
-            let Some(file) = file_ops.as_ref().downcast_ref::<crate::vfs::File>() else {
+            let Some(file) = ops.downcast_ref::<crate::vfs::File>() else {
                 return -(libc::ENODEV as isize);
             };
-            let Some(file_end) = (offset as u64).checked_add(length as u64) else {
-                return -(libc::EINVAL as isize);
-            };
-            match file.file_len() {
-                Ok(file_len) if file_end <= file_len => {}
-                Ok(_) => return -(libc::EINVAL as isize),
+            match file.mapping_source() {
+                Ok(source) => Backing::File {
+                    source,
+                    offset: offset as usize,
+                },
                 Err(error) => return error.to_errno() as isize,
             }
-            let mut bytes = alloc::vec::Vec::new();
-            if bytes.try_reserve_exact(length).is_err() {
-                return -(libc::ENOMEM as isize);
-            }
-            bytes.resize(length, 0);
-            let mut read = 0;
-            while read < length {
-                match file.read_at((offset as u64) + read as u64, &mut bytes[read..]) {
-                    Ok(0) => return -(libc::EIO as isize),
-                    Ok(count) => read += count,
-                    Err(error) => return error.to_errno() as isize,
-                }
-            }
-            Some(bytes)
         }
         #[cfg(not(enable_vfs))]
         {
@@ -148,58 +116,36 @@ pub fn do_mmap(
             return -(libc::ENOSYS as isize);
         }
     };
-    let initial_data = if prot == 0 {
-        None
-    } else {
-        file_data.as_deref()
-    };
-    let populate = flags & MAP_POPULATE != 0 && prot != 0;
-    let replace = flags & MAP_FIXED != 0;
-    let fixed = replace || flags & MAP_FIXED_NOREPLACE != 0;
-    if fixed && !addr.is_multiple_of(page) {
-        return -(libc::EINVAL as isize);
-    }
-    let hinted = if addr == 0 {
-        None
-    } else {
-        Some(addr & !(page - 1))
-    };
-    if fixed {
-        let Some(start) = hinted else {
-            return -(libc::EINVAL as isize);
-        };
-        if start < aspace.mmap_min()
-            || start
-                .checked_add(mapped_len)
-                .is_none_or(|end| end > aspace.user_end())
-        {
+    let placement = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+        if addr < aspace.mmap_min() {
             return -(libc::EINVAL as isize);
         }
-        match aspace.reserve_anonymous_fixed(start, mapped_len, mem_flags, replace) {
-            Ok(()) => finish_mapping(aspace, start, mapped_len, initial_data, populate),
-            Err(error) => error.to_errno() as isize,
-        }
-    } else if let Some(start) = hinted.filter(|start| {
-        start
-            .checked_add(mapped_len)
-            .is_some_and(|end| end <= aspace.user_end())
-    }) {
-        if aspace
-            .reserve_anonymous(start, start + mapped_len, mem_flags)
-            .is_ok()
-        {
-            return finish_mapping(aspace, start, mapped_len, initial_data, populate);
-        }
-        match aspace.reserve_anonymous_auto(mapped_len, mem_flags) {
-            Ok(start) => finish_mapping(aspace, start, mapped_len, initial_data, populate),
-            Err(error) => error.to_errno() as isize,
+        Placement::Fixed {
+            start: addr,
+            replace: flags & MAP_FIXED != 0,
         }
     } else {
-        match aspace.reserve_anonymous_auto(mapped_len, mem_flags) {
-            Ok(start) => finish_mapping(aspace, start, mapped_len, initial_data, populate),
-            Err(error) => error.to_errno() as isize,
+        Placement::Hint((addr != 0).then_some(addr & !(page - 1)))
+    };
+    let vma = match aspace.map_private(placement, mapped_len, mem_flags, backing) {
+        Ok(vma) => vma,
+        Err(error) => return error.to_errno() as isize,
+    };
+    if flags & MAP_POPULATE != 0 && prot != 0 {
+        // Prefaulting is best effort. Later access retries any unpopulated page.
+        for base in (vma.start()..vma.end()).step_by(page) {
+            let fault = PageFaultInfo {
+                access: FaultAccess::Read,
+                fault_address: Some(VirtualAddress::new(base)),
+                kind: Some(PageFaultKind::Translation),
+                level: None,
+            };
+            if aspace.resolve_page_fault(&fault).is_err() {
+                break;
+            }
         }
     }
+    vma.start() as isize
 }
 
 #[inline]

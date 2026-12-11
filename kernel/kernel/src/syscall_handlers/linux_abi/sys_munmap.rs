@@ -19,7 +19,7 @@ pub fn do_munmap(addr: usize, length: usize) -> isize {
     let Some(process) = crate::process::current_process() else {
         return -(libc::EPERM as isize);
     };
-    match process.address_space().unmap_anonymous(addr, length) {
+    match process.address_space().unmap_private(addr, length) {
         Ok(()) => 0,
         Err(error) => error.to_errno() as isize,
     }
