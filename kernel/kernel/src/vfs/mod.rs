@@ -96,7 +96,7 @@ pub fn vfs_init() -> Result<(), Error> {
     fd_manager::SHARED_FDS.try_call_once(|| -> Result<_, Error> {
         let mut table = fd_manager::FdManager::new();
         table.init_stdio()?;
-        Ok(crate::sync::SpinLock::new(table))
+        Ok(crate::sync::SpinLockIrq::new(table))
     })?;
 
     #[cfg(fatfs)]

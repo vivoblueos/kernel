@@ -49,7 +49,7 @@ macro_rules! current_fd {
         let Some(table) = $crate::vfs::fd_manager::SHARED_FDS.get() else {
             return $err;
         };
-        let $guard = table.irqsave_lock();
+        let $guard = table.lock();
     };
 }
 pub(crate) use current_fd;

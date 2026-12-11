@@ -17,7 +17,8 @@ use crate::{
     boards::ClockImpl,
     config::MAX_THREAD_PRIORITY,
     scheduler, static_arc,
-    sync::{atomic_wait, atomic_wake, SpinLock},
+    support::DisableInterruptGuard,
+    sync::{atomic_wait, atomic_wake, SpinLockIrq},
     thread,
     thread::{Entry, SystemThreadStorage, ThreadKind, ThreadNode},
     time::{
@@ -36,7 +37,7 @@ use core::{
 };
 
 static_arc! {
-    HW_TIMERS(SpinLock<TimerManager>, SpinLock::new(TimerManager::new())),
+    HW_TIMERS(SpinLockIrq<TimerManager>, SpinLockIrq::new(TimerManager::new())),
 }
 #[cfg(soft_timer)]
 static mut SW_TIMER_WORKER: SoftTimerWorker = SoftTimerWorker::new();
@@ -44,11 +45,11 @@ static mut SW_TIMER_WORKER: SoftTimerWorker = SoftTimerWorker::new();
 // FIXME: The shared timer queue and expiration barrier make one hart's timer
 // interrupt depend on another hart's callback duration. Retrying on contention
 // prevents a lost local clock, but per-CPU timer queues are the better fix.
-static EXPIRE_BARRIER: SpinLock<()> = SpinLock::new(());
+static EXPIRE_BARRIER: SpinLockIrq<()> = SpinLockIrq::new(());
 
 struct SoftTimerWorker {
     waker: AtomicUsize,
-    timers: SpinLock<TimerManager>,
+    timers: SpinLockIrq<TimerManager>,
     storage: SystemThreadStorage,
     thread: MaybeUninit<ThreadNode>,
 }
@@ -57,7 +58,7 @@ impl SoftTimerWorker {
     pub const fn new() -> Self {
         Self {
             waker: AtomicUsize::new(0),
-            timers: SpinLock::new(TimerManager::new()),
+            timers: SpinLockIrq::new(TimerManager::new()),
             storage: SystemThreadStorage::new(ThreadKind::SoftTimer),
             thread: MaybeUninit::zeroed(),
         }
@@ -68,7 +69,7 @@ extern "C" fn run_soft_timer() {
     loop {
         let n = unsafe { &SW_TIMER_WORKER.waker }.load(Ordering::Relaxed);
         {
-            let mut w = unsafe { &SW_TIMER_WORKER.timers }.irqsave_lock();
+            let mut w = unsafe { &SW_TIMER_WORKER.timers }.lock();
             w.post_expire();
         }
         update_clock_interrupt();
@@ -77,10 +78,10 @@ extern "C" fn run_soft_timer() {
 }
 
 // Wake up worker to run bottom half.
-fn wake_up_soft_timer_worker(deadline: Tick) -> Option<Tick> {
+fn wake_up_soft_timer_worker(deadline: Tick, irq: &DisableInterruptGuard) -> Option<Tick> {
     let res;
     {
-        let mut w = unsafe { &SW_TIMER_WORKER.timers }.irqsave_lock();
+        let mut w = unsafe { &SW_TIMER_WORKER.timers }.lock_with(irq);
         w.expire(deadline);
         res = w.next_deadline();
     }
@@ -322,7 +323,7 @@ pub fn add_soft_timer(tm: &mut Timer) -> Option<Iou<'_>> {
     let mut iou;
     {
         let swtm = unsafe { &SW_TIMER_WORKER.timers };
-        let mut w = swtm.irqsave_lock();
+        let mut w = swtm.lock();
         AlignActive.maybe_align(tm, Tick::now(), w.timers());
         iou = w.add(tm);
     }
@@ -334,7 +335,7 @@ pub fn remove_soft_timer<'a>(iou: Iou<'_>) -> Option<Iou<'a>> {
     let res;
     {
         let swtm = unsafe { &SW_TIMER_WORKER.timers };
-        let mut w = swtm.irqsave_lock();
+        let mut w = swtm.lock();
         res = w.remove(iou);
     }
     update_clock_interrupt();
@@ -344,7 +345,7 @@ pub fn remove_soft_timer<'a>(iou: Iou<'_>) -> Option<Iou<'a>> {
 pub fn add_hard_timer(tm: &mut Timer) -> Option<Iou<'_>> {
     let res;
     {
-        let mut w = HW_TIMERS.irqsave_lock();
+        let mut w = HW_TIMERS.lock();
         res = w.add(tm);
     }
     update_clock_interrupt();
@@ -354,7 +355,7 @@ pub fn add_hard_timer(tm: &mut Timer) -> Option<Iou<'_>> {
 pub fn remove_hard_timer<'a>(iou: Iou<'_>) -> Option<Iou<'a>> {
     let res;
     {
-        let mut w = HW_TIMERS.irqsave_lock();
+        let mut w = HW_TIMERS.lock();
         res = w.remove(iou);
     }
     update_clock_interrupt();
@@ -362,12 +363,12 @@ pub fn remove_hard_timer<'a>(iou: Iou<'_>) -> Option<Iou<'a>> {
 }
 
 pub fn is_active_hard_timer(iou: &Iou<'_>) -> bool {
-    let mut w = HW_TIMERS.irqsave_lock();
+    let mut w = HW_TIMERS.lock();
     w.is_active(iou)
 }
 
 pub fn is_active_soft_timer(iou: &Iou<'_>) -> bool {
-    let mut w = unsafe { &SW_TIMER_WORKER.timers }.irqsave_lock();
+    let mut w = unsafe { &SW_TIMER_WORKER.timers }.lock();
     w.is_active(iou)
 }
 
@@ -377,16 +378,16 @@ pub(crate) enum ExpireTimersResult {
     BarrierBusy,
 }
 
-pub(crate) fn expire_timers(deadline: Tick) -> ExpireTimersResult {
-    let Some(_guard) = EXPIRE_BARRIER.try_irqsave_lock() else {
+pub(crate) fn expire_timers(deadline: Tick, irq: &DisableInterruptGuard) -> ExpireTimersResult {
+    let Some(_guard) = EXPIRE_BARRIER.try_lock_with(irq) else {
         return ExpireTimersResult::BarrierBusy;
     };
 
-    let soft_deadline = wake_up_soft_timer_worker(deadline).unwrap_or(Tick::MAX);
+    let soft_deadline = wake_up_soft_timer_worker(deadline, irq).unwrap_or(Tick::MAX);
     let hard_deadline;
     let res;
     {
-        let mut w = HW_TIMERS.irqsave_lock();
+        let mut w = HW_TIMERS.lock_with(irq);
         let _expired_count = w.expire(deadline);
         w.post_expire();
         hard_deadline = w.next_deadline().unwrap_or(Tick::MAX);
@@ -400,13 +401,10 @@ pub(crate) fn expire_timers(deadline: Tick) -> ExpireTimersResult {
 
 fn update_clock_interrupt() -> Tick {
     let soft_deadline = {
-        let mut w = unsafe { &SW_TIMER_WORKER.timers }.irqsave_lock();
+        let mut w = unsafe { &SW_TIMER_WORKER.timers }.lock();
         w.next_deadline().unwrap_or(Tick::MAX)
     };
-    let hard_deadline = HW_TIMERS
-        .irqsave_lock()
-        .next_deadline()
-        .unwrap_or(Tick::MAX);
+    let hard_deadline = HW_TIMERS.lock().next_deadline().unwrap_or(Tick::MAX);
     let next_deadline = core::cmp::min(soft_deadline, hard_deadline);
     Tick::interrupt_at(next_deadline);
     next_deadline
@@ -415,7 +413,7 @@ fn update_clock_interrupt() -> Tick {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{sync::SpinLock, types::Arc, with_iou};
+    use crate::{sync::SpinLockIrq, types::Arc, with_iou};
     use alloc::vec::Vec;
     use blueos_test_macro::test;
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -632,7 +630,11 @@ mod tests {
             tm.mode = TimerMode::Repeat(r);
             tm.callback = callback;
             iou = add_soft_timer(&mut tm).unwrap();
-            scheduler::suspend_me_until::<()>(base_deadline.add(Tick(21)), None);
+            // Expiry wakes the worker; the callback can run on a later tick.
+            let timeout = base_deadline.add(Tick(100));
+            while counter.load(Ordering::Relaxed) < 3 && !timeout.is_elapsed() {
+                scheduler::suspend_me_for::<()>(Tick(1), None);
+            }
             iou = remove_soft_timer(iou).unwrap();
         });
         assert_eq!(counter.load(Ordering::Relaxed), 3);
@@ -697,14 +699,14 @@ mod tests {
     }
 
     fn create_callback_for_ordering(
-        order: &Arc<SpinLock<Vec<Arc<Timer>>>>,
+        order: &Arc<SpinLockIrq<Vec<Arc<Timer>>>>,
         tm: &Arc<Timer>,
     ) -> TimerCallback {
         let closure = {
             let order = order.clone();
             let tm = tm.clone();
             move || {
-                order.irqsave_lock().push(tm.clone());
+                order.lock().push(tm.clone());
             }
         };
         TimerCallback::Do(Box::new(closure))
@@ -713,7 +715,7 @@ mod tests {
     #[test]
     fn test_timer_ordering() {
         // Test that timers are properly ordered by timeout.
-        let order = Arc::new(SpinLock::new(Vec::new()));
+        let order = Arc::new(SpinLockIrq::new(Vec::new()));
 
         let mut timer1 = Arc::new(Timer::new());
         {
@@ -748,7 +750,7 @@ mod tests {
             iou2 = remove_hard_timer(iou2).unwrap();
             iou3 = remove_hard_timer(iou3).unwrap();
         });
-        let mut r = order.irqsave_lock();
+        let mut r = order.lock();
         assert_eq!(r.len(), 3);
         assert!(Arc::is(&r[0], &timer2));
         assert!(Arc::is(&r[1], &timer3));
@@ -839,7 +841,7 @@ mod tests {
             scheduler::suspend_me_until::<()>(deadline.add(Tick(1)), None);
             assert_eq!(counter2.load(Ordering::Relaxed), 1);
             {
-                let mut w = unsafe { &SW_TIMER_WORKER.timers }.irqsave_lock();
+                let mut w = unsafe { &SW_TIMER_WORKER.timers }.lock();
                 let res = w.next_deadline();
                 assert!(res.is_none());
             }
@@ -889,7 +891,7 @@ mod tests {
         // B uses the arithmetic model: first fire = base_deadline (+ period*0).
         // So a.base = now+10 (fires now+10); b.base = now+12, snaps to nearest grid
         // point now+10 (|12-10|=2 <= TOL), fires now+10 -> coalesces with a.
-        let ticks: Arc<SpinLock<Vec<Tick>>> = Arc::new(SpinLock::new(Vec::new()));
+        let ticks: Arc<SpinLockIrq<Vec<Tick>>> = Arc::new(SpinLockIrq::new(Vec::new()));
         let now = Tick::now();
         with_iou!(|iou_a, iou_b| {
             let mut a = Timer::new();
@@ -903,7 +905,7 @@ mod tests {
             a.callback = {
                 let ticks = ticks.clone();
                 TimerCallback::Do(Box::new(move || {
-                    ticks.irqsave_lock().push(Tick::now());
+                    ticks.lock().push(Tick::now());
                 }))
             };
             iou_a = add_soft_timer(&mut a).unwrap();
@@ -920,7 +922,7 @@ mod tests {
             b.callback = {
                 let ticks = ticks.clone();
                 TimerCallback::Do(Box::new(move || {
-                    ticks.irqsave_lock().push(Tick::now());
+                    ticks.lock().push(Tick::now());
                 }))
             };
             iou_b = add_soft_timer(&mut b).unwrap();
@@ -929,7 +931,7 @@ mod tests {
             iou_a = remove_soft_timer(iou_a).unwrap();
             iou_b = remove_soft_timer(iou_b).unwrap();
         });
-        let recorded = ticks.irqsave_lock();
+        let recorded = ticks.lock();
         assert_eq!(recorded.len(), 2, "both timers should fire once each");
         assert_eq!(
             recorded[0],
@@ -947,7 +949,7 @@ mod tests {
         //
         // B arithmetic model: a.base = now+13 (fires now+13); b.base = now+8 (fires now+8).
         // 13%8 != 0 and 8%13 != 0 -> decide_align returns None -> b keeps its base.
-        let ticks: Arc<SpinLock<Vec<Tick>>> = Arc::new(SpinLock::new(Vec::new()));
+        let ticks: Arc<SpinLockIrq<Vec<Tick>>> = Arc::new(SpinLockIrq::new(Vec::new()));
         let now = Tick::now();
         with_iou!(|iou_a, iou_b| {
             let mut a = Timer::new();
@@ -961,7 +963,7 @@ mod tests {
             a.callback = {
                 let ticks = ticks.clone();
                 TimerCallback::Do(Box::new(move || {
-                    ticks.irqsave_lock().push(Tick::now());
+                    ticks.lock().push(Tick::now());
                 }))
             };
             iou_a = add_soft_timer(&mut a).unwrap();
@@ -977,7 +979,7 @@ mod tests {
             b.callback = {
                 let ticks = ticks.clone();
                 TimerCallback::Do(Box::new(move || {
-                    ticks.irqsave_lock().push(Tick::now());
+                    ticks.lock().push(Tick::now());
                 }))
             };
             iou_b = add_soft_timer(&mut b).unwrap();
@@ -986,7 +988,7 @@ mod tests {
             iou_a = remove_soft_timer(iou_a).unwrap();
             iou_b = remove_soft_timer(iou_b).unwrap();
         });
-        let recorded = ticks.irqsave_lock();
+        let recorded = ticks.lock();
         assert_eq!(recorded.len(), 2, "both timers should fire once each");
         assert_ne!(
             recorded[0],
@@ -1007,8 +1009,8 @@ mod tests {
         // b: base=now+42 (2 off grid point now+40, <= TOL=2 -> snaps to now+40),
         //    period=40, total=1 -> fires now+40, same tick as a's 2nd fire.
         // Unaligned, b would fire at now+42 (offset%20==2), failing the assert below.
-        let a_ticks: Arc<SpinLock<Vec<Tick>>> = Arc::new(SpinLock::new(Vec::new()));
-        let b_ticks: Arc<SpinLock<Vec<Tick>>> = Arc::new(SpinLock::new(Vec::new()));
+        let a_ticks: Arc<SpinLockIrq<Vec<Tick>>> = Arc::new(SpinLockIrq::new(Vec::new()));
+        let b_ticks: Arc<SpinLockIrq<Vec<Tick>>> = Arc::new(SpinLockIrq::new(Vec::new()));
         let now = Tick::now();
         with_iou!(|iou_a, iou_b| {
             let mut a = Timer::new();
@@ -1022,7 +1024,7 @@ mod tests {
             a.callback = {
                 let ticks = a_ticks.clone();
                 TimerCallback::Do(Box::new(move || {
-                    ticks.irqsave_lock().push(Tick::now());
+                    ticks.lock().push(Tick::now());
                 }))
             };
             iou_a = add_soft_timer(&mut a).unwrap();
@@ -1039,7 +1041,7 @@ mod tests {
             b.callback = {
                 let ticks = b_ticks.clone();
                 TimerCallback::Do(Box::new(move || {
-                    ticks.irqsave_lock().push(Tick::now());
+                    ticks.lock().push(Tick::now());
                 }))
             };
             iou_b = add_soft_timer(&mut b).unwrap();
@@ -1050,7 +1052,7 @@ mod tests {
             iou_b = remove_soft_timer(iou_b).unwrap();
         });
 
-        let b_recorded = b_ticks.irqsave_lock();
+        let b_recorded = b_ticks.lock();
         assert_eq!(
             b_recorded.len(),
             1,
@@ -1058,7 +1060,7 @@ mod tests {
             b_recorded.clone()
         );
         let b_fire = b_recorded[0];
-        let a_recorded = a_ticks.irqsave_lock();
+        let a_recorded = a_ticks.lock();
         assert_eq!(
             a_recorded.len(),
             2,

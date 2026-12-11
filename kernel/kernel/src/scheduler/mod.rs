@@ -18,7 +18,7 @@ use crate::{
     arch::{self, Context},
     signal,
     support::DisableInterruptGuard,
-    sync::SpinLockGuard,
+    sync::{local_context, SpinLockIrqGuard},
     thread,
     thread::{Entry, GlobalQueueVisitor, Thread, ThreadNode},
     time,
@@ -301,6 +301,9 @@ fn cleanup_retired_thread(old: &mut ThreadNode) {
 
 // It's usually used in cortex-m's pendsv handler.
 pub(crate) extern "C" fn relinquish_me_and_return_next_sp(old_sp: usize) -> usize {
+    if local_context::defer_if_held() {
+        return old_sp;
+    }
     debug_assert_eq!(old_sp % core::mem::align_of::<Context>(), 0);
     debug_assert!(!arch::local_irq_enabled());
     debug_assert!(!crate::irq::is_in_irq());
@@ -323,6 +326,7 @@ pub(crate) extern "C" fn relinquish_me_and_return_next_sp(old_sp: usize) -> usiz
 }
 
 pub fn retire_me() -> ! {
+    local_context::assert_can_switch();
     let retiring = current_thread();
     #[cfg(procfs)]
     {
@@ -384,6 +388,7 @@ fn inner_yield(next: ThreadNode) {
 }
 
 pub fn yield_me() {
+    local_context::assert_can_switch();
     // We don't allow thread yielding with irq disabled.
     // The scheduler assumes every thread should be resumed with local
     // irq enabled.
@@ -396,6 +401,7 @@ pub fn yield_me() {
 }
 
 pub fn relinquish_me() {
+    local_context::assert_can_switch();
     debug_assert!(arch::local_irq_enabled());
     let old = current_thread_ref();
     let Some(next) = next_preferred_thread(old.priority(), PreferMode::SameOrHigher) else {
@@ -405,7 +411,7 @@ pub fn relinquish_me() {
     inner_yield(next);
 }
 
-pub fn suspend_me_for<T>(mut timeout: Tick, wq: Option<SpinLockGuard<'_, T>>) -> bool {
+pub fn suspend_me_for<T>(mut timeout: Tick, wq: Option<SpinLockIrqGuard<'_, T>>) -> bool {
     if timeout != Tick::MAX {
         timeout = Tick::after(timeout);
     }
@@ -416,7 +422,7 @@ pub fn suspend_me_for<T>(mut timeout: Tick, wq: Option<SpinLockGuard<'_, T>>) ->
 // exception, we have to implement waking up the thread via signal. Currently,
 // the timer is detached when the thread is re-scheduled, we have to implement
 // detaching from a waitqueue uniformly.
-pub fn suspend_me_until<T>(deadline: Tick, wq: Option<SpinLockGuard<'_, T>>) -> bool {
+pub fn suspend_me_until<T>(deadline: Tick, wq: Option<SpinLockIrqGuard<'_, T>>) -> bool {
     if unlikely(!is_schedule_ready()) {
         return false;
     }
@@ -426,9 +432,14 @@ pub fn suspend_me_until<T>(deadline: Tick, wq: Option<SpinLockGuard<'_, T>>) -> 
         current_thread_id()
     );
     let old = current_thread_ref();
+    local_context::assert_can_suspend(wq.is_some());
     let current_idle = idle::current_idle_thread_ref();
     debug_assert_ne!(Thread::id(old), Thread::id(current_idle));
-    let next = next_ready_thread().unwrap_or_else(|| unsafe { Arc::clone_from(current_idle) });
+    let next = match &wq {
+        Some(queue) => global_scheduler::next_ready_thread_with(queue.irq_guard()),
+        None => next_ready_thread(),
+    }
+    .unwrap_or_else(|| unsafe { Arc::clone_from(current_idle) });
     debug_assert_eq!(next.state(), thread::READY);
     #[cfg(debugging_scheduler)]
     crate::trace!(
@@ -471,7 +482,7 @@ pub fn yield_me_now_or_later() {
     if unlikely(!is_schedule_ready()) {
         return;
     }
-    if current_thread_ref().preempt_count() != 0 {
+    if local_context::defer_if_held() || current_thread_ref().preempt_count() != 0 {
         return;
     }
     // Skip the pendsv round-trip only when no same-or-higher-priority thread is
@@ -488,7 +499,7 @@ pub fn yield_me_now_or_later() {
     }
 }
 
-pub fn wake_up_all(mut w: SpinLockGuard<'_, WaitQueue>) -> usize {
+pub fn wake_up_all(mut w: SpinLockIrqGuard<'_, WaitQueue>) -> usize {
     #[cfg(debugging_scheduler)]
     crate::trace!("[TH:0x{:x}] is waking up all threads", current_thread_id());
     let woken = wait_queue::wake_up_all(&mut w);
@@ -500,7 +511,7 @@ pub fn wake_up_all(mut w: SpinLockGuard<'_, WaitQueue>) -> usize {
 }
 
 // wake_up_all, but injects `err` into each woken waiter. Same post-wake yield.
-pub fn wake_up_all_with_error(mut w: SpinLockGuard<'_, WaitQueue>, err: i32) -> usize {
+pub fn wake_up_all_with_error(mut w: SpinLockIrqGuard<'_, WaitQueue>, err: i32) -> usize {
     #[cfg(debugging_scheduler)]
     crate::trace!(
         "[TH:0x{:x}] is waking up all threads with error {}",
@@ -531,6 +542,7 @@ pub extern "C" fn schedule() -> ! {
     // Release: the cores waiting in `wait_and_then_start_schedule` read
     // `RUNNING_THREADS` once they see this, which core 0 wrote in `init`.
     READY_CORES.fetch_add(1, Ordering::Release);
+    local_context::assert_can_switch();
     unsafe { arch::enable_local_irq() };
     debug_assert!(arch::local_irq_enabled());
     loop {
@@ -541,25 +553,34 @@ pub extern "C" fn schedule() -> ! {
 
 #[inline]
 pub fn current_thread() -> ThreadNode {
-    let _guard = DisableInterruptGuard::new();
-    let my_id = arch::current_cpu_id();
+    current_thread_with(&DisableInterruptGuard::new())
+}
 
+#[inline]
+pub(crate) fn current_thread_with(_irq: &DisableInterruptGuard) -> ThreadNode {
+    let my_id = arch::current_cpu_id();
+    // SAFETY: The IRQ guard keeps the current CPU's running thread stable for the clone.
     unsafe { RUNNING_THREADS[my_id].assume_init_ref().clone() }
 }
 
 #[inline]
 pub fn current_thread_ref() -> &'static Thread {
-    let _guard = DisableInterruptGuard::new();
-    let my_id = arch::current_cpu_id();
-    unsafe { RUNNING_THREADS[my_id].assume_init_ref() }
+    // SAFETY: only read the current running-thread slot under the mask.
+    unsafe {
+        local_context::with_saved_irq_flags(|_| -> &'static Thread {
+            RUNNING_THREADS[arch::current_cpu_id()].assume_init_ref()
+        })
+    }
 }
 
 #[inline]
 pub fn current_thread_id() -> usize {
-    let _guard = DisableInterruptGuard::new();
-    let my_id = arch::current_cpu_id();
-    let t = unsafe { RUNNING_THREADS[my_id].assume_init_ref() };
-    Thread::id(t)
+    // SAFETY: only read the ID while the current running-thread slot is stable.
+    unsafe {
+        local_context::with_saved_irq_flags(|_| {
+            Thread::id(RUNNING_THREADS[arch::current_cpu_id()].assume_init_ref())
+        })
+    }
 }
 
 pub(crate) fn need_reschedule_at(moment: Tick) -> bool {

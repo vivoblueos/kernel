@@ -85,6 +85,16 @@ mod test_elf_loader {
         }
     }
 
+    // These readers are synchronous (the tmpfs file is resident and private),
+    // and the fixture only makes nonblocking allocation syscalls. Keep local
+    // cache publication and execution on one CPU while allowing syscall IRQs.
+    fn load_and_run(reader: impl loader::ElfReader) {
+        blueos::thread::Thread::with_preemption_disabled(|| {
+            let image = blueos::loader::load_image(reader).expect("load test ELF");
+            run(&image);
+        });
+    }
+
     // The release-only slice case retains the complete file, including debug
     // sections. The positional reader case below also runs in debug builds.
     // TODO(paging): Re-enable once the loader uses executable page allocations;
@@ -94,10 +104,7 @@ mod test_elf_loader {
     fn test_load_elf_and_run() {
         // SAFETY: the linker provides this live NUL-terminated host fixture path.
         let bytes = read_all(unsafe { LOADER_TEST_ELF_PATH }).unwrap();
-        let _pinned = blueos::support::DisableInterruptGuard::new();
-        let image =
-            blueos::loader::load_image(SliceElfReader::new(&bytes)).expect("load ELF from memory");
-        run(&image);
+        load_and_run(SliceElfReader::new(&bytes));
     }
 
     // A direct RTOS thread without a Process uses the kernel's production
@@ -114,10 +121,7 @@ mod test_elf_loader {
         // SAFETY: the linker provides this live NUL-terminated host fixture path.
         let bytes = read_all(unsafe { LOADER_TEST_ELF_PATH }).unwrap();
         run_in_unowned_thread(move || {
-            let _pinned = blueos::support::DisableInterruptGuard::new();
-            let image = blueos::loader::load_image(SliceElfReader::new(&bytes))
-                .expect("load ELF in an unowned RTOS thread");
-            run(&image);
+            load_and_run(SliceElfReader::new(&bytes));
         });
     }
 
@@ -198,11 +202,7 @@ mod test_elf_loader {
             let file = blueos::vfs::open_path(PATH, libc::O_RDONLY, 0)
                 .expect("open target ELF without a process or fd");
             let reader = VfsElfReader::new(file).expect("readable regular ELF file");
-            // This tmpfs file is resident and has no concurrent users. Keep
-            // local cache publication and fixture execution on this CPU.
-            let _pinned = blueos::support::DisableInterruptGuard::new();
-            let image = blueos::loader::load_image(reader).expect("load ELF from target VFS");
-            run(&image);
+            load_and_run(reader);
         });
         assert_eq!(
             blueos::vfs::syscalls::unlink(c"/loader-vfs-test.elf".as_ptr()),
@@ -216,10 +216,7 @@ mod test_elf_loader {
     fn test_load_elf_from_file_and_run() {
         // SAFETY: the linker provides this live NUL-terminated host fixture path.
         let input = open(unsafe { LOADER_TEST_ELF_PATH });
-        let _pinned = blueos::support::DisableInterruptGuard::new();
-        let image =
-            blueos::loader::load_image(input).expect("load ELF through positional file reads");
-        run(&image);
+        load_and_run(input);
     }
 
     fn open(ptr: *const c_char) -> FileReader {

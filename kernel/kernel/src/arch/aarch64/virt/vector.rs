@@ -25,8 +25,8 @@ use aarch64_cpu::{
     },
     registers::{
         CNTP_CTL_EL0, CNTP_CVAL_EL0, CNTV_CTL_EL0, CPACR_EL1, ELR_EL2, ESR_EL2, FAR_EL2, MAIR_EL1,
-        SCTLR_EL1, SPSR_EL2, SP_EL0, TCR_EL1, TPIDRRO_EL0, TPIDR_EL0, TPIDR_EL1, TTBR0_EL1,
-        TTBR1_EL1, VBAR_EL1,
+        SCTLR_EL1, SPSR_EL2, SP_EL0, TCR_EL1, TPIDRRO_EL0, TPIDR_EL0, TPIDR_EL1, TPIDR_EL2,
+        TTBR0_EL1, TTBR1_EL1, VBAR_EL1,
     },
 };
 use tock_registers::interfaces::{Readable, Writeable};
@@ -268,7 +268,8 @@ unsafe fn save_host_context(frame: *mut u64) {
         VCPU_MANAGER.0.host_sre = sre;
         VCPU_MANAGER.0.host_ctlr = ctlr;
         VCPU_MANAGER.0.host_tpidr_el0 = TPIDR_EL0.get();
-        VCPU_MANAGER.0.host_tpidr_el1 = TPIDR_EL1.get();
+        // Keep the host EL1 slot on this physical CPU while the guest owns TPIDR_EL1.
+        TPIDR_EL2.set(TPIDR_EL1.get());
         VCPU_MANAGER.0.host_tpidrro_el0 = TPIDRRO_EL0.get();
         VCPU_MANAGER.0.host_sp_el0 = SP_EL0.get();
     }
@@ -329,7 +330,7 @@ unsafe fn restore_host_to_frame(frame: *mut u64) {
         SCTLR_EL1.set(VCPU_MANAGER.0.host_sctlr);
         VBAR_EL1.set(VCPU_MANAGER.0.host_vbar);
         TPIDR_EL0.set(VCPU_MANAGER.0.host_tpidr_el0);
-        TPIDR_EL1.set(VCPU_MANAGER.0.host_tpidr_el1);
+        TPIDR_EL1.set(TPIDR_EL2.get());
         TPIDRRO_EL0.set(VCPU_MANAGER.0.host_tpidrro_el0);
         SP_EL0.set(VCPU_MANAGER.0.host_sp_el0);
     }
@@ -376,6 +377,7 @@ unsafe fn save_frame_to_context(frame: *mut u64, vcpu: &mut Vcpu) {
         ctx.spsr = *frame.add(32);
         ctx.sp = *frame.add(33);
     }
+    ctx.tpidr_el1 = TPIDR_EL1.get();
     ctx.sctlr_el1 = SCTLR_EL1.get();
     ctx.ttbr0_el1 = TTBR0_EL1.get();
     ctx.ttbr1_el1 = TTBR1_EL1.get();
@@ -396,6 +398,7 @@ unsafe fn restore_context_to_frame(vcpu: &mut Vcpu, frame: *mut u64) {
     }
 
     // while booting linux, mmu should closed.
+    TPIDR_EL1.set(ctx.tpidr_el1);
     VBAR_EL1.set(ctx.vbar_el1);
     TTBR0_EL1.set(ctx.ttbr0_el1);
     TTBR1_EL1.set(ctx.ttbr1_el1);

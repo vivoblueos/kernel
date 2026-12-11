@@ -17,7 +17,7 @@ use super::{
     source::{PageSource, PendingPages, VmapSource},
     PageHeap,
 };
-use crate::{mm::paging::FrameStats, sync::SpinLock};
+use crate::{mm::paging::FrameStats, sync::SpinLockIrq};
 use alloc::sync::{Arc, Weak};
 use allocator_crate::page_heap::{PageRequest, PageSpan, PageWindow, PAGE_SIZE};
 use blueos_test_macro::test;
@@ -37,7 +37,7 @@ struct CountingSource {
     arrived: AtomicUsize,
     free_run_override: AtomicUsize,
     live_pages: AtomicUsize,
-    probe: SpinLock<Option<Weak<PageHeap<CountingSource>>>>,
+    probe: SpinLockIrq<Option<Weak<PageHeap<CountingSource>>>>,
 }
 impl CountingSource {
     fn new() -> Self {
@@ -51,11 +51,11 @@ impl CountingSource {
             arrived: AtomicUsize::new(0),
             free_run_override: AtomicUsize::new(usize::MAX),
             live_pages: AtomicUsize::new(0),
-            probe: SpinLock::new(None),
+            probe: SpinLockIrq::new(None),
         }
     }
     fn assert_unlocked(&self) {
-        let heap = self.probe.irqsave_lock().as_ref().and_then(Weak::upgrade);
+        let heap = self.probe.lock().as_ref().and_then(Weak::upgrade);
         if let Some(heap) = heap {
             let guard = heap
                 .state
@@ -128,7 +128,7 @@ impl KernelFixture {
         let window =
             unsafe { PageWindow::new(NonNull::new(base as *mut u8).unwrap(), pages) }.unwrap();
         let heap = Arc::new(PageHeap::with_source(CountingSource::new()));
-        *heap.source.probe.irqsave_lock() = Some(Arc::downgrade(&heap));
+        *heap.source.probe.lock() = Some(Arc::downgrade(&heap));
         // SAFETY: the heap is exclusively owned here (strong count 1) and the
         // source is a fresh `CountingSource` that owns every page it hands out,
         // so `init` can install the window without aliasing another heap.
@@ -161,7 +161,7 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
 fn concurrent_refill_returns_redundant_candidate_while_objects_are_live() {
     let f = KernelFixture::new();
     // A try_lock probe cannot distinguish this caller from another CPU's lock.
-    *f.heap.source.probe.irqsave_lock() = None;
+    *f.heap.source.probe.lock() = None;
     f.heap.source.race_enabled.store(true, Ordering::Release);
     let addresses = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
     let release = Arc::new(AtomicBool::new(false));
@@ -295,7 +295,7 @@ fn failed_refills_and_publication_preserve_existing_objects() {
         )
     };
     let (small_info, large_info) = {
-        let guard = f.heap.state.irqsave_lock();
+        let guard = f.heap.state.lock();
         let raw = guard.as_ref().unwrap();
         (
             snapshot(raw.allocation_info(small).unwrap()),
@@ -327,7 +327,7 @@ fn failed_refills_and_publication_preserve_existing_objects() {
         assert_eq!(f.heap.heap_stats(), stats);
         assert_eq!(f.heap.source.live_pages.load(Ordering::Acquire), 3);
         {
-            let guard = f.heap.state.irqsave_lock();
+            let guard = f.heap.state.lock();
             let raw = guard.as_ref().unwrap();
             assert_eq!(snapshot(raw.allocation_info(small).unwrap()), small_info);
             assert_eq!(snapshot(raw.allocation_info(large).unwrap()), large_info);
@@ -395,7 +395,7 @@ fn pending_pages_roll_back_or_transfer_ownership() {
     assert_eq!(f.heap.source.live_pages.load(Ordering::Acquire), 0);
     let pending = PendingPages::acquire(&f.heap.source, request).unwrap();
     let span = {
-        let _guard = f.heap.state.irqsave_lock();
+        let _guard = f.heap.state.lock();
         pending.commit()
     };
     assert_eq!(f.heap.source.live_pages.load(Ordering::Acquire), 1);

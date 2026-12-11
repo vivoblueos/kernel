@@ -57,7 +57,7 @@ impl<const N: usize> Fixture<N> {
             .position(|s| *s == FrameState::Free)
             .unwrap_or(states.len());
         FirstFitFrameAllocator {
-            state: crate::sync::SpinLock::new(Some(AllocatorState {
+            state: crate::sync::SpinLockIrq::new(Some(AllocatorState {
                 base: base.into_raw(),
                 page_size: PAGE_SIZE,
                 states,
@@ -300,7 +300,7 @@ fn boot_frame_states_match_disjoint_memory_regions() {
     with_region_stack(|| {
         use crate::mm::memory_bank::create_memory_region_from_memory_bank;
         let regions = create_memory_region_from_memory_bank(crate::boards::MEMORY_BANKS);
-        let state = FirstFitFrameAllocator::instance().state.irqsave_lock();
+        let state = FirstFitFrameAllocator::instance().state.lock();
         let state = state
             .as_ref()
             .expect("boot initialized the frame allocator");
