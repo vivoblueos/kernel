@@ -16,7 +16,6 @@ use crate::{
     error::Error,
     vfs::{
         dcache::Dcache,
-        fs::FileSystem,
         inode_mode::{InodeFileType, InodeMode},
         mount::get_mount_manager,
         tmpfs::TmpFileSystem,
@@ -34,6 +33,7 @@ mod fatfs;
 pub mod fd_manager;
 mod file;
 mod fs;
+pub(crate) use fs::FileSystem;
 mod inode;
 mod inode_mode;
 mod mount;

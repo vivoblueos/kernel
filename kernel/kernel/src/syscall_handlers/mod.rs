@@ -718,15 +718,8 @@ fn execve_impl(
     }
     #[cfg(all(user_mode, enable_vfs))]
     {
-        use crate::{
-            arch::{self, Aarch64CodeCache},
-            loader::adapters::VfsElfReader,
-            mm::AddressSpaceImageAllocator,
-            process::current_process,
-            vfs,
-        };
+        use crate::{arch, loader::adapters::VfsElfReader, process::current_process, vfs};
         use alloc::{sync::Arc, vec, vec::Vec};
-        use blueos_loader::{memory::TargetAddress, profile, ImageMapping, LoadRequest};
 
         // --- 1. Copy path / argv / envp out of user memory -----------------
         if path.is_null() {
@@ -793,53 +786,13 @@ fn execve_impl(
             return -(libc::ENOMEM as c_long);
         }
 
-        arch::switch_user_address_space(None, Some(new_aspace.root_address()));
-
-        let loaded = match blueos_loader::load_elf(
-            reader,
-            LoadRequest::new(
-                profile::LoadProfile::aarch64(),
-                profile::LoadLimits::DEFAULT,
-            ),
-            AddressSpaceImageAllocator::new(new_aspace.clone()),
-            &mut Aarch64CodeCache::new(),
-        ) {
-            Ok(l) => l,
+        let pc = match crate::mm::load_user_elf(&new_aspace, reader) {
+            Ok(entry) => entry,
             Err(err) => {
-                arch::switch_user_address_space(Some(new_aspace.root_address()), None);
                 log::warn!("execve: loader pipeline failed: {:?}", err);
                 return -(libc::ENOEXEC as c_long);
             }
         };
-
-        let image_end = usize::try_from(loaded.allocation().base().get())
-            .ok()
-            .and_then(|base| {
-                usize::try_from(loaded.allocation().len())
-                    .ok()
-                    .and_then(|len| base.checked_add(len))
-            });
-        let Some(image_end) = image_end else {
-            arch::switch_user_address_space(Some(new_aspace.root_address()), None);
-            return -(libc::ENOMEM as c_long);
-        };
-        if new_aspace.initialize_brk(image_end).is_err() {
-            arch::switch_user_address_space(Some(new_aspace.root_address()), None);
-            return -(libc::ENOMEM as c_long);
-        }
-
-        // Load complete: drop back to kernel-only TTBR0 for stack-frame
-        // construction and entry extraction (all kernel-side work).
-        arch::switch_user_address_space(Some(new_aspace.root_address()), None);
-
-        let entry: TargetAddress = match loaded.entry() {
-            Some(e) => e,
-            None => {
-                log::warn!("execve: ELF has no entry point");
-                return -(libc::ENOEXEC as c_long);
-            }
-        };
-        let pc = entry.get() as usize;
 
         // --- 4. Build the ELF startup stack frame (argc/argv/envp/auxv) ----
         //
@@ -872,7 +825,7 @@ fn execve_impl(
         let _irq = crate::support::DisableInterruptGuard::new();
         // Capture the new root PA before `new_aspace` is moved into the process.
         let new_aspace_root = new_aspace.root_address();
-        let _old_aspace = proc.replace_address_space(new_aspace);
+        let old_aspace = proc.replace_address_space(new_aspace);
 
         let frame = arch::Context::current_el0_svc_frame();
         unsafe { &mut *frame }.replace_current_user_image(pc, sp);
@@ -883,13 +836,8 @@ fn execve_impl(
             proc.fd_manager().irqsave_lock().close_cloexec_fds();
         }
 
-        // Keep the loaded image's backing mapping alive for the life of the
-        // new image (mirrors init_user_app: LoadedImage has no
-        // take-ownership accessor, so forget it to skip the mapping's Drop).
-        core::mem::forget(loaded);
-
         // --- 7. Activate the NEW address space for the eret return ---------
-        arch::switch_user_address_space(None, Some(new_aspace_root));
+        arch::switch_user_address_space(Some(old_aspace.root_address()), Some(new_aspace_root));
 
         // `old_aspace` drops here (after the irqsave guard releases): its Arc
         // refcount falls, and with no sibling threads holding it the old page

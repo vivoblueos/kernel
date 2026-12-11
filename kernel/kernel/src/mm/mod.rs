@@ -25,7 +25,7 @@ pub use elf_reader::VfsElfReader;
 #[cfg(paging)]
 mod image_allocator;
 #[cfg(paging)]
-pub use image_allocator::{AddressSpaceImageAllocator, AddressSpaceImageMapping};
+pub(crate) use image_allocator::load_user_elf;
 
 #[cfg(paging)]
 pub mod kernel_space;

@@ -12,25 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! D-/I-cache maintenance for user images at seal time.
-//!
-//! The loader's `seal` stage calls [`CodeCache::synchronize`] with the
-//! executable segment's *target* (user virtual) address range. The code bytes
-//! were copied into backing frames through the kernel direct-map alias (see
-//! `AddressSpace::write_image`), so the dirty D-cache lines are tagged with
-//! that alias, not the user VA.
-//!
-//! Per path 3, `boot::init_user_app` activates the user translation table for
-//! the duration of the loader pipeline (before this stage runs) via
-//! `arch::switch_user_address_space`. With `TTBR0_EL1` walks enabled, `DC CVAU,
-//! <user_va>` translates through hardware and cleans the same physical line the
-//! alias wrote — the aarch64 D-cache is PIPT (physically tagged), so user-VA
-//! and alias-VA clean operations reach the same line when both map the backing
-//! PA. No software VA→PA→alias walk is needed.
-//!
-//! The I-cache is invalidated with `IC IALLUIS` (inner-shareable full
-//! invalidate), which has no VA or translation dependency and is correct under
-//! SMP (`qemu_virt64_aarch64` is `CONFIG_SMP=y`).
+//! D-/I-cache maintenance for freshly written executable frames. The pager
+//! passes the kernel direct-map address before publishing the user PTE.
 
 use core::arch::asm;
 
@@ -42,18 +25,10 @@ use blueos_loader::{
     CodeCache, LoadError, LoadResult,
 };
 
-/// A [`CodeCache`] that maintains aarch64 D-/I-cache coherency for executable
-/// segments of a user image.
-///
-/// The user translation table must already be active when `seal` runs, so that
-/// `DC CVAU` by user VA reaches the backing frames through hardware
-/// translation. `boot::init_user_app` establishes that activation (path 3); the
-/// scheduler re-establishes it on every context switch into the owning thread.
+/// Synchronize a range mapped on the calling CPU.
 pub struct Aarch64CodeCache;
 
 impl Aarch64CodeCache {
-    /// Construct a cache maintainer. No address-space binding is needed: the
-    /// active user table at seal time supplies the translations.
     pub fn new() -> Self {
         Self
     }
@@ -94,14 +69,10 @@ impl CodeCache for Aarch64CodeCache {
             // Align the first VA down to its cache line; `DC CVAU` cleans the
             // whole line containing the supplied VA, so one call per line is
             // sufficient. Stepping by `d_line` then visits every line in
-            // `[start, end)`. The user table is active (path 3), so hardware
-            // translates each user VA to the backing frame directly — no
-            // software walk, unlike the inactive-table design this replaced.
-            let mut line_start = start & !(d_line as u64);
+            // the entire supplied range.
+            let mut line_start = start & !(d_line as u64 - 1);
             while line_start < end {
-                // SAFETY: `line_start` is a mapped user VA (the user table is
-                // active per path 3); `DC CVAU` is a side-effecting register
-                // operation with no soundness precondition beyond mapping.
+                // SAFETY: the caller retains a mapped alias throughout the clean.
                 unsafe { clean_d_cache_line(line_start as usize) };
                 line_start = line_start.checked_add(d_line as u64).ok_or_else(|| {
                     LoadError::new(LoadErrorKind::IntegerOverflow, ErrorContext::None)
@@ -129,8 +100,7 @@ impl CodeCache for Aarch64CodeCache {
 ///
 /// `DC CVAU` operates on the cache line containing the supplied VA; passing
 /// any address within the line is sufficient. The VA must be mapped in the
-/// current translation regime — here the active user table (path 3), which
-/// maps the executable segment's backing frames at the user VA.
+/// current translation regime.
 #[inline]
 unsafe fn clean_d_cache_line(va: usize) {
     unsafe {

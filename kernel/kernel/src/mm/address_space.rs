@@ -16,7 +16,7 @@ extern crate alloc;
 
 #[cfg(paging)]
 mod anonymous;
-#[cfg(all(paging, enable_vfs))]
+#[cfg(paging)]
 mod file_mapping;
 pub(crate) mod vma;
 #[cfg(paging)]
@@ -125,6 +125,36 @@ impl AddressSpace {
             state: SpinLock::new(AddressSpaceState::new(allocator)?),
             mmap_min: MMAP_MIN_DEFAULT,
         })
+    }
+
+    /// Install a finalized ELF layout and its initial break together, before
+    /// the address space becomes visible to a user thread.
+    #[cfg(paging)]
+    pub(super) fn install_image(
+        &self,
+        base: usize,
+        regions: Vec<super::image_allocator::ImageRegion>,
+        backing: alloc::sync::Arc<super::image_allocator::ImageBacking>,
+    ) -> Result<(), error::Error> {
+        let span = regions.last().ok_or(error::code::EINVAL)?.range.end;
+        let end = base.checked_add(span).ok_or(error::code::EINVAL)?;
+        self.validate_range(base, end)?;
+        let mut state = self.state.irqsave_lock();
+        if Self::overlaps(&state.vmas, base, end) {
+            return Err(error::code::EEXIST);
+        }
+        state.initialize_brk(end, self.user_end())?;
+        for region in regions {
+            let mut vma = Vma::new(
+                base + region.range.start,
+                base + region.range.end,
+                region.flags,
+            )
+            .expect("validated, nonempty image region");
+            vma.backend = vma::MemoryBackend::Image(backing.clone());
+            state.vmas.insert(vma.start(), vma);
+        }
+        Ok(())
     }
 
     /// Physical root of this space's inactive user page table.

@@ -214,13 +214,8 @@ static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 
 /// Spawn the first user-mode process end to end.
 ///
-/// Builds a child process under the root, prepares its user stack, feeds the
-/// embedded ELF bytes to the loader pipeline to map the image into the user
-/// address space. Per path 3, the user table is activated for the duration of
-/// the pipeline so `write_image`, `zero_image`, and `CodeCache::synchronize`
-/// translate user VAs through hardware `TTBR0`, then deactivated before the
-/// thread is forged — the first context switch re-activates it and `eret`s to
-/// EL0 at the entry.
+/// Prepare the launcher's stack and demand-paged image before creating its
+/// user thread. The scheduler activates the user table on the first switch.
 ///
 /// Every failure is logged and skipped (no panic): a missing image or a stack
 /// shortage must not abort the kernel bring-up that already started the
@@ -228,11 +223,8 @@ static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
 #[inline(never)]
 fn init_user_app() {
-    use crate::{
-        arch::Aarch64CodeCache, loader::adapters::SliceElfReader, mm::AddressSpaceImageAllocator,
-    };
+    use crate::loader::adapters::SliceElfReader;
     use alloc::sync::Arc;
-    use blueos_loader::{memory::TargetAddress, profile, ImageMapping, LoadRequest, LoadedImage};
 
     let root = crate::process::ProcessManager::get().root_process();
     let proc = match crate::process::ProcessManager::get().create_process(Arc::downgrade(root)) {
@@ -260,71 +252,13 @@ fn init_user_app() {
     };
     let sp = start.sp();
 
-    // Feed the embedded ELF bytes to the loader pipeline. The slice reader
-    // issues positional reads over the in-image `.rodata` bytes — no VFS, no
-    // virtio, no full-image heap buffer; the bytes flow reader → loader's
-    // 512-byte scratch → user pages.
-    let reader = SliceElfReader::new(LAUNCHER_ELF);
-
-    // Path 3: activate the user table for the duration of the loader pipeline
-    // so write_image/zero_image and CodeCache::synchronize translate user VAs
-    // through hardware TTBR0 rather than software walks. boot runs before
-    // start_schedule, so this activation is a non-concurrent transient — no
-    // scheduler, no other cores, no threads can touch TTBR0 in parallel.
-    arch::switch_user_address_space(None, Some(aspace.root_address()));
-
-    let loaded: LoadedImage<_> = match blueos_loader::load_elf(
-        reader,
-        LoadRequest::new(
-            profile::LoadProfile::aarch64(),
-            profile::LoadLimits::DEFAULT,
-        ),
-        AddressSpaceImageAllocator::new(aspace.clone()),
-        &mut Aarch64CodeCache::new(),
-    ) {
-        Ok(loaded) => loaded,
+    let pc = match crate::mm::load_user_elf(&aspace, SliceElfReader::new(LAUNCHER_ELF)) {
+        Ok(entry) => entry,
         Err(err) => {
-            // Deactivate before returning so a failed load does not leak an
-            // active user table into the rest of bring-up.
-            arch::switch_user_address_space(Some(aspace.root_address()), None);
             log::warn!("init_user_app: loader pipeline failed: {:?}", err);
             return;
         }
     };
-
-    let image_end = usize::try_from(loaded.allocation().base().get())
-        .ok()
-        .and_then(|base| {
-            usize::try_from(loaded.allocation().len())
-                .ok()
-                .and_then(|len| base.checked_add(len))
-        });
-    let Some(image_end) = image_end else {
-        arch::switch_user_address_space(Some(aspace.root_address()), None);
-        log::warn!("init_user_app: image end overflow");
-        return;
-    };
-    if aspace.initialize_brk(image_end).is_err() {
-        arch::switch_user_address_space(Some(aspace.root_address()), None);
-        log::warn!("init_user_app: could not initialize process break");
-        return;
-    }
-
-    // Load done: drop back to kernel-only TTBR0 (TTBR1 is unchanged). Entry
-    // extraction, kernel-stack allocation, and spawn are all kernel-side and
-    // never touch user VAs. The scheduler re-activates this table on the first
-    // context switch into the user thread.
-    arch::switch_user_address_space(Some(aspace.root_address()), None);
-
-    let entry: TargetAddress = match loaded.entry() {
-        Some(entry) => entry,
-        None => {
-            log::warn!("init_user_app: ELF has no entry point");
-            return;
-        }
-    };
-    // exec_app is ET_EXEC, so the header entry is the PC directly.
-    let pc = entry.get() as usize;
 
     // Kernel-side stack for the user thread's saved context.
     let kstack = match thread::Stack::from_size(stack_size) {
@@ -341,14 +275,6 @@ fn init_user_app() {
         log::warn!("init_user_app: user thread already linked to a process");
     }
 
-    // Leak the loaded image: it owns the `AddressSpaceImageMapping` that backs
-    // the user pages the thread now executes. `LoadedImage` has no
-    // take-ownership accessor (the old `into_mapping()` was removed), so forget
-    // the whole image — its `Drop` is skipped, which in turn skips the
-    // mapping's `Drop` (the `release_image` in `AddressSpaceImageMapping::drop`),
-    // keeping the backing alive for the life of the booted image. A clean
-    // teardown path is D-trap-fault/exit work.
-    core::mem::forget(loaded);
     log::info!(
         "init_user_app: spawned user process at pc={:#x} sp={:#x}",
         pc,

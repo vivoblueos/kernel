@@ -115,17 +115,13 @@ mod tests {
 #[cfg(all(test, user_mode))]
 mod user_tests {
     use crate::{
-        arch::{self, Aarch64CodeCache},
+        loader::adapters::SliceElfReader,
         mm::MemFlags,
         process::{ProcessManager, ProcessState},
         scheduler, thread,
         time::Tick,
     };
     use alloc::sync::Arc;
-    use blueos_loader::{
-        memory::{TargetAddress, TargetRange},
-        CodeCache,
-    };
     use blueos_test_macro::test;
 
     // A user thread touches one anonymous data page, records its initial value
@@ -135,6 +131,25 @@ mod user_tests {
         ".pushsection .rodata",
         ".balign 4",
         "blueos_test_fault_start:",
+        // ELF64 header followed by RX and RW PT_LOADs. The RW segment has
+        // eight file bytes and a zero-filled tail; the intervening VA is a hole.
+        ".byte 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1",
+        ".zero 9",
+        ".short 2, 183",
+        ".long 1",
+        ".quad {pc}, 64, 0",
+        ".long 0",
+        ".short 64, 56, 2, 0, 0, 0",
+        ".long 1, 5",
+        ".quad 2f-blueos_test_fault_start, {pc}, 0, 3f-2f, 3f-2f, 4",
+        ".long 1, 6",
+        ".quad 3f-blueos_test_fault_start, {elf_data}, 0, 8, 8192, 4",
+        "2:",
+        "mov x2, {elf_data}",
+        "ldr x3, [x2]",
+        "ldr x4, [x2, #8]",
+        "add x3, x3, x4",
+        "str x3, [x2, #8]",
         "mov x0, {data}",
         "ldr x1, [x0]",
         "add x1, x1, #1",
@@ -143,25 +158,44 @@ mod user_tests {
         "stur xzr, [sp, #-8]",
         "str xzr, [sp]",
         "1: b 1b",
+        "3: .quad 42",
         "blueos_test_fault_end:",
         ".popsection",
         data = const DATA,
+        pc = const PC,
+        elf_data = const ELF_DATA,
     );
     unsafe extern "C" {
         static blueos_test_fault_start: u8;
         static blueos_test_fault_end: u8;
     }
     const DATA: usize = 0x40000;
+    const PC: usize = 0x10000;
+    const ELF_DATA: usize = 0x20000;
 
     #[test]
-    fn el0_retries_anonymous_fault_and_retires_on_guard() {
+    fn el0_demand_pages_elf_and_stack_and_retires_on_guard() {
+        // The loader needs more stack than the release-mode test thread has.
+        let done = Arc::new(crate::sync::ConstBarrier::<2>::new());
+        let worker_done = done.clone();
+        let worker =
+            thread::Builder::new(thread::Entry::Closure(alloc::boxed::Box::new(move || {
+                exercise();
+                worker_done.wait();
+            })))
+            .set_stack(thread::Stack::from_size(16384).unwrap())
+            .build();
+        scheduler::queue_ready_thread(thread::IDLE, worker).unwrap();
+        done.wait();
+    }
+
+    fn exercise() {
         let start = &raw const blueos_test_fault_start;
         let len = (&raw const blueos_test_fault_end).addr() - start.addr();
-        // SAFETY: both labels bound one immutable sequence in .rodata.
-        let code = unsafe { core::slice::from_raw_parts(start, len) };
+        // SAFETY: both labels bound a static test ELF in .rodata.
+        let elf = unsafe { core::slice::from_raw_parts(start, len) };
         let manager = ProcessManager::get();
         let rw = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
-        const PC: usize = 0x10000;
         const PAGE: usize = 4096;
         // The second process executes after the first one has faulted and exited.
         for _ in 0..2 {
@@ -171,26 +205,19 @@ mod user_tests {
             let space = proc.address_space();
             let stack = space.init_user_stack(PAGE).unwrap();
             space.reserve_anonymous(DATA, DATA + PAGE, rw).unwrap();
-            space.load_image_range(PC, PAGE, rw).unwrap();
-            space.write_image(PC, code).unwrap();
-            space
-                .protect_image(
-                    PC,
-                    PAGE,
-                    MemFlags::USER | MemFlags::READ | MemFlags::EXECUTE,
-                )
-                .unwrap();
-            {
-                // Match the loader's cache synchronization with the target VA
-                // mapped on this CPU. The test runner is a kernel thread.
-                let _irq = crate::support::DisableInterruptGuard::new();
-                let root = space.root_address();
-                arch::switch_user_address_space(None, Some(root));
-                let result = Aarch64CodeCache::new()
-                    .synchronize(TargetRange::new(TargetAddress::new(PC as u64), len as u64));
-                arch::switch_user_address_space(Some(root), None);
-                result.unwrap();
-            }
+            let entry = crate::mm::load_user_elf(space, SliceElfReader::new(elf)).unwrap();
+            assert_eq!(entry, PC);
+            let mut word = [0; 8];
+            assert!(space.read_image(PC, &mut word).is_err());
+            assert!(space.read_image(ELF_DATA, &mut word).is_err());
+            assert_eq!(
+                space.find_containing(PC).unwrap().flags(),
+                MemFlags::USER | MemFlags::READ | MemFlags::EXECUTE
+            );
+            assert_eq!(
+                space.find_containing(PC + PAGE).unwrap().flags(),
+                MemFlags::USER
+            );
 
             let t = thread::Builder::user(PC, stack.bottom())
                 .set_stack(thread::Stack::from_size(16384).unwrap())
@@ -202,12 +229,13 @@ mod user_tests {
                 assert!(!deadline.is_elapsed());
                 scheduler::yield_me();
             }
-            let mut word = [0; 8];
             space.read_image(stack.bottom(), &mut word).unwrap();
             assert_eq!(u64::from_le_bytes(word), 1);
             space.read_image(DATA, &mut word).unwrap();
             assert_eq!(u64::from_le_bytes(word), 1);
-            space.release_image(PC, PAGE);
+            space.read_image(ELF_DATA + 8, &mut word).unwrap();
+            assert_eq!(u64::from_le_bytes(word), 42);
+            assert!(space.read_image(ELF_DATA + PAGE, &mut word).is_err());
         }
     }
 }

@@ -37,7 +37,6 @@ pub(crate) enum Placement {
 #[derive(Debug, Eq, PartialEq)]
 enum FaultAction {
     Resolved,
-    #[cfg(enable_vfs)]
     ReadFile(super::file_mapping::FilePage),
 }
 
@@ -113,18 +112,9 @@ impl AddressSpace {
 
     /// Initialize the process break at the first page after the loaded image.
     pub fn initialize_brk(&self, image_end: usize) -> Result<(), error::Error> {
-        let page = PageEntry::PAGE_SIZE;
-        let start = image_end.checked_add(page - 1).ok_or(error::code::EINVAL)? & !(page - 1);
-        if start == 0 || start >= self.user_end() {
-            return Err(error::code::EINVAL);
-        }
-        let mut state = self.state.irqsave_lock();
-        if state.heap_start != 0 || AddressSpace::overlaps(&state.vmas, start, start + page) {
-            return Err(error::code::EEXIST);
-        }
-        state.heap_start = start;
-        state.heap_break = start;
-        Ok(())
+        self.state
+            .irqsave_lock()
+            .initialize_brk(image_end, self.user_end())
     }
 
     /// Linux `brk`: return the resulting break, or the old break on failure.
@@ -140,7 +130,6 @@ impl AddressSpace {
 
     pub(crate) fn resolve_page_fault(&self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
         let mut state = self.state.irqsave_lock();
-        #[cfg(enable_vfs)]
         while let FaultAction::ReadFile(page) = state.resolve_page_fault(fault)? {
             let allocator = *state.mapper.allocator();
             drop(state);
@@ -149,8 +138,6 @@ impl AddressSpace {
             }
             state = self.state.irqsave_lock();
         }
-        #[cfg(not(enable_vfs))]
-        state.resolve_page_fault(fault)?;
         Ok(())
     }
 }
@@ -194,6 +181,24 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         .map_err(|_| error::code::ENOMEM)?;
         self.cow_pages.retain(|&cow| cow != base);
         Ok(true)
+    }
+
+    pub(super) fn initialize_brk(
+        &mut self,
+        image_end: usize,
+        user_end: usize,
+    ) -> Result<(), error::Error> {
+        let page = PageEntry::PAGE_SIZE;
+        let start = image_end.checked_add(page - 1).ok_or(error::code::EINVAL)? & !(page - 1);
+        if start == 0 || start >= user_end {
+            return Err(error::code::EINVAL);
+        }
+        if self.heap_start != 0 || AddressSpace::overlaps(&self.vmas, start, start + page) {
+            return Err(error::code::EEXIST);
+        }
+        self.heap_start = start;
+        self.heap_break = start;
+        Ok(())
     }
 
     fn set_brk(&mut self, requested: usize) -> usize {
@@ -316,10 +321,12 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 .filter(|(_, vma)| vma.end() > start)
                 .map(|(&vstart, vma)| (vstart, vma.clone())),
         );
-        if overlaps
-            .iter()
-            .any(|(_, vma)| vma.backend == MemoryBackend::Reserved)
-        {
+        if overlaps.iter().any(|(_, vma)| {
+            matches!(
+                vma.backend,
+                MemoryBackend::Reserved | MemoryBackend::Image(_)
+            )
+        }) {
             return Err(error::code::EINVAL);
         }
         let mut index = 0;
@@ -430,7 +437,6 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         if self.mapper.translate(base).is_some() {
             return Ok(FaultAction::Resolved);
         }
-        #[cfg(enable_vfs)]
         if let Some(page) = super::file_mapping::FilePage::at(&vma, base) {
             return Ok(FaultAction::ReadFile(page));
         }
