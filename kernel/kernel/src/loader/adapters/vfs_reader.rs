@@ -36,6 +36,8 @@ use blueos_loader::{
 #[must_use = "retain the open ELF file until its positional reads finish"]
 pub struct VfsElfReader {
     file: File,
+    // Disk inodes refer weakly to their mount. Demand faults can outlive the fd.
+    _filesystem: Option<alloc::sync::Arc<dyn crate::vfs::FileSystem>>,
     len: u64,
 }
 
@@ -48,7 +50,12 @@ impl VfsElfReader {
         let len = file
             .file_len()
             .map_err(|error| file_error(error, 0, 0, 0))?;
-        Ok(Self { file, len })
+        let filesystem = file.dcache().inode().fs();
+        Ok(Self {
+            file,
+            len,
+            _filesystem: filesystem,
+        })
     }
 }
 

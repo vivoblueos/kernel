@@ -16,7 +16,6 @@ use crate::{
     error::Error,
     vfs::{
         dcache::Dcache,
-        fs::FileSystem,
         inode_mode::{InodeFileType, InodeMode},
         mount::get_mount_manager,
         tmpfs::TmpFileSystem,
@@ -34,6 +33,7 @@ mod fatfs;
 pub mod fd_manager;
 mod file;
 mod fs;
+pub(crate) use fs::FileSystem;
 mod inode;
 mod inode_mode;
 mod mount;
@@ -49,6 +49,8 @@ pub mod syscalls;
 mod tmpfs;
 mod utils;
 use alloc::string::String;
+#[cfg(paging)]
+pub(crate) use file::MappedFile;
 pub use file::{AccessMode, File, FileOps};
 pub use path::open_path;
 #[cfg(enable_net)]

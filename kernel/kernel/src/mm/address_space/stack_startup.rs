@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Startup data for an eagerly backed, inactive initial user stack.
+//! Startup data for a demand-backed, inactive initial user stack.
 
 use super::{AddressSpaceState, UserStackLayout};
 use crate::{error, mm::paging::FrameAllocator};
@@ -122,10 +122,10 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     ) -> Result<UserStackStart, error::Error> {
         let layout = self.user_stack.ok_or(error::code::ENOENT)?;
         let plan = StartupPlan::new(layout, argv, envp, auxv)?;
-        // Check the whole image before modifying a single byte. Under the
-        // caller's state lock, all subsequent writes are guaranteed to fit
-        // live pages. This path needs no temporary heap buffer or user mapping.
-        self.validate_stack_write(plan.start.sp, layout.top() - plan.start.sp)?;
+        // Back only pages touched by the startup image. Check the whole image
+        // before modifying a byte; the caller holds the state lock throughout.
+        self.ensure_stack_pages(plan.start.sp, layout.top())?;
+        self.prepare_stack_write(plan.start.sp, layout.top() - plan.start.sp)?;
 
         self.write_stack_word(plan.start.sp, argv.len())?;
         let mut strings = layout.top();
@@ -208,6 +208,11 @@ mod tests {
         let allocator = fixture.frame_allocator();
         let mut state = AddressSpaceState::new(allocator).unwrap();
         let layout = state.init_user_stack(TOP, 2 * P).unwrap();
+        assert!(state.mapper.translate(layout.bottom()).is_none());
+        assert!(state.mapper.translate(layout.bottom() + P).is_none());
+        let before = allocator.frame_stats().unwrap();
+        let destination = layout.bottom() + P - 3;
+        state.write_user_stack(destination, b"cross-page").unwrap();
         let first = state.mapper.translate(layout.bottom()).unwrap().into_raw();
         let second = state
             .mapper
@@ -215,13 +220,11 @@ mod tests {
             .unwrap()
             .into_raw();
         assert_ne!(first + P, second);
-        let before = allocator.frame_stats().unwrap();
-        let destination = layout.bottom() + P - 3;
-        state.write_user_stack(destination, b"cross-page").unwrap();
         assert_eq!(read_bytes(&state, destination - 1, 12), b"\0cross-page\0");
         state.write_user_stack(layout.bottom(), b"B").unwrap();
         state.write_user_stack(layout.top() - 1, b"T").unwrap();
         state.write_user_stack(layout.top(), b"").unwrap();
+        let after_writes = allocator.frame_stats().unwrap();
         let original = read_bytes(&state, layout.bottom(), layout.size());
         for (address, bytes) in [
             (layout.guard_start(), &b"x"[..]),
@@ -238,7 +241,8 @@ mod tests {
         }
         assert_eq!(read_bytes(&state, layout.bottom(), layout.size()), original);
         assert!(state.mapper.translate(layout.guard_start()).is_none());
-        assert_eq!(allocator.frame_stats().unwrap(), before);
+        assert!(after_writes.allocated > before.allocated);
+        assert_eq!(allocator.frame_stats().unwrap(), after_writes);
         drop(state);
         assert_eq!(allocator.frame_stats().unwrap().free, 8);
     }
@@ -259,30 +263,24 @@ mod tests {
     }
 
     #[test]
-    fn user_stack_startup_rejects_missing_backing_before_writing() {
+    fn user_stack_kernel_writes_back_only_the_pages_they_touch() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let mut state = AddressSpaceState::new(fixture.frame_allocator()).unwrap();
         let layout = state.init_user_stack(TOP, 2 * P).unwrap();
         state.write_user_stack(TOP - P - 2, b"AB").unwrap();
         // SAFETY: the fixture exclusively owns this never-active space. Remove
-        // one page to exercise preflight failure; drop skips the missing leaf.
+        // a resident page to check that a later kernel write can back it again.
         unsafe {
             state
                 .mapper
                 .release_owned_range(VirtualAddress::new(TOP - P), P, || {})
         };
-        assert_eq!(
-            state.write_user_stack(TOP - P - 2, b"xxxx"),
-            Err(error::code::EIO)
-        );
-        assert_eq!(read_bytes(&state, TOP - P - 2, 2), b"AB");
-        let original = read_bytes(&state, layout.bottom(), P);
+        state.stack_pages.retain(|&addr| addr != TOP - P);
+        state.write_user_stack(TOP - P - 2, b"xxxx").unwrap();
+        assert_eq!(read_bytes(&state, TOP - P - 2, 4), b"xxxx");
         let long = vec![b'x'; P];
-        assert_eq!(
-            state.build_user_stack(&[&long], &[], &[]),
-            Err(error::code::EIO)
-        );
-        assert_eq!(read_bytes(&state, layout.bottom(), P), original);
+        state.build_user_stack(&[&long], &[], &[]).unwrap();
+        assert!(state.mapper.translate(layout.bottom()).is_some());
         drop(state);
         assert_eq!(fixture.frame_allocator().frame_stats().unwrap().free, 16);
     }
@@ -332,7 +330,12 @@ mod tests {
             .iter()
             .all(|b| *b == 0));
         assert!(state.mapper.translate(layout.guard_start()).is_none());
-        assert_eq!(allocator.frame_stats().unwrap(), before);
+        let after = allocator.frame_stats().unwrap();
+        assert!(after.allocated > before.allocated);
+        assert_eq!(state.stack_pages.len(), 2);
+        assert!(state.mapper.translate(layout.bottom()).is_none());
+        assert!(state.mapper.translate(layout.bottom() + P).is_some());
+        assert!(state.mapper.translate(layout.bottom() + 2 * P).is_some());
     }
 
     #[test]
