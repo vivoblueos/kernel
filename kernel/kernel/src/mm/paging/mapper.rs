@@ -75,7 +75,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         self.owns_tables = false;
     }
 
-    #[cfg(enable_vfs)]
     pub(crate) fn allocator(&self) -> &F {
         &self.allocator
     }

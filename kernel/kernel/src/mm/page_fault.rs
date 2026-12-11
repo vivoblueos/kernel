@@ -68,7 +68,6 @@ pub(crate) enum UserFaultError {
     OutOfMemory,
     #[cfg(enable_vfs)]
     BeyondEof,
-    #[cfg(enable_vfs)]
     FileIo,
 }
 

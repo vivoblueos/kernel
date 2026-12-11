@@ -19,6 +19,7 @@ use crate::{error, mm::MemFlags};
 pub(crate) enum MemoryBackend {
     Reserved,
     Anonymous,
+    Image(alloc::sync::Arc<crate::mm::image_allocator::ImageBacking>),
     #[cfg(enable_vfs)]
     File {
         source: alloc::sync::Arc<crate::vfs::MappedFile>,
