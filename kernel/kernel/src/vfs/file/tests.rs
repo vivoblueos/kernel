@@ -32,12 +32,15 @@ fn tmp_file(data: &[u8], access: AccessMode) -> (Arc<TmpFileSystem>, File) {
 }
 
 // Keep real tmpfs attributes, but control reads to exercise short I/O and errors.
-struct ReadInode {
+struct ReadInode<R> {
     inner: Arc<dyn InodeOps>,
-    read: fn(usize, &mut [u8], bool) -> Result<usize, Error>,
+    read: R,
 }
 
-impl InodeOps for ReadInode {
+impl<R> InodeOps for ReadInode<R>
+where
+    R: Fn(usize, &mut [u8], bool) -> Result<usize, Error> + Send + Sync + 'static,
+{
     fn read_at(&self, offset: usize, dst: &mut [u8], nonblock: bool) -> Result<usize, Error> {
         (self.read)(offset, dst, nonblock)
     }
@@ -59,7 +62,10 @@ impl InodeOps for ReadInode {
     }
 }
 
-fn with_reader(file: &File, read: fn(usize, &mut [u8], bool) -> Result<usize, Error>) -> File {
+fn with_reader(
+    file: &File,
+    read: impl Fn(usize, &mut [u8], bool) -> Result<usize, Error> + Send + Sync + 'static,
+) -> File {
     let inode = Arc::new(ReadInode {
         inner: file.dcache.inode().clone(),
         read,
@@ -208,4 +214,207 @@ fn exact_positional_read_rejects_offset_addition_overflow() {
     assert_eq!(file.read_exact_at(u64::MAX, &mut dst), Err(code::EOVERFLOW));
     assert_eq!(dst[0], b'x');
     assert_eq!(file.offset(), 1);
+}
+
+#[cfg(paging)]
+mod mappings {
+    use super::*;
+    use crate::mm::{
+        address_space::{AddressSpace, Backing, Placement, MMAP_MIN_DEFAULT as PAGE},
+        page_fault::{FaultAccess, PageFaultInfo, PageFaultKind, UserFaultError},
+        MemFlags, VirtualAddress,
+    };
+    use blueos_test_macro::test;
+
+    fn fault(space: &AddressSpace, addr: usize) -> Result<(), UserFaultError> {
+        space.resolve_page_fault(&PageFaultInfo {
+            access: FaultAccess::Read,
+            kind: Some(PageFaultKind::Translation),
+            fault_address: Some(VirtualAddress::new(addr)),
+            level: None,
+        })
+    }
+
+    #[test]
+    fn replaced_vma_discards_inflight_file_page() {
+        let (_fs, file) = tmp_file(b"source", AccessMode::O_RDONLY);
+        let space = Arc::new(AddressSpace::new().unwrap());
+        let weak = Arc::downgrade(&space);
+        let flags = MemFlags::USER | MemFlags::READ;
+        let file = with_reader(&file, move |_, dst, _| {
+            weak.upgrade()
+                .unwrap()
+                .map_private(
+                    Placement::Fixed {
+                        start: PAGE,
+                        replace: true,
+                    },
+                    PAGE,
+                    flags,
+                    Backing::Anonymous,
+                )
+                .unwrap();
+            dst.fill(0xa5);
+            Ok(dst.len())
+        });
+        space
+            .map_private(
+                Placement::Fixed {
+                    start: PAGE,
+                    replace: false,
+                },
+                PAGE,
+                flags,
+                Backing::File {
+                    source: file.mapping_source().unwrap(),
+                    offset: 0,
+                },
+            )
+            .unwrap();
+        fault(&space, PAGE).unwrap();
+        let mut byte = [0xff];
+        space.read_image(PAGE, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+    }
+
+    #[cfg(all(user_mode, target_arch = "aarch64"))]
+    core::arch::global_asm!(
+        ".pushsection .rodata",
+        ".balign 4",
+        "blueos_file_page_start:",
+        "mov w0, #42",
+        "str w0, [sp]",
+        "stur wzr, [sp, #-4]",
+        "1: b 1b",
+        "blueos_file_page_end:",
+        ".popsection",
+    );
+
+    #[cfg(all(user_mode, target_arch = "aarch64"))]
+    #[test]
+    fn el0_executes_private_file_page_on_first_fetch() {
+        use crate::{
+            process::{ProcessManager, ProcessState},
+            scheduler, thread,
+            time::Tick,
+        };
+        unsafe extern "C" {
+            static blueos_file_page_start: u8;
+            static blueos_file_page_end: u8;
+        }
+        let start = &raw const blueos_file_page_start;
+        let len = (&raw const blueos_file_page_end).addr() - start.addr();
+        // Both labels bound the immutable instruction sequence above.
+        let code = unsafe { core::slice::from_raw_parts(start, len) };
+        let (_fs, file) = tmp_file(code, AccessMode::O_RDONLY);
+        let manager = ProcessManager::get();
+        let process = manager
+            .create_process(Arc::downgrade(manager.root_process()))
+            .unwrap();
+        let space = process.address_space();
+        let stack = space.init_user_stack(PAGE).unwrap();
+        space
+            .map_private(
+                Placement::Fixed {
+                    start: PAGE,
+                    replace: false,
+                },
+                PAGE,
+                MemFlags::READ | MemFlags::EXECUTE | MemFlags::USER,
+                Backing::File {
+                    source: file.mapping_source().unwrap(),
+                    offset: 0,
+                },
+            )
+            .unwrap();
+        drop(file);
+        let task = thread::Builder::user(PAGE, stack.bottom())
+            .set_stack(thread::Stack::from_size(16384).unwrap())
+            .build();
+        assert!(process.add_thread(task.clone()));
+        scheduler::queue_ready_thread(thread::IDLE, task).unwrap();
+        // The user store just below the stack retires the process on its guard.
+        let deadline = Tick::after(Tick::from_millis(5000));
+        while process.state() != ProcessState::Dead {
+            assert!(!deadline.is_elapsed());
+            scheduler::yield_me();
+        }
+        let mut value = [0; 4];
+        space.read_image(stack.bottom(), &mut value).unwrap();
+        assert_eq!(u32::from_le_bytes(value), 42);
+    }
+
+    #[cfg(all(enable_process, enable_syscall, syscall_mode = "linux_abi"))]
+    #[test]
+    fn private_mmap_after_close_split_and_fork() {
+        use crate::{
+            process::ProcessManager,
+            scheduler,
+            sync::ConstBarrier,
+            syscall_handlers::{dispatch_syscall, Context},
+            thread::{Builder, Entry, IDLE},
+        };
+        use linux_syscalls::LinuxSysno;
+        let manager = ProcessManager::get();
+        let process = manager
+            .create_process(Arc::downgrade(manager.root_process()))
+            .unwrap();
+        let done = Arc::new(ConstBarrier::<2>::new());
+        let worker_done = done.clone();
+        let worker = Builder::new(Entry::Closure(alloc::boxed::Box::new(move || {
+            let mut data = alloc::vec![0u8; 3 * PAGE + 2];
+            data[PAGE] = 0x39;
+            data[3 * PAGE..].copy_from_slice(b"ok");
+            let (_fs, file) = tmp_file(&data, AccessMode::O_RDONLY);
+            let process = crate::process::current_process().unwrap();
+            let space = process.address_space();
+            let inode = file.dcache().inode().clone();
+            let fd = process.fd_manager().irqsave_lock().alloc_fd(Arc::new(file));
+            let addr = dispatch_syscall(&Context {
+                nr: LinuxSysno::Mmap as usize,
+                args: [0, 4 * PAGE, 3, 2, fd as usize, PAGE],
+            });
+            assert!((addr as isize) > 0);
+            assert_eq!(crate::vfs::syscalls::close(fd), 0);
+            assert!(space.read_image(addr, &mut [0]).is_err());
+            assert_eq!(
+                dispatch_syscall(&Context {
+                    nr: LinuxSysno::Munmap as usize,
+                    args: [addr + PAGE, PAGE, 0, 0, 0, 0]
+                }),
+                0
+            );
+            assert_eq!(fault(space, addr + PAGE), Err(UserFaultError::Unmapped));
+            fault(space, addr).unwrap();
+            let mut byte = [0];
+            space.read_image(addr, &mut byte).unwrap();
+            assert_eq!(byte, [0x39]);
+            space.write_image(addr, &[0x51]).unwrap();
+            let child = AddressSpace::new().unwrap();
+            child.duplicate_from(space).unwrap();
+            child.write_image(addr, &[0x77]).unwrap();
+            let mut parent_byte = [0];
+            space.read_image(addr, &mut parent_byte).unwrap();
+            assert_eq!(parent_byte, [0x51]);
+            assert_eq!(inode.read_at(PAGE, &mut byte, false).unwrap(), 1);
+            assert_eq!(byte, [0x39]);
+            let mut tail = [0xff; 3];
+            for owner in [space, &child] {
+                assert!(owner.read_image(addr + 2 * PAGE, &mut tail).is_err());
+                fault(owner, addr + 2 * PAGE).unwrap();
+                owner.read_image(addr + 2 * PAGE, &mut tail).unwrap();
+                assert_eq!(&tail, b"ok\0");
+                assert_eq!(
+                    fault(owner, addr + 3 * PAGE),
+                    Err(UserFaultError::BeyondEof)
+                );
+            }
+            worker_done.wait();
+        })))
+        .set_stack(crate::thread::Stack::from_size(16384).unwrap())
+        .build();
+        assert!(process.add_thread(worker.clone()));
+        scheduler::queue_ready_thread(IDLE, worker).unwrap();
+        done.wait();
+    }
 }
