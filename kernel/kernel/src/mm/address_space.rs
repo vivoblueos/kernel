@@ -16,6 +16,10 @@ extern crate alloc;
 
 #[cfg(paging)]
 mod anonymous;
+#[cfg(all(paging, enable_vfs))]
+mod file_mapping;
+#[cfg(paging)]
+pub(crate) use anonymous::Placement;
 #[cfg(paging)]
 mod user_stack;
 #[cfg(paging)]
@@ -52,14 +56,26 @@ pub const MMAP_MIN_DEFAULT: usize = PageEntry::PAGE_SIZE;
 #[cfg(not(paging))]
 pub const MMAP_MIN_DEFAULT: usize = 4096;
 
+#[cfg(paging)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Backing {
+    Reserved,
+    Anonymous,
+    #[cfg(enable_vfs)]
+    File {
+        source: alloc::sync::Arc<crate::vfs::MappedFile>,
+        offset: usize,
+    },
+}
+
 /// A contiguous virtual-address range `[start, end)`
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Vma {
     start: usize,
     end: usize,
     flags: MemFlags,
     #[cfg(paging)]
-    anonymous: bool,
+    backing: Backing,
 }
 
 impl Vma {
@@ -74,7 +90,7 @@ impl Vma {
             end,
             flags,
             #[cfg(paging)]
-            anonymous: false,
+            backing: Backing::Reserved,
         })
     }
 
@@ -135,7 +151,7 @@ struct AddressSpaceState<F: FrameAllocator> {
     mapper: PageMapper<F>,
     user_stack: Option<UserStackLayout>,
     stack_pages: Vec<usize>,
-    anonymous_pages: Vec<usize>,
+    private_pages: Vec<usize>,
     cow_pages: Vec<usize>,
     fork_shared_pages: Vec<usize>,
     heap_start: usize,
@@ -161,7 +177,7 @@ type State = AddressSpaceState;
 
 /// A process's independent virtual address space.
 ///
-/// A paging space owns its page tables, initial user stack and resident anonymous
+/// A paging space owns its page tables, initial user stack and resident private
 /// pages. The scheduler switches away from its root before the last owner drops.
 #[must_use = "dropping an address space releases its inactive mappings and tables"]
 pub struct AddressSpace {
@@ -395,7 +411,7 @@ impl AddressSpace {
     /// - [`error::code::EEXIST`] — the range overlaps an existing VMA.
     pub fn reserve(&self, start: usize, end: usize, flags: MemFlags) -> Result<Vma, error::Error> {
         let vma = Vma::new(start, end, flags)?;
-        self.insert(vma)?;
+        self.insert(vma.clone())?;
         Ok(vma)
     }
 
@@ -423,7 +439,7 @@ impl AddressSpace {
         use core::ops::Bound::{Excluded, Unbounded};
 
         let mut state = self.state.lock();
-        let current = state.vmas.get(&start).copied().ok_or(error::code::ENOENT)?;
+        let current = state.vmas.get(&start).ok_or(error::code::ENOENT)?;
         if state.manages_vma(start) {
             return Err(error::code::EBUSY);
         }
@@ -449,11 +465,7 @@ impl AddressSpace {
     /// - [`error::code::EBUSY`] — an operand is a managed user stack or guard.
     pub fn merge_with_next(&self, left_start: usize) -> Result<(), error::Error> {
         let mut state = self.state.lock();
-        let left = state
-            .vmas
-            .get(&left_start)
-            .copied()
-            .ok_or(error::code::ENOENT)?;
+        let left = state.vmas.get(&left_start).ok_or(error::code::ENOENT)?;
         if state.manages_vma(left_start) {
             return Err(error::code::EBUSY);
         }
@@ -464,7 +476,6 @@ impl AddressSpace {
         let right = state
             .vmas
             .get(&right_start)
-            .copied()
             .filter(|r| r.start() == right_start)
             .ok_or(error::code::ENOENT)?;
         if state.manages_vma(right_start) {
@@ -489,12 +500,12 @@ impl AddressSpace {
     /// - [`error::code::EBUSY`] — the target is a managed user stack or guard.
     pub fn split_at(&self, start: usize, addr: usize) -> Result<(), error::Error> {
         let mut state = self.state.lock();
-        let current = state.vmas.get(&start).copied().ok_or(error::code::ENOENT)?;
+        let current = state.vmas.get(&start).ok_or(error::code::ENOENT)?;
         if state.manages_vma(start) {
             return Err(error::code::EBUSY);
         }
-        let vmas = &mut state.vmas;
         let (old_end, flags) = (current.end(), current.flags());
+        let vmas = &mut state.vmas;
         if addr >= old_end {
             return Err(error::code::EINVAL);
         }
@@ -510,7 +521,7 @@ impl AddressSpace {
         let vmas = &state.vmas;
         vmas.range(..=addr)
             .next_back()
-            .map(|(_, vma)| *vma)
+            .map(|(_, vma)| vma.clone())
             .filter(|vma| vma.contains(addr))
     }
 
@@ -561,7 +572,12 @@ impl AddressSpace {
         let mut vmas = Vec::new();
         vmas.try_reserve(parent_state.vmas.len())
             .map_err(|_| error::code::ENOMEM)?;
-        vmas.extend(parent_state.vmas.iter().map(|(&start, vma)| (start, *vma)));
+        vmas.extend(
+            parent_state
+                .vmas
+                .iter()
+                .map(|(&start, vma)| (start, vma.clone())),
+        );
         let mut stack_pages = Vec::new();
         stack_pages
             .try_reserve(parent_state.stack_pages.len())
@@ -586,9 +602,9 @@ impl AddressSpace {
                 if Self::overlaps(&state.vmas, start, end) {
                     return Err(error::code::EEXIST);
                 }
-                state.vmas.insert(start, vma);
-                if vma.anonymous {
-                    state.copy_anonymous_pages(&mut parent_state, vma)?;
+                state.vmas.insert(start, vma.clone());
+                if vma.backing != Backing::Reserved {
+                    state.copy_private_pages(&mut parent_state, vma)?;
                     continue;
                 }
                 if parent_stack.is_some_and(|stack| start == stack.bottom() && end == stack.top()) {
@@ -857,7 +873,7 @@ mod tests {
         let space = AddressSpace::new().unwrap();
         let end = space.user_end();
         let last = space.reserve(end - 1, end, MemFlags::READ).unwrap();
-        assert_eq!(space.find_containing(end - 1), Some(last));
+        assert_eq!(space.find_containing(end - 1), Some(last.clone()));
         assert!(space.find_containing(end).is_none());
         assert!(space.remove(end).is_none());
         assert_eq!(
