@@ -14,7 +14,7 @@
 
 //! Initial user-stack backing and layout for inactive address spaces.
 
-use super::{AddressSpace, AddressSpaceState, Backing, PageEntry, Vma};
+use super::{vma::MemoryBackend, AddressSpace, AddressSpaceState, PageEntry, Vma};
 use crate::{
     error,
     mm::{
@@ -193,7 +193,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     pub(super) fn manages_vma(&self, start: usize) -> bool {
         self.vmas
             .get(&start)
-            .is_some_and(|vma| vma.backing != Backing::Reserved)
+            .is_some_and(|vma| vma.backend != MemoryBackend::Reserved)
             || self
                 .user_stack
                 .is_some_and(|layout| start == layout.guard_start() || start == layout.bottom())
@@ -342,7 +342,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         if !self
             .vmas
             .get(&start)
-            .is_some_and(|vma| vma.backing == Backing::Reserved && vma.len() == len)
+            .is_some_and(|vma| vma.backend == MemoryBackend::Reserved && vma.len() == len)
         {
             return;
         }
@@ -380,7 +380,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .vmas
             .range(..=start)
             .next_back()
-            .is_some_and(|(_, vma)| vma.backing == Backing::Reserved && end <= vma.end());
+            .is_some_and(|(_, vma)| vma.backend == MemoryBackend::Reserved && end <= vma.end());
         if !in_image {
             return Err(error::code::EINVAL);
         }
