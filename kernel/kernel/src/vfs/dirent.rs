@@ -22,7 +22,7 @@ use crate::{
 use core::{
     ffi::{CStr, FromBytesUntilNulError},
     marker::PhantomData,
-    mem::{align_of, offset_of, size_of, transmute},
+    mem::{align_of, offset_of, size_of},
 };
 
 /// File type enum
@@ -56,8 +56,19 @@ impl From<InodeFileType> for DirentType {
 }
 
 impl From<u8> for DirentType {
+    /// Bytes that are not a known `d_type` value map to `Unknown`.
     fn from(value: u8) -> Self {
-        unsafe { transmute(value) }
+        match value {
+            1 => DirentType::Fifo,
+            2 => DirentType::Chr,
+            4 => DirentType::Dir,
+            6 => DirentType::Blk,
+            8 => DirentType::Reg,
+            10 => DirentType::Lnk,
+            12 => DirentType::Sock,
+            14 => DirentType::Wht,
+            _ => DirentType::Unknown,
+        }
     }
 }
 
@@ -116,7 +127,7 @@ impl Dirent {
 
     /// Get the file type
     pub fn type_(&self) -> DirentType {
-        unsafe { transmute(self.d_type) }
+        DirentType::from(self.d_type)
     }
 
     /// Get the length of the dirent
@@ -201,6 +212,26 @@ impl<'a> DirBufferReader<'a> {
 mod tests {
     use super::*;
     use blueos_test_macro::test;
+
+    #[test]
+    fn dirent_type_from_u8() {
+        for t in [
+            DirentType::Unknown,
+            DirentType::Fifo,
+            DirentType::Chr,
+            DirentType::Dir,
+            DirentType::Blk,
+            DirentType::Reg,
+            DirentType::Lnk,
+            DirentType::Sock,
+            DirentType::Wht,
+        ] {
+            assert_eq!(DirentType::from(t as u8), t);
+        }
+        for value in [3u8, 5, 7, 15, 255] {
+            assert_eq!(DirentType::from(value) as u8, DirentType::Unknown as u8);
+        }
+    }
 
     #[test]
     fn test_dirent() {
