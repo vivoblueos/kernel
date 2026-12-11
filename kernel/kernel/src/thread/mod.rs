@@ -667,6 +667,15 @@ impl Thread {
         me as *const Self as usize
     }
 
+    /// Defer involuntary preemption of the calling thread while `f` runs.
+    /// Interrupts remain in their current state. To stay on this CPU, the
+    /// closure must also avoid blocking or explicitly yielding.
+    #[inline]
+    pub fn with_preemption_disabled<R>(f: impl FnOnce() -> R) -> R {
+        let _guard = Self::try_preempt_me();
+        f()
+    }
+
     #[inline]
     pub(crate) fn try_preempt_me() -> PreemptGuard {
         let current = scheduler::current_thread();
