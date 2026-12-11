@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::VCPU_MANAGER;
-use crate::sync::SpinLock;
+use crate::sync::SpinLockIrq;
 use aarch64_cpu::{
     asm::barrier::{isb, SY},
     registers::{
@@ -113,19 +113,19 @@ impl VgicRedistributor {
 }
 
 pub struct Vgic {
-    pub dist: SpinLock<VgicDistributor>,
-    pub redists: [SpinLock<VgicRedistributor>; MAX_VCPUS],
+    pub dist: SpinLockIrq<VgicDistributor>,
+    pub redists: [SpinLockIrq<VgicRedistributor>; MAX_VCPUS],
 }
 
 impl Vgic {
     pub const fn new() -> Self {
         Self {
-            dist: SpinLock::new(VgicDistributor::new()),
+            dist: SpinLockIrq::new(VgicDistributor::new()),
             redists: [
-                SpinLock::new(VgicRedistributor::new()),
-                SpinLock::new(VgicRedistributor::new()),
-                SpinLock::new(VgicRedistributor::new()),
-                SpinLock::new(VgicRedistributor::new()),
+                SpinLockIrq::new(VgicRedistributor::new()),
+                SpinLockIrq::new(VgicRedistributor::new()),
+                SpinLockIrq::new(VgicRedistributor::new()),
+                SpinLockIrq::new(VgicRedistributor::new()),
             ],
         }
     }

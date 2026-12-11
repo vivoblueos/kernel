@@ -208,7 +208,8 @@ impl<T, const N: usize> ChanInner<T, N> {
         // Wake consumer.
         self.notify.fetch_add(1, Ordering::Release);
         atomic_wake(&self.notify, usize::MAX).ignore_result();
-        if let Some(w) = self.recv_waker.lock().take() {
+        let waker = self.recv_waker.lock().take();
+        if let Some(w) = waker {
             w.wake();
         }
         Ok(())
@@ -227,7 +228,8 @@ impl<T, const N: usize> ChanInner<T, N> {
         // Wake producer.
         self.notify.fetch_add(1, Ordering::Release);
         atomic_wake(&self.notify, usize::MAX).ignore_result();
-        if let Some(w) = self.send_waker.lock().take() {
+        let waker = self.send_waker.lock().take();
+        if let Some(w) = waker {
             w.wake();
         }
         Ok(val)
@@ -237,10 +239,12 @@ impl<T, const N: usize> ChanInner<T, N> {
         if self.disconnected.swap(1, Ordering::Release) == 0 {
             self.notify.fetch_add(1, Ordering::Release);
             atomic_wake(&self.notify, usize::MAX).ignore_result();
-            if let Some(w) = self.send_waker.lock().take() {
+            let waker = self.send_waker.lock().take();
+            if let Some(w) = waker {
                 w.wake();
             }
-            if let Some(w) = self.recv_waker.lock().take() {
+            let waker = self.recv_waker.lock().take();
+            if let Some(w) = waker {
                 w.wake();
             }
         }
