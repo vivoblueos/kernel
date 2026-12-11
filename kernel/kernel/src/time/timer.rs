@@ -619,7 +619,13 @@ mod tests {
     #[test]
     fn test_periodic_swtm() {
         let counter = Arc::new(AtomicUsize::new(0));
-        let callback = create_test_callback(&counter);
+        let callback = {
+            let counter = counter.clone();
+            TimerCallback::Do(Box::new(move || {
+                counter.fetch_add(1, Ordering::Release);
+                crate::sync::wake(&counter);
+            }))
+        };
         let base_deadline = Tick::after(Tick(5));
         let r = Repeat {
             base_deadline,
@@ -633,9 +639,10 @@ mod tests {
             tm.callback = callback;
             iou = add_soft_timer(&mut tm).unwrap();
             scheduler::suspend_me_until::<()>(base_deadline.add(Tick(21)), None);
+            crate::sync::wait_until(3, &counter);
             iou = remove_soft_timer(iou).unwrap();
         });
-        assert_eq!(counter.load(Ordering::Relaxed), 3);
+        assert_eq!(counter.load(Ordering::Acquire), 3);
     }
 
     #[test]
@@ -828,7 +835,13 @@ mod tests {
             hwtm.callback = callback1;
             let mut swtm = Timer::new();
             swtm.mode = TimerMode::Deadline(deadline);
-            let callback2 = create_test_callback(&counter2);
+            let callback2 = {
+                let counter = counter2.clone();
+                TimerCallback::Do(Box::new(move || {
+                    counter.fetch_add(1, Ordering::Release);
+                    crate::sync::wake(&counter);
+                }))
+            };
             swtm.callback = callback2;
             hwiou = add_hard_timer(&mut hwtm).unwrap();
             swiou = add_soft_timer(&mut swtm).unwrap();
@@ -837,7 +850,8 @@ mod tests {
             scheduler::suspend_me_until::<()>(deadline, None);
             assert_eq!(counter1.load(Ordering::Relaxed), 1);
             scheduler::suspend_me_until::<()>(deadline.add(Tick(1)), None);
-            assert_eq!(counter2.load(Ordering::Relaxed), 1);
+            crate::sync::wait_until(1, &counter2);
+            assert_eq!(counter2.load(Ordering::Acquire), 1);
             {
                 let mut w = unsafe { &SW_TIMER_WORKER.timers }.irqsave_lock();
                 let res = w.next_deadline();
