@@ -30,9 +30,7 @@ use crate::{
         },
         MemFlags, VirtualAddress,
     },
-    vfs::MappedFile,
 };
-use alloc::sync::Arc;
 use blueos_loader::{
     memory::{TargetAddress, TargetRange},
     CodeCache,
@@ -40,9 +38,7 @@ use blueos_loader::{
 
 fn read_frame<'a>(
     allocator: &'a FirstFitFrameAllocator,
-    file: &MappedFile,
-    offset: usize,
-    flags: MemFlags,
+    page: &FilePage,
 ) -> Result<FrameAllocation<'a>, UserFaultError> {
     let frame = allocator
         .alloc_zeroed_frame()
@@ -50,14 +46,23 @@ fn read_frame<'a>(
     let addr = kernel_phys_to_virt(frame.address()).into_raw();
     // The guard exclusively owns this initialized page throughout the read.
     let bytes = unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, PageEntry::PAGE_SIZE) };
-    if file
-        .read_page(offset, bytes)
-        .map_err(|_| UserFaultError::FileIo)?
-        == 0
-    {
-        return Err(UserFaultError::BeyondEof);
+    match &page.backing {
+        #[cfg(enable_vfs)]
+        MemoryBackend::File { source, offset } => {
+            if source
+                .read_page(*offset, bytes)
+                .map_err(|_| UserFaultError::FileIo)?
+                == 0
+            {
+                return Err(UserFaultError::BeyondEof);
+            }
+        }
+        MemoryBackend::Image(image) => image
+            .read(page.base, bytes)
+            .map_err(|_| UserFaultError::FileIo)?,
+        _ => return Err(UserFaultError::Unsupported),
     }
-    if flags.contains(MemFlags::EXECUTE) {
+    if page.flags.contains(MemFlags::EXECUTE) {
         crate::arch::Aarch64CodeCache::new()
             .synchronize(TargetRange::new(
                 TargetAddress::new(addr as u64),
@@ -72,20 +77,24 @@ fn read_frame<'a>(
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct FilePage {
     base: usize,
-    offset: usize,
-    source: Arc<MappedFile>,
+    backing: MemoryBackend,
     flags: MemFlags,
 }
 
 impl FilePage {
     pub(super) fn at(vma: &Vma, base: usize) -> Option<Self> {
-        let MemoryBackend::File { source, offset } = &vma.backend else {
-            return None;
+        let backing = match &vma.backend {
+            #[cfg(enable_vfs)]
+            MemoryBackend::File { source, offset } => MemoryBackend::File {
+                source: source.clone(),
+                offset: offset + (base - vma.start()),
+            },
+            MemoryBackend::Image(image) => MemoryBackend::Image(image.clone()),
+            _ => return None,
         };
         Some(Self {
             base,
-            offset: offset + (base - vma.start()),
-            source: source.clone(),
+            backing,
             flags: vma.flags(),
         })
     }
@@ -96,7 +105,7 @@ impl FilePage {
         space: &AddressSpace,
         allocator: &FirstFitFrameAllocator,
     ) -> Result<bool, UserFaultError> {
-        let frame = read_frame(allocator, &self.source, self.offset, self.flags);
+        let frame = read_frame(allocator, self);
         let mut state = space.state.irqsave_lock();
         let current = state
             .vmas
