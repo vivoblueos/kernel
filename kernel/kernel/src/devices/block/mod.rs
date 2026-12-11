@@ -12,11 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{
-    devices::{Device, DeviceClass, DeviceId, DeviceManager},
-    sync::SpinLock,
-};
-use alloc::{string::String, sync::Arc, vec};
+use crate::devices::{io_lock::DeviceLock, Device, DeviceClass, DeviceId, DeviceManager};
+use alloc::{boxed::Box, string::String, sync::Arc, vec};
 use core::cmp::min;
 use embedded_io::{Error as IOError, ErrorKind};
 
@@ -141,15 +138,13 @@ impl<H: Hal> BlockDriverOps for VirtIOBlk<H, SomeTransport<'static>> {
 pub fn init_virtio_block(
     driver: VirtIOBlk<VirtioHal, SomeTransport<'static>>,
 ) -> Result<(), ErrorKind> {
-    let block = Block::<BlockError<virtio_drivers::Error>, SECTOR_SIZE>::new(
-        VIRTUAL_STORAGE_NAME,
-        Arc::new(SpinLock::new(driver)),
-    )?;
+    let block =
+        Block::<BlockError<virtio_drivers::Error>, SECTOR_SIZE>::new(VIRTUAL_STORAGE_NAME, driver)?;
     DeviceManager::get().register_device(String::from(VIRTUAL_STORAGE_NAME), Arc::new(block))
 }
 
 pub struct Block<E: embedded_io::Error, const SECTOR_SIZE: usize> {
-    driver: Arc<SpinLock<dyn BlockDriverOps<Error = E>>>,
+    driver: Box<DeviceLock<dyn BlockDriverOps<Error = E>>>,
     name: String,
     total_size: u64, // in bytes
 }
@@ -157,15 +152,14 @@ pub struct Block<E: embedded_io::Error, const SECTOR_SIZE: usize> {
 impl<E: embedded_io::Error, const SECTOR_SIZE: usize> Block<E, SECTOR_SIZE> {
     pub fn new(
         name: &str,
-        driver: Arc<SpinLock<dyn BlockDriverOps<Error = E>>>,
+        driver: impl BlockDriverOps<Error = E> + 'static,
     ) -> Result<Self, ErrorKind> {
         let total_size = driver
-            .lock()
             .capacity()
             .checked_mul(SECTOR_SIZE as u64)
             .ok_or(ErrorKind::InvalidInput)?;
         Ok(Block {
-            driver,
+            driver: Box::new(DeviceLock::new(driver)),
             name: String::from(name),
             total_size,
         })
@@ -330,7 +324,7 @@ mod block_tests {
 
     #[test]
     fn test_block_new_rejects_total_size_overflow() {
-        let driver = Arc::new(SpinLock::new(CapacityDriver(u64::MAX)));
+        let driver = CapacityDriver(u64::MAX);
         let result = Block::<TestError, 2>::new("overflow", driver);
         assert_eq!(result.err(), Some(ErrorKind::InvalidInput));
     }

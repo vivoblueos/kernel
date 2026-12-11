@@ -38,7 +38,7 @@ use crate::{
         DROM_VADDR_BASE, DROM_VADDR_END, IROM_VADDR_BASE, LOADABLE_REGION_BASE,
         LOADABLE_REGION_END, LOADABLE_REGION_SIZE,
     },
-    sync::SpinLock,
+    sync::SpinLockIrq,
 };
 // 64 KB. Hardware constrains vaddr%PAGE == paddr%PAGE.
 pub use crate::boards::FLASH_MMU_PAGE_SIZE;
@@ -94,7 +94,7 @@ impl MmapState {
     }
 }
 
-static MMAP_STATE: SpinLock<MmapState> = SpinLock::new(MmapState::new());
+static MMAP_STATE: SpinLockIrq<MmapState> = SpinLockIrq::new(MmapState::new());
 
 #[inline(always)]
 fn instruction_fence() {
@@ -148,7 +148,7 @@ pub fn map_exec(physical_offset: u32, size: usize) -> Result<ExecMapping, MapErr
         .ok_or(MapError::Overflow)?;
 
     let handle = {
-        let mut state = MMAP_STATE.irqsave_lock();
+        let mut state = MMAP_STATE.lock();
         if state.irom_handle.is_some() || state.drom_handle.is_some() || state.busy {
             return Err(MapError::AlreadyMapped);
         }
@@ -166,7 +166,7 @@ pub fn map_exec(physical_offset: u32, size: usize) -> Result<ExecMapping, MapErr
         let num_pages = (mapped_size / FLASH_MMU_PAGE_SIZE as usize) as u32;
         let rc = unsafe { esp32_rom::rom_mmu_map(mapped_page_address, page_base, num_pages) };
         if rc != 0 {
-            let mut state = MMAP_STATE.irqsave_lock();
+            let mut state = MMAP_STATE.lock();
             state.irom_handle = None;
             state.busy = false;
             return Err(MapError::OutOfRange);
@@ -185,7 +185,7 @@ pub fn map_exec(physical_offset: u32, size: usize) -> Result<ExecMapping, MapErr
                 esp32_rom::rom_invalidate_icache_all();
             }
             instruction_fence();
-            let mut state = MMAP_STATE.irqsave_lock();
+            let mut state = MMAP_STATE.lock();
             state.irom_handle = None;
             state.busy = false;
             return Err(MapError::OutOfRange);
@@ -198,7 +198,7 @@ pub fn map_exec(physical_offset: u32, size: usize) -> Result<ExecMapping, MapErr
     instruction_fence();
 
     {
-        let mut state = MMAP_STATE.irqsave_lock();
+        let mut state = MMAP_STATE.lock();
         state.busy = false;
     }
     Ok(ExecMapping {
@@ -213,7 +213,7 @@ pub fn map_exec(physical_offset: u32, size: usize) -> Result<ExecMapping, MapErr
 
 pub fn unmap_exec(mapping: &ExecMapping) -> Result<(), MapError> {
     {
-        let mut state = MMAP_STATE.irqsave_lock();
+        let mut state = MMAP_STATE.lock();
         if state.busy {
             return Err(MapError::InvalidHandle);
         }
@@ -240,7 +240,7 @@ pub fn unmap_exec(mapping: &ExecMapping) -> Result<(), MapError> {
     }
     instruction_fence();
     {
-        let mut state = MMAP_STATE.irqsave_lock();
+        let mut state = MMAP_STATE.lock();
         state.irom_handle = None;
         state.busy = false;
     }
@@ -287,7 +287,7 @@ pub fn map_drom(
     }
 
     let handle = {
-        let mut state = MMAP_STATE.irqsave_lock();
+        let mut state = MMAP_STATE.lock();
         if state.busy {
             return Err(MapError::AlreadyMapped);
         }
@@ -309,7 +309,7 @@ pub fn map_drom(
         let num_pages = (mapped_size / FLASH_MMU_PAGE_SIZE as usize) as u32;
         let rc = unsafe { esp32_rom::rom_mmu_map_d(mapped_page_vaddr, page_base, num_pages) };
         if rc != 0 {
-            let mut state = MMAP_STATE.irqsave_lock();
+            let mut state = MMAP_STATE.lock();
             state.drom_handle = None;
             state.busy = false;
             return Err(MapError::OutOfRange);
@@ -322,7 +322,7 @@ pub fn map_drom(
     instruction_fence();
 
     {
-        let mut state = MMAP_STATE.irqsave_lock();
+        let mut state = MMAP_STATE.lock();
         state.busy = false;
     }
     Ok(DromMapping {
@@ -336,7 +336,7 @@ pub fn map_drom(
 /// Release the D-bus (DROM) mapping. Caller must not read from the range after.
 pub fn unmap_drom(mapping: &DromMapping) -> Result<(), MapError> {
     {
-        let mut state = MMAP_STATE.irqsave_lock();
+        let mut state = MMAP_STATE.lock();
         if state.busy {
             return Err(MapError::InvalidHandle);
         }
@@ -362,7 +362,7 @@ pub fn unmap_drom(mapping: &DromMapping) -> Result<(), MapError> {
     }
     instruction_fence();
     {
-        let mut state = MMAP_STATE.irqsave_lock();
+        let mut state = MMAP_STATE.lock();
         state.drom_handle = None;
         state.busy = false;
     }

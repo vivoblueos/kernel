@@ -14,7 +14,7 @@
 
 use crate::{
     mm::{kernel_virt_to_phys, VirtualAddress},
-    sync::spinlock::SpinLock,
+    sync::spinlock::SpinLockIrq,
 };
 use allocator_crate::buddy::{
     BuddyAllocator, BuddyInitError, BuddyMemoryInfo, PAGE_SHIFT, PAGE_SIZE,
@@ -149,14 +149,14 @@ impl BuddyTranslation {
 
 /// Kernel synchronization and physical-address wrapper for the raw buddy.
 pub(in crate::allocator) struct BuddyHeap {
-    allocator: SpinLock<BuddyAllocator>,
+    allocator: SpinLockIrq<BuddyAllocator>,
     translation: UnsafeCell<BuddyTranslation>,
 }
 
 impl BuddyHeap {
     pub(in crate::allocator) const fn new() -> Self {
         Self {
-            allocator: SpinLock::new(BuddyAllocator::new()),
+            allocator: SpinLockIrq::new(BuddyAllocator::new()),
             translation: UnsafeCell::new(BuddyTranslation::new()),
         }
     }
@@ -181,7 +181,7 @@ impl BuddyHeap {
                 .expect("invalid kernel buddy metadata layout");
         let metadata_ptr = NonNull::new(buddy_layout.metadata_virt_start as *mut u8)
             .expect("buddy metadata pointer must not be null");
-        let mut allocator = self.allocator.irqsave_lock();
+        let mut allocator = self.allocator.lock();
         unsafe {
             allocator.init(
                 metadata_ptr,
@@ -204,15 +204,12 @@ impl BuddyHeap {
     }
 
     pub(in crate::allocator) fn alloc_pages_phys_addr(&self, order: usize) -> Option<usize> {
-        let frame = self.allocator.irqsave_lock().alloc_pages(order)?;
+        let frame = self.allocator.lock().alloc_pages(order)?;
         self.translation().pfn_to_phys(frame.pfn())
     }
 
     pub(in crate::allocator) fn alloc_pages_pfn(&self, order: usize) -> Option<usize> {
-        self.allocator
-            .irqsave_lock()
-            .alloc_pages(order)
-            .map(|f| f.pfn())
+        self.allocator.lock().alloc_pages(order).map(|f| f.pfn())
     }
 
     #[allow(dead_code)]
@@ -223,7 +220,7 @@ impl BuddyHeap {
     ) -> Option<usize> {
         let frame = self
             .allocator
-            .irqsave_lock()
+            .lock()
             .alloc_pages_aligned(order, align_order)?;
         self.translation().pfn_to_phys(frame.pfn())
     }
@@ -238,7 +235,7 @@ impl BuddyHeap {
         let pfn = self
             .phys_to_pfn(phys_addr)
             .expect("invalid physical address passed to buddy free");
-        unsafe { self.allocator.irqsave_lock().free_pages_pfn(pfn, order) };
+        unsafe { self.allocator.lock().free_pages_pfn(pfn, order) };
     }
 
     /// Release a physical block after obtaining its order from buddy metadata.
@@ -253,7 +250,7 @@ impl BuddyHeap {
         phys_addr: usize,
     ) -> Option<usize> {
         let pfn = self.phys_to_pfn(phys_addr)?;
-        let mut allocator = self.allocator.irqsave_lock();
+        let mut allocator = self.allocator.lock();
         let order = allocator.pfn_to_order(pfn)?;
         // SAFETY: The caller supplies a live allocation; its order was read under the lock.
         unsafe { allocator.free_pages_pfn(pfn, order) };
@@ -263,13 +260,13 @@ impl BuddyHeap {
     pub(in crate::allocator) fn phys_to_size(&self, phys_addr: usize) -> Option<usize> {
         let pfn = self.phys_to_pfn(phys_addr)?;
         self.allocator
-            .irqsave_lock()
+            .lock()
             .pfn_to_order(pfn)
             .map(|order| PAGE_SIZE << order)
     }
 
     pub(in crate::allocator) fn get_max_free_block_size(&self) -> usize {
-        self.allocator.irqsave_lock().max_free_block_size()
+        self.allocator.lock().max_free_block_size()
     }
 
     /// Release pages by PFN.
@@ -280,7 +277,7 @@ impl BuddyHeap {
     /// `order` must match its allocation order, and the block must be released
     /// exactly once.
     pub(in crate::allocator) unsafe fn free_pages_pfn(&self, pfn: usize, order: usize) {
-        unsafe { self.allocator.irqsave_lock().free_pages_pfn(pfn, order) };
+        unsafe { self.allocator.lock().free_pages_pfn(pfn, order) };
     }
 
     pub(in crate::allocator) fn phys_to_pfn(&self, phys_addr: usize) -> Option<usize> {
@@ -293,7 +290,7 @@ impl BuddyHeap {
 
     #[allow(dead_code)]
     pub(in crate::allocator) fn memory_info(&self) -> BuddyMemoryInfo {
-        self.allocator.irqsave_lock().memory_info()
+        self.allocator.lock().memory_info()
     }
 
     #[cfg(test)]
@@ -317,7 +314,7 @@ impl BuddyHeap {
         metadata: NonNull<u8>,
         metadata_len: usize,
     ) -> Result<(), BuddyInitError> {
-        let mut allocator = self.allocator.irqsave_lock();
+        let mut allocator = self.allocator.lock();
         unsafe {
             allocator.init(
                 metadata,

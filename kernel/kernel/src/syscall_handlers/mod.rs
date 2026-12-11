@@ -684,8 +684,8 @@ fn fork_impl() -> core::ffi::c_long {
         .build();
 
         {
-            let mut w = child_thread.lock();
-            let dst = w.saved_sp() as *mut ArchContext;
+            let _guard = child_thread.lock();
+            let dst = child_thread.saved_sp() as *mut ArchContext;
             unsafe { core::ptr::write(dst, child_ctx) };
         }
 
@@ -853,7 +853,7 @@ fn execve_impl(
         let sp = start.sp();
 
         // --- 5. Commit: swap address space + overwrite saved context -------
-        let _irq = crate::support::DisableInterruptGuard::new();
+        let irq = crate::support::DisableInterruptGuard::new();
         // Capture the new root PA before `new_aspace` is moved into the process.
         let new_aspace_root = new_aspace.root_address();
         let _old_aspace = proc.replace_address_space(new_aspace);
@@ -864,7 +864,7 @@ fn execve_impl(
         // --- 6. Close close-on-exec file descriptors -----------------------
         #[cfg(enable_vfs)]
         {
-            proc.fd_manager().irqsave_lock().close_cloexec_fds();
+            proc.fd_manager().lock_with(&irq).close_cloexec_fds();
         }
 
         // Keep the loaded image's backing mapping alive for the life of the

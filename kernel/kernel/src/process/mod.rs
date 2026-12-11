@@ -18,7 +18,7 @@ use crate::{
     error::Error,
     mm::address_space::AddressSpace,
     scheduler,
-    sync::SpinLock,
+    sync::{RwSpinLock, SpinLockIrq},
     thread::{Thread, ThreadList, ThreadNode},
 };
 use alloc::{
@@ -40,18 +40,18 @@ pub fn current_process() -> Option<Arc<Process>> {
 }
 
 pub struct ProcessTable {
-    table: SpinLock<BTreeMap<Pid, Arc<Process>>>,
+    table: SpinLockIrq<BTreeMap<Pid, Arc<Process>>>,
 }
 
 impl ProcessTable {
     pub const fn new() -> Self {
         Self {
-            table: SpinLock::new(BTreeMap::new()),
+            table: SpinLockIrq::new(BTreeMap::new()),
         }
     }
 
     pub fn insert(&self, process: Arc<Process>) -> Arc<Process> {
-        let mut t = self.table.irqsave_lock();
+        let mut t = self.table.lock();
         let pid = process.pid();
         assert!(
             t.insert(pid, Arc::clone(&process)).is_none(),
@@ -62,13 +62,13 @@ impl ProcessTable {
     }
 
     pub fn get(&self, pid: Pid) -> Option<Arc<Process>> {
-        self.table.irqsave_lock().get(&pid).cloned()
+        self.table.lock().get(&pid).cloned()
     }
 
     /// Remove a process from the table, dropping the table's strong ref.
     /// `None` if the pid was absent.
     pub fn remove(&self, pid: Pid) -> Option<Arc<Process>> {
-        self.table.irqsave_lock().remove(&pid)
+        self.table.lock().remove(&pid)
     }
 }
 
@@ -238,14 +238,14 @@ pub struct Process {
     // Parent/child topology. Read with `irqsave_read()`, mutate with
     // `irqsave_write()`. Never hold two processes' topology locks at once
     // (see `ProcessManager::create_process`/`destroy_process`).
-    topology: SpinLock<ProcessTopology>,
+    topology: RwSpinLock<ProcessTopology>,
     // The threads owned by this process.
-    threads: SpinLock<ThreadList>,
+    threads: SpinLockIrq<ThreadList>,
     // This process's independent address space.
     address_space: Arc<AddressSpace>,
     // This process's open-file table.
     #[cfg(enable_vfs)]
-    fd_manager: SpinLock<FdManager>,
+    fd_manager: SpinLockIrq<FdManager>,
 }
 
 // SAFETY: `Process` would otherwise be `!Send` only because `threads` holds a
@@ -253,9 +253,9 @@ pub struct Process {
 // a raw `NonNull`). A process never actually migrates across cores by being
 // *moved* as a Rust value: once created it is pinned behind an `Arc` whose
 // storage is never moved or dropped, and every field that can be touched
-// concurrently (`topology`, `threads`, `fd_manager`) is already guarded by a
-// `SpinLock` whose irqsave read/write guards serialize access. The remaining
-// fields (`pid`, `address_space`) are `Send + Sync`. So it is sound to move the owning
+// concurrently (`topology`, `threads`, `fd_manager`) is guarded by an IRQ-safe
+// lock. The remaining fields (`pid`, `address_space`) are `Send + Sync`.
+// So it is sound to move the owning
 // `Arc<Process>` between threads and to share `&Process` across cores — which
 // the scheduler already relies on for the root process. This unlocks
 // `Once<Arc<Process>>` (the `root` field) and `Once<ProcessManager>` as
@@ -267,25 +267,25 @@ impl Process {
     pub fn new(pid: Pid, parent: Weak<Process>) -> Result<Arc<Self>, crate::error::Error> {
         let arc = Arc::new(Self {
             pid,
-            topology: SpinLock::new(ProcessTopology {
+            topology: RwSpinLock::new(ProcessTopology {
                 parent,
                 children: BTreeMap::new(),
                 state: ProcessState::Alive,
             }),
-            threads: SpinLock::new(ThreadList::new()),
+            threads: SpinLockIrq::new(ThreadList::new()),
             address_space: Arc::new(AddressSpace::new()?),
 
             #[cfg(enable_vfs)]
-            fd_manager: SpinLock::new(FdManager::new()),
+            fd_manager: SpinLockIrq::new(FdManager::new()),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable by any
         // other thread, so this `&mut Process` aliases no live reference.
         let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
         #[cfg(enable_vfs)]
         {
-            p.fd_manager.irqsave_lock().init_stdio()?;
+            p.fd_manager.lock().init_stdio()?;
         }
-        p.threads.irqsave_lock().init();
+        p.threads.lock().init();
         Ok(arc)
     }
 
@@ -295,19 +295,19 @@ impl Process {
         AddressSpace::duplicate_from(&child_as, &parent.address_space)?;
         let arc = Arc::new(Self {
             pid,
-            topology: SpinLock::new(ProcessTopology {
+            topology: RwSpinLock::new(ProcessTopology {
                 parent: Arc::downgrade(parent),
                 children: BTreeMap::new(),
                 state: ProcessState::Alive,
             }),
-            threads: SpinLock::new(ThreadList::new()),
+            threads: SpinLockIrq::new(ThreadList::new()),
             address_space: child_as,
             #[cfg(enable_vfs)]
-            fd_manager: SpinLock::new(parent.fd_manager.irqsave_lock().clone()),
+            fd_manager: SpinLockIrq::new(parent.fd_manager.lock().clone()),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable.
         let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
-        p.threads.irqsave_lock().init();
+        p.threads.lock().init();
         Ok(arc)
     }
 
@@ -388,7 +388,7 @@ impl Process {
 
     /// This process's open-file table. Only present when VFS is enabled.
     #[cfg(enable_vfs)]
-    pub fn fd_manager(&self) -> &SpinLock<FdManager> {
+    pub fn fd_manager(&self) -> &SpinLockIrq<FdManager> {
         &self.fd_manager
     }
 
@@ -420,7 +420,7 @@ impl Process {
             return false;
         }
         let weak = Arc::downgrade(self);
-        let mut list = self.threads.irqsave_lock();
+        let mut list = self.threads.lock();
         if !list.push_back(thread) {
             return false;
         }
@@ -435,7 +435,7 @@ impl Process {
     ///
     /// Returns `false` if the thread is not currently linked to this process.
     pub fn remove_thread(&self, thread: &mut ThreadNode) -> bool {
-        let _guard = self.threads.irqsave_lock();
+        let _guard = self.threads.lock();
         let removed = ThreadList::detach(thread);
         if removed {
             thread.lock().set_process(Weak::new());
@@ -444,11 +444,11 @@ impl Process {
     }
 
     pub fn has_no_threads(&self) -> bool {
-        self.threads.irqsave_lock().is_empty()
+        self.threads.lock().is_empty()
     }
 
     pub fn thread_count(&self) -> usize {
-        self.threads.irqsave_lock().iter().count()
+        self.threads.lock().iter().count()
     }
 
     /// Invoke `f` for every thread owned by this process.
@@ -458,7 +458,7 @@ impl Process {
     /// obtained through `f` are invalidated once `f` returns, since the lock
     /// is dropped.
     pub fn for_each_thread<F: FnMut(&Thread)>(&self, mut f: F) {
-        let list = self.threads.irqsave_lock();
+        let list = self.threads.lock();
         for t in list.iter() {
             f(t);
         }
@@ -530,10 +530,10 @@ mod tests {
             // `Process::new` initializes stdio (stdin/stdout/stderr) for every
             // process, so both root and child have 3 fds and `get_file_ops(0)`
             // is `Some`.
-            assert_eq!(root.fd_manager().irqsave_lock().count(), 3);
-            assert!(root.fd_manager().irqsave_lock().get_file_ops(0).is_some());
-            assert_eq!(child.fd_manager().irqsave_lock().count(), 3);
-            assert!(child.fd_manager().irqsave_lock().get_file_ops(0).is_some());
+            assert_eq!(root.fd_manager().lock().count(), 3);
+            assert!(root.fd_manager().lock().get_file_ops(0).is_some());
+            assert_eq!(child.fd_manager().lock().count(), 3);
+            assert!(child.fd_manager().lock().get_file_ops(0).is_some());
             // Root and child do not share a fd table.
             assert!(!core::ptr::eq(
                 root.fd_manager() as *const _,
@@ -766,7 +766,10 @@ mod tests {
             .expect("create_process failed");
 
         let mut visited: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
-        root.for_each_child(|c| visited.push(c.pid()));
+        root.for_each_child(|c| {
+            assert!(root.child(c.pid()).is_some());
+            visited.push(c.pid());
+        });
         visited.sort();
 
         let mut expected = alloc::vec![c1.pid(), c2.pid()];

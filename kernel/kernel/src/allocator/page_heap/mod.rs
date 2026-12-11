@@ -23,7 +23,7 @@ use allocator_crate::page_heap::{
 use core::{alloc::Layout, ptr::NonNull};
 
 use self::source::{PageSource, PendingPages, VmapSource};
-use crate::{mm::paging::FrameStats, sync::SpinLock};
+use crate::{mm::paging::FrameStats, sync::SpinLockIrq};
 
 pub(super) fn memory_info_from_frames(stats: FrameStats) -> allocator_crate::MemoryInfo {
     allocator_crate::MemoryInfo {
@@ -34,7 +34,7 @@ pub(super) fn memory_info_from_frames(stats: FrameStats) -> allocator_crate::Mem
 }
 
 pub struct PageHeap<P: PageSource = VmapSource> {
-    state: SpinLock<Option<RawHeap>>,
+    state: SpinLockIrq<Option<RawHeap>>,
     source: P,
 }
 
@@ -47,7 +47,7 @@ impl PageHeap<VmapSource> {
 impl<P: PageSource> PageHeap<P> {
     pub const fn with_source(source: P) -> Self {
         Self {
-            state: SpinLock::new(None),
+            state: SpinLockIrq::new(None),
             source,
         }
     }
@@ -59,7 +59,7 @@ impl<P: PageSource> PageHeap<P> {
     /// for all committed spans until the heap detaches and returns them.
     pub unsafe fn init(&self, window: PageWindow) -> Result<(), HeapError> {
         let raw = unsafe { RawHeap::new(window) }?;
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         if state.is_some() {
             return Err(HeapError::Conflict);
         }
@@ -70,11 +70,14 @@ impl<P: PageSource> PageHeap<P> {
     pub fn alloc(&self, layout: Layout) -> Option<NonNull<u8>> {
         match classify(layout).ok()? {
             AllocationPlan::Slab(class) => {
-                {
-                    let mut guard = self.state.irqsave_lock();
-                    if let Some(allocation) = guard.as_mut()?.try_alloc_small(class).ok()? {
-                        return Some(allocation.ptr);
-                    }
+                // SAFETY: the existing-slab lookup only updates bounded heap metadata.
+                // It cannot allocate pages, schedule, or return a lock guard.
+                let hit = unsafe {
+                    self.state
+                        .with_irqsave(|state| state.as_mut()?.try_alloc_small(class).ok())
+                }?;
+                if let Some(allocation) = hit {
+                    return Some(allocation.ptr);
                 }
                 let request = PageRequest {
                     pages: 1,
@@ -82,7 +85,7 @@ impl<P: PageSource> PageHeap<P> {
                 };
                 let Some(candidate) = PendingPages::acquire(&self.source, request) else {
                     // Another CPU may have supplied a slab while we tried the source.
-                    let mut guard = self.state.irqsave_lock();
+                    let mut guard = self.state.lock();
                     return guard.as_mut()?.try_alloc_small(class).ok()?.map(|a| a.ptr);
                 };
                 // Keep the owner outside the lock scope on every commit branch.
@@ -91,7 +94,7 @@ impl<P: PageSource> PageHeap<P> {
                 // SAFETY: pending exclusively owns this unpublished page.
                 unsafe { RawHeap::format_slab(span, class) }.ok()?;
                 let outcome = {
-                    let mut guard = self.state.irqsave_lock();
+                    let mut guard = self.state.lock();
                     match guard.as_mut() {
                         Some(raw) => match unsafe { raw.commit_slab(span, class) } {
                             Ok(SlabCommit::Inserted(allocation)) => {
@@ -111,7 +114,7 @@ impl<P: PageSource> PageHeap<P> {
                 let mut pending = Some(PendingPages::acquire(&self.source, request)?);
                 let span = pending.as_ref().unwrap().span();
                 let outcome = {
-                    let mut guard = self.state.irqsave_lock();
+                    let mut guard = self.state.lock();
                     match guard.as_mut() {
                         Some(raw) => match unsafe { raw.commit_large(span, layout) } {
                             Ok(allocation) => {
@@ -147,7 +150,7 @@ impl<P: PageSource> PageHeap<P> {
         let pointer =
             NonNull::new(pointer).unwrap_or_else(|| fail_invalid_free(HeapError::NotAllocated));
         let action = {
-            let mut guard = self.state.irqsave_lock();
+            let mut guard = self.state.lock();
             match guard.as_mut() {
                 Some(raw) => unsafe { raw.free(pointer, original_layout) },
                 None => Err(HeapError::InvalidGeometry),
@@ -229,7 +232,7 @@ impl<P: PageSource> PageHeap<P> {
     ) -> Option<NonNull<u8>> {
         let old_ptr = NonNull::new(ptr)?;
         let (old_info, new_layout, reused) = {
-            let mut guard = self.state.irqsave_lock();
+            let mut guard = self.state.lock();
             let raw = guard.as_mut()?;
             let old_info = raw.allocation_info(old_ptr).ok()?;
             let align = original_layout.map_or(old_info.align, |layout| layout.align());
@@ -269,7 +272,7 @@ impl<P: PageSource> PageHeap<P> {
     pub fn size_of_allocation(&self, ptr: NonNull<u8>) -> usize {
         let result = self
             .state
-            .irqsave_lock()
+            .lock()
             .as_ref()
             .and_then(|raw| raw.allocation_info(ptr).ok());
         result.map_or(0, |info| info.capacity)
@@ -283,7 +286,7 @@ impl<P: PageSource> PageHeap<P> {
     pub fn get_max_free_block_size(&self) -> usize {
         let slot = self
             .state
-            .irqsave_lock()
+            .lock()
             .as_ref()
             .map_or(0, RawHeap::largest_free_slot);
         slot.max(self.source.largest_free_run_bytes())
@@ -291,7 +294,7 @@ impl<P: PageSource> PageHeap<P> {
 
     pub fn heap_stats(&self) -> HeapStats {
         self.state
-            .irqsave_lock()
+            .lock()
             .as_ref()
             .map_or_else(HeapStats::default, RawHeap::stats)
     }

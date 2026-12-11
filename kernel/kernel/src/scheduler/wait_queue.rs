@@ -15,9 +15,8 @@
 use super::InsertMode;
 use crate::{
     scheduler,
-    sync::SpinLockGuard,
     thread::{Thread, ThreadNode, SUSPENDED},
-    types::{impl_simple_intrusive_adapter, Arc, Ilist, IlistHead, IouIlistHeadMut},
+    types::{impl_simple_intrusive_adapter, Arc, Ilist, IlistHead, IouIlistHeadMut, NotThreadSafe},
 };
 
 impl_simple_intrusive_adapter!(OffsetOfWait, WaitEntry, wait_node);
@@ -26,6 +25,7 @@ impl_simple_intrusive_adapter!(OffsetOfWait, WaitEntry, wait_node);
 pub struct WaitEntry {
     pub wait_node: IlistHead<WaitEntry, OffsetOfWait>,
     pub thread: ThreadNode,
+    _local: NotThreadSafe,
 }
 
 impl WaitEntry {
@@ -33,12 +33,10 @@ impl WaitEntry {
         Self {
             wait_node: IlistHead::new(),
             thread,
+            _local: NotThreadSafe,
         }
     }
 }
-
-impl !Send for WaitEntry {}
-impl !Sync for WaitEntry {}
 
 pub type WaitQueue = Ilist<WaitEntry, OffsetOfWait>;
 

@@ -29,7 +29,6 @@ use crate::{
         DeviceManager,
     },
     drivers::flash::spi_flash_cmd::{FlashError, SpiFlashCmd},
-    sync::SpinLock,
 };
 #[cfg(all(use_embedded_hal_v1, spi_core))]
 use crate::{
@@ -292,7 +291,7 @@ where
 
     let block = Block::<BlockError<FlashBlockError>, { FLASH_SECTOR_SIZE as usize }>::new(
         name,
-        Arc::new(SpinLock::new(block_driver)),
+        block_driver,
     )?;
 
     DeviceManager::get()
@@ -318,7 +317,7 @@ impl<G: OutputPin> SpiFlashConfig<G> {
 #[cfg(all(use_embedded_hal_v1, spi_core))]
 impl<T, G> InitDriver<BlockSpi<T, G>> for SpiFlashConfig<G>
 where
-    T: PlatPeri + Spi<SpiConfig, ()>,
+    T: PlatPeri + Spi<SpiConfig, ()> + Sync,
     G: PlatPeri + OutputPin + Sync,
 {
     type Data = ();
@@ -347,7 +346,7 @@ where
         let block_driver = SpiFlashBlockDriver::new(flash_cmd, capacity_bytes);
         let block = Block::<BlockError<FlashBlockError>, { FLASH_SECTOR_SIZE as usize }>::new(
             self.name,
-            Arc::new(SpinLock::new(block_driver)),
+            block_driver,
         )
         .map_err(|_| crate::error::code::EOVERFLOW)?;
 
@@ -376,7 +375,7 @@ impl<G> SpiFlashDriverModule<G> {
 #[cfg(all(use_embedded_hal_v1, spi_core))]
 impl<T, G> DriverModule<BlockSpi<T, G>> for SpiFlashDriverModule<G>
 where
-    T: PlatPeri + Spi<SpiConfig, ()>,
+    T: PlatPeri + Spi<SpiConfig, ()> + Sync,
     G: PlatPeri + OutputPin + Sync,
 {
     type Data = SpiFlashConfig<G>;
