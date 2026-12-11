@@ -20,7 +20,7 @@ use crate::{
         paging::{first_fit::FirstFitFrameAllocator, FrameStats},
         PhysicalAddress, KERNEL_VIRT_OFFSET,
     },
-    sync::SpinLock,
+    sync::SpinLockIrq,
 };
 use allocator_crate::page_heap::{Area, AreaIndex, PageRequest, PageSpan, PAGE_SIZE};
 use core::{
@@ -59,15 +59,15 @@ const SLOT_OFFSET: usize =
 const SLOTS: usize = (PAGE_SIZE - SLOT_OFFSET) / size_of::<Mapping>();
 const _: () = assert!(SLOTS > 0 && SLOTS <= 64);
 struct VmapState {
-    pool: SpinLock<usize>,
-    areas: SpinLock<AreaIndex<1>>,
+    pool: SpinLockIrq<usize>,
+    areas: SpinLockIrq<AreaIndex<1>>,
 }
 
 impl VmapState {
     const fn new() -> Self {
         Self {
-            pool: SpinLock::new(0),
-            areas: SpinLock::new(AreaIndex::new()),
+            pool: SpinLockIrq::new(0),
+            areas: SpinLockIrq::new(AreaIndex::new()),
         }
     }
 
@@ -85,7 +85,7 @@ impl VmapState {
         let mut pending = MappingReservation::new(self, allocator, request.pages)?;
         let mapping = pending.node?.as_ptr();
         let start = {
-            let mut areas = self.areas.irqsave_lock();
+            let mut areas = self.areas.lock();
             let start = areas.find_gap(HEAP_START, HEAP_END, bytes, request.align)?;
             // SAFETY: `mapping` points to the slot exclusively reserved by
             // `pending` (the pool bitmap marks it occupied), so overwriting its
@@ -120,7 +120,7 @@ fn acquire_metadata(
     allocator: &FirstFitFrameAllocator,
 ) -> Option<(*mut Mapping, usize)> {
     {
-        let head = state.pool.irqsave_lock();
+        let head = state.pool.lock();
         let mut page = *head;
         while page != 0 {
             // SAFETY: every non-zero entry in the pool list is a kernel-VA
@@ -139,7 +139,7 @@ fn acquire_metadata(
     }
     let frame = allocator.alloc_frame()?;
     let page = kernel_phys_to_virt(frame).into_raw();
-    let mut head = state.pool.irqsave_lock();
+    let mut head = state.pool.lock();
     // SAFETY: `page` is the kernel-VA address of a freshly allocated frame that
     // nothing else references yet; the pool lock is held, so writing the header
     // and linking it into the list cannot race with another CPU.
@@ -172,7 +172,7 @@ unsafe fn release_metadata(
     let page = unsafe { (*mapping).pool };
     let slot = (mapping as usize - page - SLOT_OFFSET) / size_of::<Mapping>();
     let empty = {
-        let mut head = state.pool.irqsave_lock();
+        let mut head = state.pool.lock();
         // SAFETY: `page` is the pool page header that owns this slot; the pool
         // lock is held, so this thread has exclusive access to it.
         let h = unsafe { &mut *(page as *mut PoolPage) };
@@ -299,7 +299,7 @@ impl Drop for MappingReservation<'_> {
         if self.reserved {
             // The index entry is removed before the descriptor is destroyed so no
             // tree can retain a dangling link.
-            assert!(self.state.areas.irqsave_lock().remove(start).is_some());
+            assert!(self.state.areas.lock().remove(start).is_some());
         }
         // SAFETY: `node` is the slot this reservation still exclusively owns and
         // it has already been removed from every index above.
@@ -348,9 +348,7 @@ unsafe impl PageSource for VmapSource {
                 .release_heap(span.start().as_ptr().addr(), span.pages());
         }
         assert_eq!(
-            VMAP.areas
-                .irqsave_lock()
-                .remove(span.start().as_ptr().addr()),
+            VMAP.areas.lock().remove(span.start().as_ptr().addr()),
             Some(node)
         );
         // SAFETY: `node` is the descriptor removed from the index above, it is
@@ -370,7 +368,7 @@ unsafe impl PageSource for VmapSource {
             .expect("frame allocator initialized")
     }
     fn largest_free_run_bytes(&self) -> usize {
-        let virtual_bytes = VMAP.areas.irqsave_lock().largest_gap(HEAP_START, HEAP_END);
+        let virtual_bytes = VMAP.areas.lock().largest_gap(HEAP_START, HEAP_END);
         virtual_bytes.min(self.frame_stats().free.saturating_mul(PAGE_SIZE))
     }
 }
@@ -468,10 +466,10 @@ mod tests {
                 .is_none());
             assert!(mapped.get());
             assert_eq!(
-                state.areas.irqsave_lock().largest_gap(HEAP_START, HEAP_END),
+                state.areas.lock().largest_gap(HEAP_START, HEAP_END),
                 HEAP_END - HEAP_START
             );
-            assert_eq!(*state.pool.irqsave_lock(), 0);
+            assert_eq!(*state.pool.lock(), 0);
             for page in 0..3 {
                 assert!(mapper.translate(HEAP_START + page * PAGE_SIZE).is_none());
             }
@@ -492,7 +490,7 @@ mod tests {
                     |_, _| panic!("oversized reservation reached the mapper"),
                 )
                 .is_none());
-            assert_eq!(*state.pool.irqsave_lock(), 0);
+            assert_eq!(*state.pool.lock(), 0);
             assert_eq!(allocator.frame_stats().unwrap(), after);
         }
 

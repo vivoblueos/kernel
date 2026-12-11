@@ -26,7 +26,7 @@ use core::ffi::c_int;
 use log::warn;
 
 #[cfg(not(enable_process))]
-pub(super) static SHARED_FDS: spin::Once<crate::sync::SpinLock<FdManager>> = spin::Once::new();
+pub(super) static SHARED_FDS: spin::Once<crate::sync::SpinLockIrq<FdManager>> = spin::Once::new();
 
 /// Standard file descriptors
 pub const STDIN_FILENO: c_int = 0;
