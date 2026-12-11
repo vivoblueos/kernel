@@ -50,14 +50,6 @@ impl Vma {
         })
     }
 
-    fn map() -> Result<(), error::Error> {
-        todo!()
-    }
-
-    fn unmap() -> Result<(), error::Error> {
-        todo!()
-    }
-
     pub fn start(&self) -> usize {
         self.start
     }
@@ -70,12 +62,8 @@ impl Vma {
         self.flags
     }
 
-    pub fn len(&self) -> usize {
+    pub fn size(&self) -> usize {
         self.end - self.start
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.end == self.start
     }
 
     /// `true` when `addr` lies in `[start, end)`.

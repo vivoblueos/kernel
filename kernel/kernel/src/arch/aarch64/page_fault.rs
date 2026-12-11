@@ -205,8 +205,7 @@ mod user_tests {
             let space = proc.address_space();
             let stack = space.init_user_stack(PAGE).unwrap();
             space.reserve_anonymous(DATA, DATA + PAGE, rw).unwrap();
-            let loaded =
-                crate::loader::load_user_elf(SliceElfReader::new(elf), space).unwrap();
+            let loaded = crate::loader::load_user_elf(SliceElfReader::new(elf), space).unwrap();
             assert_eq!(loaded.entry().get(), PC as u64);
             core::mem::forget(loaded);
             let mut word = [0; 8];
