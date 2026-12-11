@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::cell::Cell;
+
 use crate::{
     scheduler, thread,
     thread::ThreadNode,
@@ -55,6 +57,25 @@ fn handle_expiration(tm: &mut Timer) {
         }
         _ => tm.expire(),
     }
+}
+
+fn next_fire_after_expiration(tm: &Timer) -> Option<Tick> {
+    if tm.expired() {
+        return None;
+    }
+    let TimerMode::Repeat(r) = &tm.mode else {
+        return None;
+    };
+    if r.period.0 == 0 {
+        return None;
+    }
+    let next_index = r.elapsed_times + 1;
+    if let Some(total) = r.total_times
+        && next_index >= total
+    {
+        return None;
+    }
+    Some(Tick(r.base_deadline.0 + r.period.0 * next_index))
 }
 
 #[derive(Debug)]
@@ -115,8 +136,20 @@ impl TimerManager {
     }
 
     pub fn next_deadline(&mut self) -> Option<Tick> {
-        let top = self.timers.peek()?;
-        Some(compute_next_deadline(top))
+        let mut best = self.timers.peek().map(compute_next_deadline);
+
+        let popped_next: Cell<Option<Tick>> = Cell::new(None);
+        self.timers.for_each_popped_value(|tm| {
+            let Some(next) = next_fire_after_expiration(tm) else {
+                return;
+            };
+            popped_next.set(Some(popped_next.get().map_or(next, |cur| cur.min(next))));
+        });
+        if let Some(next) = popped_next.get() {
+            best = Some(best.map_or(next, |cur| cur.min(next)));
+        }
+
+        best
     }
 
     pub fn size(&self) -> usize {
