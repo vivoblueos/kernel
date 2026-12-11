@@ -12,21 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Standard ELF initial-stack construction for standalone native images.
+//! ELF startup parameters and stack preparation.
 
+pub(crate) mod stack;
+
+use self::stack::{StackError, StartupPlan};
 use super::{
     adapters::KernelCodeCache,
     application::{Application, Group},
+};
+#[cfg(user_mode)]
+use crate::{
+    arch::page::PageEntry,
+    error,
+    mm::{
+        address_space::{AddressSpace, UserStackStart},
+        paging::PageFormat,
+    },
 };
 use crate::{
     scheduler,
     thread::{Builder, CleanupError, Entry, Stack},
 };
 use alloc::boxed::Box;
-use blueos_header::startup::{auxv, STACK_ALIGNMENT};
-use blueos_loader::{memory::TargetRange, CodeCache, ImageMapping, LoadedImage};
+use blueos_header::startup::{auxv, AuxvEntry, StartupArguments};
+#[cfg(user_mode)]
+use blueos_loader::LoadedExecutable;
+use blueos_loader::{
+    memory::{TargetAddress, TargetRange},
+    CodeCache, ImageMapping, LoadedImage, ProgramHeaderTable,
+};
 use core::{
-    ffi::{c_int, c_void, CStr},
+    convert::Infallible,
+    ffi::{c_int, c_void},
     mem::size_of,
     ptr, slice,
 };
@@ -42,16 +60,92 @@ pub enum StartupError {
     CleanupUnavailable(CleanupError),
 }
 
-/// Platform values and strings copied into the new application's stack.
-/// `page_size` is the platform's ELF ABI page granularity, not a claim that
-/// the flat backend implements page protection. Optional random bytes must
-/// come from a suitable entropy source when the selected libc requires them.
-pub struct StartupArguments<'a> {
-    pub argv: &'a [&'a CStr],
-    pub envp: &'a [&'a CStr],
-    pub page_size: usize,
-    pub execfn: Option<&'a CStr>,
-    pub random: Option<&'a [u8; 16]>,
+/// ELF auxiliary-vector entries shared by flat and paged startup stacks.
+pub struct ElfAuxv {
+    entries: [AuxvEntry; 6],
+    first: usize,
+    end: usize,
+}
+
+impl ElfAuxv {
+    /// Use the main executable's entry and headers. Include `AT_PAGESZ` when
+    /// the target ABI supplies a page size.
+    pub fn new(
+        entry: TargetAddress,
+        program_headers: Option<ProgramHeaderTable>,
+        interpreter_base: Option<TargetAddress>,
+        page_size: Option<usize>,
+    ) -> Result<Self, StartupError> {
+        let entry = usize::try_from(entry.get()).map_err(|_| StartupError::InvalidAddress)?;
+        let base = usize::try_from(interpreter_base.map_or(0, TargetAddress::get))
+            .map_err(|_| StartupError::InvalidAddress)?;
+        let (phdr_address, phent, phnum, first) = if let Some(phdr) = program_headers {
+            let address =
+                usize::try_from(phdr.address().get()).map_err(|_| StartupError::InvalidAddress)?;
+            let phent = usize::from(phdr.entry_size());
+            let native_phent = if size_of::<usize>() == 8 { 56 } else { 32 };
+            if phent != native_phent || !address.is_multiple_of(size_of::<usize>()) {
+                return Err(StartupError::InvalidAddress);
+            }
+            (address, phent, usize::from(phdr.count()), 0)
+        } else {
+            if interpreter_base.is_some() {
+                return Err(StartupError::MissingProgramHeaders);
+            }
+            // Some freestanding executables omit the table from PT_LOAD.
+            (0, 0, 0, 3)
+        };
+        if page_size.is_some_and(|size| !size.is_power_of_two()) {
+            return Err(StartupError::InvalidPageSize);
+        }
+        let entries = [
+            (auxv::AT_PHDR, phdr_address),
+            (auxv::AT_PHENT, phent),
+            (auxv::AT_PHNUM, phnum),
+            (auxv::AT_ENTRY, entry),
+            (auxv::AT_BASE, base),
+            (auxv::AT_PAGESZ, page_size.unwrap_or_default()),
+        ]
+        .map(AuxvEntry::from);
+        Ok(Self {
+            entries,
+            first,
+            end: entries.len() - usize::from(page_size.is_none()),
+        })
+    }
+
+    pub fn entries(&self) -> &[AuxvEntry] {
+        &self.entries[self.first..self.end]
+    }
+}
+
+/// Prepare ELF startup arguments and write them into the user stack.
+#[cfg(user_mode)]
+pub(crate) fn build_elf_user_stack(
+    address_space: &AddressSpace,
+    image: &LoadedExecutable<impl ImageMapping>,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    execfn: &[u8],
+) -> Result<UserStackStart, error::Error> {
+    let auxv = ElfAuxv::new(
+        image.executable_entry(),
+        image.program_headers(),
+        image.interpreter_base(),
+        Some(PageEntry::PAGE_SIZE),
+    )
+    .map_err(|_| error::code::EINVAL)?;
+    #[cfg(virtio)]
+    let random = crate::devices::virtio::startup_random_bytes();
+    #[cfg(not(virtio))]
+    let random = None;
+    address_space.build_user_stack(&StartupArguments {
+        argv,
+        envp,
+        auxv: auxv.entries(),
+        execfn: Some(execfn),
+        random: random.as_ref(),
+    })
 }
 
 /// Owns an image and a stack containing its native ELF startup frame.
@@ -66,123 +160,48 @@ pub struct StartupStorage<A: ImageMapping> {
 }
 
 impl<A: ImageMapping> StartupStorage<A> {
+    /// Build a standalone startup stack from arguments and resolved auxv entries.
+    /// Use `ElfAuxv` to derive the standard entries from the loaded image.
     pub fn new(
         image: LoadedImage<A>,
         mut stack: Stack,
         args: StartupArguments<'_>,
     ) -> Result<Self, StartupError> {
-        let entry = image.entry().ok_or(StartupError::MissingEntry)?;
-        let entry = usize::try_from(entry.get()).map_err(|_| StartupError::InvalidAddress)?;
-        let phdr = image
+        image.entry().ok_or(StartupError::MissingEntry)?;
+        image
             .program_headers()
             .ok_or(StartupError::MissingProgramHeaders)?;
-        let phdr_address =
-            usize::try_from(phdr.address().get()).map_err(|_| StartupError::InvalidAddress)?;
-        // The kernel's load_image profile guarantees the native machine and
-        // byte order; this additional check catches a foreign word-size table.
-        let native_phent = if size_of::<usize>() == 8 { 56 } else { 32 };
-        if usize::from(phdr.entry_size()) != native_phent
-            || !phdr_address.is_multiple_of(size_of::<usize>())
-        {
-            return Err(StartupError::InvalidAddress);
-        }
         if args.argv.len() > c_int::MAX as usize {
             return Err(StartupError::TooManyArguments);
         }
-        if !args.page_size.is_power_of_two() {
-            return Err(StartupError::InvalidPageSize);
-        }
-        let overflow = || StartupError::StackTooSmall;
-        let pairs = 7 + usize::from(args.execfn.is_some()) + usize::from(args.random.is_some());
-        let words = args
-            .argv
-            .len()
-            .checked_add(args.envp.len())
-            .and_then(|n| n.checked_add(3 + pairs * 2))
-            .ok_or_else(overflow)?;
-        let mut bytes = words.checked_mul(size_of::<usize>()).ok_or_else(overflow)?;
-        for string in args
-            .argv
-            .iter()
-            .chain(args.envp)
-            .copied()
-            .chain(args.execfn)
-        {
-            bytes = bytes
-                .checked_add(string.to_bytes_with_nul().len())
-                .ok_or_else(overflow)?;
-        }
-        if args.random.is_some() {
-            bytes = bytes.checked_add(16).ok_or_else(overflow)?;
-        }
-        let top = stack.top();
-        let sp = top.addr().checked_sub(bytes).ok_or_else(overflow)? & !(STACK_ALIGNMENT - 1);
-        let reserved = top.addr().checked_sub(sp).ok_or_else(overflow)?;
+        let plan =
+            StartupPlan::new(stack.base().addr(), stack.top().addr(), &args).map_err(|error| {
+                match error {
+                    StackError::InvalidArguments => StartupError::InvalidAddress,
+                    StackError::TooSmall => StartupError::StackTooSmall,
+                }
+            })?;
         let frame = stack
-            .reserve_top(reserved)
-            .ok_or_else(overflow)?
-            .cast::<usize>();
-        // SAFETY: reserve_top retains the allocation and guarantees the complete
-        // payload lies above the reduced execution-stack top. Every word is
-        // initialized below before any shared view or application can read it.
-        let frame = unsafe {
-            ptr::write_bytes(frame, 0, words);
-            slice::from_raw_parts_mut(frame, words)
-        };
-        let mut payload = top;
-        frame[0] = args.argv.len();
-        let mut index = 1;
-        for string in args.argv {
-            // SAFETY: `bytes` above budgets every argv string, so this move of the
-            // cursor stays inside the reserved payload, below the word frame and
-            // disjoint from fields already written.
-            frame[index] = unsafe { copy_string(&mut payload, string) };
-            index += 1;
-        }
-        frame[index] = 0;
-        index += 1;
-        for string in args.envp {
-            // SAFETY: `bytes` above budgets every envp string, so this move of the
-            // cursor stays inside the reserved payload, below the word frame and
-            // disjoint from fields already written.
-            frame[index] = unsafe { copy_string(&mut payload, string) };
-            index += 1;
-        }
-        frame[index] = 0;
-        index += 1;
-        let mut push = |key, value| {
-            frame[index] = key;
-            frame[index + 1] = value;
-            index += 2;
-        };
-        push(auxv::AT_PHDR, phdr_address);
-        push(auxv::AT_PHENT, usize::from(phdr.entry_size()));
-        push(auxv::AT_PHNUM, usize::from(phdr.count()));
-        push(auxv::AT_ENTRY, entry);
-        // This adapter starts a standalone image, without an ELF interpreter.
-        push(auxv::AT_BASE, 0);
-        push(auxv::AT_PAGESZ, args.page_size);
-        if let Some(name) = args.execfn {
-            // SAFETY: `bytes` above budgets the execfn string, so this move of the
-            // cursor stays inside the reserved payload and disjoint from the
-            // already-written word frame.
-            push(auxv::AT_EXECFN, unsafe { copy_string(&mut payload, name) });
-        }
-        if let Some(random) = args.random {
-            // SAFETY: the byte budget includes these 16 disjoint payload bytes.
+            .reserve_top(plan.len())
+            .ok_or(StartupError::StackTooSmall)?;
+        plan.write(|address, bytes| {
+            // SAFETY: the plan bounds each write to the reserved range and
+            // `frame` retains the stack allocation's provenance. The input
+            // buffers are disjoint from the exclusively owned stack.
             unsafe {
-                payload = payload.sub(16);
-                ptr::copy_nonoverlapping(random.as_ptr(), payload, 16);
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    frame.add(address - plan.sp()),
+                    bytes.len(),
+                );
             }
-            push(auxv::AT_RANDOM, payload as usize);
-        }
-        push(auxv::AT_NULL, 0);
-        debug_assert_eq!(index, words);
-        debug_assert!(payload.addr() >= sp + words * size_of::<usize>());
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
         Ok(Self {
             image,
             stack,
-            words,
+            words: plan.frame_words(),
         })
     }
 
@@ -256,16 +275,6 @@ extern "C" fn bootstrap<A: ImageMapping>(pointer: *mut c_void) {
     // SAFETY: the caller authorizes native execution; the image and the
     // original stack allocation are retained through thread retirement.
     unsafe { enter_elf(entry, data.sp) }
-}
-
-unsafe fn copy_string(cursor: &mut *mut u8, string: &CStr) -> usize {
-    let bytes = string.to_bytes_with_nul();
-    // SAFETY: the caller budgets this string in the disjoint payload region.
-    unsafe {
-        *cursor = cursor.sub(bytes.len());
-        ptr::copy_nonoverlapping(bytes.as_ptr(), *cursor, bytes.len());
-    }
-    *cursor as usize
 }
 
 #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]

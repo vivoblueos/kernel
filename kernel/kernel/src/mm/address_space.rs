@@ -21,7 +21,7 @@ pub use user_stack::UserStackLayout;
 #[cfg(paging)]
 mod stack_startup;
 #[cfg(paging)]
-pub use stack_startup::UserStackStart;
+pub use crate::loader::startup::stack::StackStart as UserStackStart;
 
 #[cfg(paging)]
 use crate::mm::{CachePolicy, MemType};
@@ -39,6 +39,8 @@ use crate::{error, mm::MemFlags, sync::SpinLock};
 use alloc::collections::BTreeMap;
 #[cfg(paging)]
 use alloc::vec::Vec;
+#[cfg(paging)]
+use blueos_header::startup::StartupArguments;
 
 #[cfg(paging)]
 pub const MMAP_MIN_DEFAULT: usize = PageEntry::PAGE_SIZE;
@@ -302,7 +304,8 @@ impl AddressSpace {
     /// Writes `argc`, null-terminated `argv`/`envp` pointer arrays, and `auxv`
     /// pairs followed by `(AT_NULL, 0)`. Input strings exclude their terminating
     /// NUL and may contain arbitrary non-NUL bytes. Auxiliary keys must be
-    /// nonzero; values and ABI-specific entries are supplied by the loader.
+    /// nonzero; values and ABI-specific entries are supplied by the caller.
+    /// Optional `execfn` and `random` payloads are copied onto the stack.
     /// The returned SP is 16-byte aligned. No CPU registers are changed.
     ///
     /// Validation and backing checks precede all writes, under the state lock.
@@ -314,11 +317,9 @@ impl AddressSpace {
     #[cfg(paging)]
     pub fn build_user_stack(
         &self,
-        argv: &[&[u8]],
-        envp: &[&[u8]],
-        auxv: &[(usize, usize)],
+        args: &StartupArguments<'_, [u8]>,
     ) -> Result<UserStackStart, error::Error> {
-        self.state.irqsave_lock().build_user_stack(argv, envp, auxv)
+        self.state.irqsave_lock().build_startup_stack(args)
     }
 
     /// Default lower bound for future mmap address selection.

@@ -14,146 +14,29 @@
 
 //! Startup data for an eagerly backed, inactive initial user stack.
 
-use super::{AddressSpaceState, UserStackLayout};
-use crate::{error, mm::paging::FrameAllocator};
-
-const WORD: usize = core::mem::size_of::<usize>();
-const STACK_ALIGNMENT: usize = 16;
-
-/// User virtual addresses of a prepared native-word startup stack.
-///
-/// This snapshot does not own memory or retain the address space. Its owner
-/// must keep the stack alive and unchanged until the user thread consumes it.
-/// Auxiliary-vector values are supplied by the loader, not validated here.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct UserStackStart {
-    sp: usize,
-    argc: usize,
-    argv: usize,
-    envp: usize,
-    auxv: usize,
-}
-
-impl UserStackStart {
-    /// Final, 16-byte-aligned user SP. The word at this address is `argc`.
-    pub fn sp(&self) -> usize {
-        self.sp
-    }
-    pub fn argc(&self) -> usize {
-        self.argc
-    }
-    pub fn argv(&self) -> usize {
-        self.argv
-    }
-    pub fn envp(&self) -> usize {
-        self.envp
-    }
-    pub fn auxv(&self) -> usize {
-        self.auxv
-    }
-}
-
-/// A checked layout; construction does not access or modify backing memory.
-struct StartupPlan {
-    start: UserStackStart,
-    strings_start: usize,
-    frame_end: usize,
-}
-
-impl StartupPlan {
-    fn new(
-        layout: UserStackLayout,
-        argv: &[&[u8]],
-        envp: &[&[u8]],
-        auxv: &[(usize, usize)],
-    ) -> Result<Self, error::Error> {
-        let mut strings_start = layout.top();
-        for string in argv.iter().chain(envp) {
-            if string.contains(&0) {
-                return Err(error::code::EINVAL);
-            }
-            strings_start = string
-                .len()
-                .checked_add(1)
-                .and_then(|len| strings_start.checked_sub(len))
-                .filter(|start| *start >= layout.bottom())
-                .ok_or(error::code::ENOSPC)?;
-        }
-        if auxv.iter().any(|(key, _)| *key == 0) {
-            return Err(error::code::EINVAL);
-        }
-        // argc + argv NULL + envp NULL + the terminating auxv pair.
-        let frame_size = auxv
-            .len()
-            .checked_mul(2)
-            .and_then(|words| words.checked_add(argv.len()))
-            .and_then(|words| words.checked_add(envp.len()))
-            .and_then(|words| words.checked_add(5))
-            .and_then(|words| words.checked_mul(WORD))
-            .ok_or(error::code::ENOSPC)?;
-        let sp = strings_start
-            .checked_sub(frame_size)
-            .map(|sp| sp & !(STACK_ALIGNMENT - 1))
-            .filter(|sp| *sp >= layout.bottom())
-            .ok_or(error::code::ENOSPC)?;
-        let argv_address = sp + WORD;
-        let envp_address = argv_address + (argv.len() + 1) * WORD;
-        let auxv_address = envp_address + (envp.len() + 1) * WORD;
-        Ok(Self {
-            start: UserStackStart {
-                sp,
-                argc: argv.len(),
-                argv: argv_address,
-                envp: envp_address,
-                auxv: auxv_address,
-            },
-            strings_start,
-            frame_end: sp + frame_size,
-        })
-    }
-}
+use super::{AddressSpaceState, UserStackStart};
+use crate::{
+    error,
+    loader::startup::stack::{StackError, StartupPlan},
+    mm::paging::FrameAllocator,
+};
+use blueos_header::startup::StartupArguments;
 
 impl<F: FrameAllocator> AddressSpaceState<F> {
-    pub(super) fn build_user_stack(
+    pub(super) fn build_startup_stack(
         &mut self,
-        argv: &[&[u8]],
-        envp: &[&[u8]],
-        auxv: &[(usize, usize)],
+        args: &StartupArguments<'_, [u8]>,
     ) -> Result<UserStackStart, error::Error> {
         let layout = self.user_stack.ok_or(error::code::ENOENT)?;
-        let plan = StartupPlan::new(layout, argv, envp, auxv)?;
-        // Check the whole image before modifying a single byte. Under the
-        // caller's state lock, all subsequent writes are guaranteed to fit
-        // live pages. This path needs no temporary heap buffer or user mapping.
-        self.validate_stack_write(plan.start.sp, layout.top() - plan.start.sp)?;
-
-        self.write_stack_word(plan.start.sp, argv.len())?;
-        let mut strings = layout.top();
-        for (items, mut pointers) in [(argv, plan.start.argv), (envp, plan.start.envp)] {
-            for string in items {
-                strings -= string.len() + 1;
-                self.write_user_stack(strings, string)?;
-                self.write_user_stack(strings + string.len(), &[0])?;
-                self.write_stack_word(pointers, strings)?;
-                pointers += WORD;
-            }
-            self.write_stack_word(pointers, 0)?;
-        }
-        let mut auxiliary = plan.start.auxv;
-        for &(key, value) in auxv {
-            self.write_stack_word(auxiliary, key)?;
-            self.write_stack_word(auxiliary + WORD, value)?;
-            auxiliary += 2 * WORD;
-        }
-        self.write_stack_word(auxiliary, 0)?;
-        self.write_stack_word(auxiliary + WORD, 0)?;
-        let padding = plan.strings_start - plan.frame_end;
-        self.write_user_stack(plan.frame_end, &[0; STACK_ALIGNMENT][..padding])?;
-        Ok(plan.start)
-    }
-
-    fn write_stack_word(&mut self, destination: usize, word: usize) -> Result<(), error::Error> {
-        self.write_user_stack(destination, &word.to_ne_bytes())
+        let plan =
+            StartupPlan::new(layout.bottom(), layout.top(), args).map_err(|error| match error {
+                StackError::InvalidArguments => error::code::EINVAL,
+                StackError::TooSmall => error::code::ENOSPC,
+            })?;
+        // Check every destination page before writing. The state lock keeps
+        // the backing stable through the writes.
+        self.validate_stack_write(plan.sp(), plan.len())?;
+        plan.write(|address, bytes| self.write_user_stack(address, bytes))
     }
 }
 
@@ -170,10 +53,22 @@ mod tests {
         VirtualAddress,
     };
     use alloc::{vec, vec::Vec};
+    use blueos_header::startup::{
+        auxv::{AT_EXECFN, AT_NULL, AT_RANDOM},
+        AuxvEntry, STACK_ALIGNMENT,
+    };
     use blueos_test_macro::test;
 
+    const WORD: usize = core::mem::size_of::<usize>();
     const P: usize = 4096;
     const TOP: usize = 0x40000;
+    const EMPTY_ARGS: StartupArguments<'static, [u8]> = StartupArguments {
+        argv: &[],
+        envp: &[],
+        auxv: &[],
+        execfn: None,
+        random: None,
+    };
 
     fn read_bytes<F: FrameAllocator>(
         state: &AddressSpaceState<F>,
@@ -251,7 +146,7 @@ mod tests {
         let before = allocator.frame_stats().unwrap();
         assert_eq!(state.write_user_stack(TOP, b""), Err(error::code::ENOENT));
         assert_eq!(
-            state.build_user_stack(&[], &[], &[]),
+            state.build_startup_stack(&EMPTY_ARGS),
             Err(error::code::ENOENT)
         );
         assert!(state.vmas.is_empty());
@@ -279,7 +174,10 @@ mod tests {
         let original = read_bytes(&state, layout.bottom(), P);
         let long = vec![b'x'; P];
         assert_eq!(
-            state.build_user_stack(&[&long], &[], &[]),
+            state.build_startup_stack(&StartupArguments {
+                argv: &[&long],
+                ..EMPTY_ARGS
+            }),
             Err(error::code::EIO)
         );
         assert_eq!(read_bytes(&state, layout.bottom(), P), original);
@@ -296,11 +194,12 @@ mod tests {
         let long = vec![b'x'; P + 31];
         let before = allocator.frame_stats().unwrap();
         let start = state
-            .build_user_stack(
-                &[b"/bin/init", &long, b""],
-                &[b"MODE=test", b"RAW=\xff"],
-                &[(6, P), (9, 0x10000)],
-            )
+            .build_startup_stack(&StartupArguments {
+                argv: &[b"/bin/init", &long, b""],
+                envp: &[b"MODE=test", b"RAW=\xff"],
+                auxv: &[(6, P).into(), (9, 0x10000).into()],
+                ..EMPTY_ARGS
+            })
             .unwrap();
         assert_eq!(start.sp() % 16, 0);
         assert!(start.sp() >= layout.bottom());
@@ -336,16 +235,59 @@ mod tests {
     }
 
     #[test]
+    fn user_stack_startup_copies_execfn_and_random_bytes() {
+        let fixture = Fixture::new([FrameState::Free; 16]);
+        let mut state = AddressSpaceState::new(fixture.frame_allocator()).unwrap();
+        state.init_user_stack(TOP, P).unwrap();
+        let random = core::array::from_fn(|index| index as u8);
+        let args = StartupArguments::<[u8]> {
+            argv: &[b"init"],
+            envp: &[],
+            auxv: &[],
+            execfn: Some(b"/bin/init"),
+            random: Some(&random),
+        };
+        let start = state.build_startup_stack(&args).unwrap();
+        let auxv = start.auxv();
+        assert_eq!(start.sp() % STACK_ALIGNMENT, 0);
+        assert_eq!(read_word(&state, auxv), AT_EXECFN);
+        let execfn = read_word(&state, auxv + WORD);
+        assert_eq!(read_bytes(&state, execfn, 10), b"/bin/init\0");
+        assert_eq!(read_word(&state, auxv + 2 * WORD), AT_RANDOM);
+        let random_address = read_word(&state, auxv + 3 * WORD);
+        assert_eq!(read_bytes(&state, random_address, random.len()), random);
+        assert_eq!(read_word(&state, auxv + 4 * WORD), AT_NULL);
+        assert_eq!(read_word(&state, auxv + 5 * WORD), 0);
+        let duplicate = StartupArguments {
+            auxv: &[AuxvEntry {
+                key: AT_RANDOM,
+                value: 1,
+            }],
+            ..args
+        };
+        assert_eq!(
+            state.build_startup_stack(&duplicate),
+            Err(error::code::EINVAL)
+        );
+        assert_eq!(read_bytes(&state, random_address, random.len()), random);
+    }
+
+    #[test]
     fn user_stack_startup_empty_tables_and_rebuild_clear_padding() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let mut state = AddressSpaceState::new(fixture.frame_allocator()).unwrap();
         state.init_user_stack(TOP, P).unwrap();
         state.write_user_stack(TOP - 64, &[0xa5; 64]).unwrap();
-        let start = state.build_user_stack(&[], &[], &[]).unwrap();
+        let start = state.build_startup_stack(&EMPTY_ARGS).unwrap();
         assert_eq!(start.argc(), 0);
         assert_eq!(start.sp(), TOP - 48);
         assert_eq!(read_bytes(&state, start.sp(), 48), vec![0; 48]);
-        let second = state.build_user_stack(&[b"init"], &[], &[]).unwrap();
+        let second = state
+            .build_startup_stack(&StartupArguments {
+                argv: &[b"init"],
+                ..EMPTY_ARGS
+            })
+            .unwrap();
         assert_eq!(second.argc(), 1);
         assert_eq!(read_word(&state, second.sp()), 1);
         let pointer = read_word(&state, second.argv());
@@ -359,19 +301,33 @@ mod tests {
         let mut state = AddressSpaceState::new(fixture.frame_allocator()).unwrap();
         let layout = state.init_user_stack(TOP, P).unwrap();
         state
-            .build_user_stack(&[b"init"], &[b"A=B"], &[(6, P)])
+            .build_startup_stack(&StartupArguments {
+                argv: &[b"init"],
+                envp: &[b"A=B"],
+                auxv: &[(6, P).into()],
+                ..EMPTY_ARGS
+            })
             .unwrap();
         let original = read_bytes(&state, layout.bottom(), P);
         assert_eq!(
-            state.build_user_stack(&[b"a\0b"], &[], &[]),
+            state.build_startup_stack(&StartupArguments {
+                argv: &[b"a\0b"],
+                ..EMPTY_ARGS
+            }),
             Err(error::code::EINVAL)
         );
         assert_eq!(
-            state.build_user_stack(&[], &[b"A=\0"], &[]),
+            state.build_startup_stack(&StartupArguments {
+                envp: &[b"A=\0"],
+                ..EMPTY_ARGS
+            }),
             Err(error::code::EINVAL)
         );
         assert_eq!(
-            state.build_user_stack(&[], &[], &[(0, 1)]),
+            state.build_startup_stack(&StartupArguments {
+                auxv: &[(0, 1).into()],
+                ..EMPTY_ARGS
+            }),
             Err(error::code::EINVAL)
         );
         assert_eq!(read_bytes(&state, layout.bottom(), P), original);
@@ -385,17 +341,28 @@ mod tests {
         let layout = state.init_user_stack(TOP, P).unwrap();
         // One argv entry uses six words, plus the string's terminating NUL.
         let mut argument = vec![b'x'; P - 6 * WORD - 1];
-        let start = state.build_user_stack(&[&argument], &[], &[]).unwrap();
+        let start = state
+            .build_startup_stack(&StartupArguments {
+                argv: &[&argument],
+                ..EMPTY_ARGS
+            })
+            .unwrap();
         assert_eq!(start.sp(), layout.bottom());
         let original = read_bytes(&state, layout.bottom(), P);
         argument.push(b'x');
         assert_eq!(
-            state.build_user_stack(&[&argument], &[], &[]),
+            state.build_startup_stack(&StartupArguments {
+                argv: &[&argument],
+                ..EMPTY_ARGS
+            }),
             Err(error::code::ENOSPC)
         );
         let oversized = vec![b'x'; P + 1];
         assert_eq!(
-            state.build_user_stack(&[&oversized], &[], &[]),
+            state.build_startup_stack(&StartupArguments {
+                argv: &[&oversized],
+                ..EMPTY_ARGS
+            }),
             Err(error::code::ENOSPC)
         );
         assert_eq!(read_bytes(&state, layout.bottom(), P), original);
@@ -411,7 +378,12 @@ mod tests {
         let layout = space.init_user_stack(2 * P).unwrap();
         space.write_user_stack(layout.top() - 1, b"x").unwrap();
         let start = space
-            .build_user_stack(&[b"init"], &[b"A=B"], &[(6, P)])
+            .build_user_stack(&StartupArguments {
+                argv: &[b"init"],
+                envp: &[b"A=B"],
+                auxv: &[(6, P).into()],
+                ..EMPTY_ARGS
+            })
             .unwrap();
         assert_eq!(start.argc(), 1);
         assert_eq!(start.sp() % 16, 0);
