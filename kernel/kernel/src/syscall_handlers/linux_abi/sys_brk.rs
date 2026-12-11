@@ -16,7 +16,10 @@ use crate::syscall_handlers::Context;
 
 #[inline]
 pub fn do_brk(heap_end: usize) -> isize {
-    todo!()
+    let Some(process) = crate::process::current_process() else {
+        return 0;
+    };
+    process.address_space().set_brk(heap_end) as isize
 }
 
 #[inline]

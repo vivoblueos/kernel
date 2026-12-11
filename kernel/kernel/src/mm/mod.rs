@@ -30,6 +30,7 @@ pub use image_allocator::{AddressSpaceImageAllocator, AddressSpaceImageMapping};
 #[cfg(paging)]
 pub mod kernel_space;
 pub mod memory_bank;
+pub mod page_fault;
 #[cfg(paging)]
 pub mod paging;
 
@@ -48,7 +49,7 @@ impl PhysicalAddress {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct VirtualAddress(usize);
 
@@ -64,6 +65,9 @@ impl VirtualAddress {
 }
 
 pub const KERNEL_VIRT_OFFSET: usize = blueos_kconfig::CONFIG_KERNEL_VIRT_OFFSET as usize;
+
+#[cfg(paging)]
+pub use crate::arch::page::MAX_USERSPACE_VADDR;
 
 #[inline]
 /// Return the kernel direct-map alias for physical memory.

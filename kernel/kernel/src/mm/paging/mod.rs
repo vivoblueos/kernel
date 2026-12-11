@@ -188,5 +188,8 @@ pub unsafe trait FrameAllocator {
     /// hardware translations, and must release it exactly once.
     fn free_frame(&self, frame: PhysicalAddress) -> Result<(), FrameDeallocationError>;
 
+    /// Add one owner to a live frame shared by multiple mappings.
+    fn retain_frame(&self, frame: PhysicalAddress) -> Result<(), FrameDeallocationError>;
+
     fn usage(&self) -> FrameUsage;
 }
