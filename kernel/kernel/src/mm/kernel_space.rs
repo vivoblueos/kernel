@@ -15,7 +15,7 @@
 //! The kernel shared virtual address space and permanent page tables.
 
 use super::{
-    address_space::Vma,
+    address_space::vma::Vma,
     kernel_phys_to_virt,
     memory_bank::MemoryRegion,
     paging::{
