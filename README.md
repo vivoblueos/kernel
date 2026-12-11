@@ -5,6 +5,9 @@
 \[ English | [简体中文](README_zh.md) \]
 
 # BlueOS Kernel
+
+[![Coverage](https://img.shields.io/badge/coverage-grcov%20local-lightgrey)](./build/scripts/gen_coverage_report.py)
+
 BlueOS kernel is written in Rust, featuring security, lightweight, and generality. It is compatible with POSIX interfaces and supports Rust's standard library.
 
 ## Technical Architecture
