@@ -40,7 +40,7 @@ static mut STATES: [FrameState; FRAME_COUNT] = [FrameState::Free; FRAME_COUNT];
 pub enum FrameState {
     Free,
     Reserved,
-    Allocated,
+    Allocated(u32),
 }
 
 struct AllocatorState {
@@ -88,6 +88,10 @@ impl FirstFitFrameAllocator {
     /// Every free page must be writable through the kernel direct map. The RAM
     /// must remain valid for the lifetime of all returned frames.
     pub unsafe fn init(&self, regions: &[MemoryRegion]) -> Option<()> {
+        let mut state = self.state.irqsave_lock();
+        if state.is_some() {
+            return None;
+        }
         let states = unsafe { &mut *addr_of_mut!(STATES) };
         let page_size = PAGE_SIZE;
         let base = PHYS_BASE;
@@ -114,10 +118,6 @@ impl FirstFitFrameAllocator {
             }
         }
 
-        let mut state = self.state.irqsave_lock();
-        if state.is_some() {
-            return None;
-        }
         let free = states
             .iter()
             .filter(|state| **state == FrameState::Free)
@@ -230,7 +230,7 @@ impl FirstFitFrameAllocator {
             }
         }
         let (first, start_addr) = found?;
-        state.states[first..first + count].fill(FrameState::Allocated);
+        state.states[first..first + count].fill(FrameState::Allocated(1));
         state.allocated += count;
         state.free -= count;
         state.peak_allocated = state.peak_allocated.max(state.allocated);
@@ -283,13 +283,42 @@ impl FirstFitFrameAllocator {
             match frame {
                 FrameState::Reserved => return Err(FrameDeallocationError::Reserved),
                 FrameState::Free => return Err(FrameDeallocationError::NotAllocated),
-                FrameState::Allocated => {}
+                FrameState::Allocated(_) => {}
             }
         }
-        state.states[first..end].fill(FrameState::Free);
-        state.allocated -= count;
-        state.free += count;
+        for frame in &mut state.states[first..end] {
+            let FrameState::Allocated(references) = frame else {
+                unreachable!("validated allocated frame");
+            };
+            if *references == 1 {
+                *frame = FrameState::Free;
+                state.allocated -= 1;
+                state.free += 1;
+            } else {
+                *references -= 1;
+            }
+        }
         state.first_free = state.first_free.min(first);
+        Ok(())
+    }
+
+    fn retain_frame(&self, frame: PhysicalAddress) -> Result<(), FrameDeallocationError> {
+        let mut state = self.state.irqsave_lock();
+        let state = state
+            .as_mut()
+            .ok_or(FrameDeallocationError::NotInitialized)?;
+        let offset = frame
+            .into_raw()
+            .checked_sub(state.base)
+            .filter(|offset| offset & (state.page_size - 1) == 0)
+            .ok_or(FrameDeallocationError::InvalidRange)?;
+        let index = offset / state.page_size;
+        let Some(FrameState::Allocated(references)) = state.states.get_mut(index) else {
+            return Err(FrameDeallocationError::NotAllocated);
+        };
+        *references = references
+            .checked_add(1)
+            .ok_or(FrameDeallocationError::InvalidRange)?;
         Ok(())
     }
 
@@ -374,6 +403,10 @@ unsafe impl FrameAllocator for &FirstFitFrameAllocator {
 
     fn free_frame(&self, frame: PhysicalAddress) -> Result<(), FrameDeallocationError> {
         unsafe { FirstFitFrameAllocator::free_frame(self, frame) }
+    }
+
+    fn retain_frame(&self, frame: PhysicalAddress) -> Result<(), FrameDeallocationError> {
+        FirstFitFrameAllocator::retain_frame(self, frame)
     }
 
     fn usage(&self) -> FrameUsage {

@@ -49,6 +49,11 @@ impl<A: ImageMapping> LoadedImage<A> {
         &self.allocation
     }
 
+    /// Transfer the finalized mapping to its runtime owner.
+    pub fn into_allocation(self) -> A {
+        self.allocation
+    }
+
     /// Runtime entry address. Executable requests always return Some, even
     /// when the runtime address is zero; a shared object may have no entry.
     pub const fn entry(&self) -> Option<TargetAddress> {

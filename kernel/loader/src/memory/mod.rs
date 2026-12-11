@@ -103,6 +103,42 @@ pub trait ImageMapping {
     fn write(&mut self, offset: AllocationOffset, data: &[u8]) -> LoadResult<()>;
     fn zero(&mut self, offset: AllocationOffset, len: u64) -> LoadResult<()>;
 
+    /// Initialize a validated PT_LOAD from this image's reader. A demand-paged
+    /// backend may retain the file extent and supply its zero tail on fault.
+    fn initialize_segment(
+        &mut self,
+        reader: &dyn crate::ElfReader,
+        offset: AllocationOffset,
+        file_offset: u64,
+        file_len: u64,
+        memory_len: u64,
+    ) -> LoadResult<()> {
+        let bss = memory_len.checked_sub(file_len).ok_or_else(|| {
+            crate::LoadError::new(
+                crate::error::LoadErrorKind::BadElf,
+                crate::error::ErrorContext::None,
+            )
+        })?;
+        let mut scratch = [0; 512];
+        let mut copied = 0;
+        while copied < file_len {
+            let len = (file_len - copied).min(scratch.len() as u64) as usize;
+            let pos = file_offset.checked_add(copied).ok_or_else(|| {
+                crate::LoadError::new(
+                    crate::error::LoadErrorKind::IntegerOverflow,
+                    crate::error::ErrorContext::None,
+                )
+            })?;
+            reader.read_exact_at(pos, &mut scratch[..len])?;
+            self.write(offset.checked_add(copied)?, &scratch[..len])?;
+            copied += len as u64;
+        }
+        if bss != 0 {
+            self.zero(offset.checked_add(file_len)?, bss)?;
+        }
+        Ok(())
+    }
+
     /// Enforcement guaranteed by a successful `set_permissions` call.
     /// The reported level must remain valid for this mapping's lifetime.
     fn protection_level(&self) -> ProtectionLevel;
