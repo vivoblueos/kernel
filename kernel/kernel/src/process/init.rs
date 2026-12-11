@@ -33,11 +33,10 @@ static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 /// that loads becomes the init process; if none loads, the embedded
 /// [`LAUNCHER_ELF`] is used instead.
 ///
-/// The user table is activated while the loader maps the prepared ELF images
-/// so `write_image`, `zero_image`, and `CodeCache::synchronize`
-/// translate user VAs through hardware `TTBR0`, then deactivated before the
-/// thread is forged — the first context switch re-activates it and `eret`s to
-/// EL0 at the entry.
+/// The loader installs no user page table entries: it records the image's
+/// layout and file extents, and page faults fill the user pages later. The
+/// user table stays inactive until the first context switch into the thread,
+/// which activates it and `eret`s to EL0 at the entry.
 ///
 /// Every failure is logged and skipped (no panic): a missing image or a stack
 /// shortage must not abort the kernel bring-up that already started the
@@ -67,26 +66,24 @@ pub fn init_user_app() {
     // the embedded fallback.
     #[cfg(enable_vfs)]
     for &init_name in ROOTFS_INIT_EXEC_PATHS {
-        use crate::{mm::VfsElfReader, vfs::path::open_path};
+        use crate::{loader::adapters::VfsElfReader, vfs::path::open_path};
         let file = match open_path(init_name, libc::O_RDONLY, 0) {
             Ok(file) => file,
             Err(_) => continue,
         };
-        if spawn_user_elf(
-            &proc,
-            &aspace,
-            stack_size,
-            init_name,
-            VfsElfReader::new(&file),
-        ) {
+        let reader = match VfsElfReader::new(file) {
+            Ok(reader) => reader,
+            Err(_) => continue,
+        };
+        if spawn_user_elf(&proc, &aspace, stack_size, init_name, reader) {
             return;
         }
     }
 
     // Fallback: feed the embedded ELF bytes to the loader pipeline. The slice
     // reader issues positional reads over the in-image `.rodata` bytes — no
-    // VFS, no virtio, no full-image heap buffer; the bytes flow reader →
-    // loader's 512-byte scratch → user pages.
+    // VFS, no virtio, no full-image heap buffer. Page faults copy the bytes
+    // into user pages directly from `.rodata`.
     #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
     {
         use crate::loader::adapters::SliceElfReader;
@@ -103,16 +100,16 @@ pub fn init_user_app() {
 /// Load `reader` into `aspace` and start it as the user thread of `proc`.
 ///
 /// Returns `true` once the thread is enqueued; `false` after logging a failed
-/// load, with kernel-only TTBR0 restored and the partial image range released.
+/// load, with the candidate's image mappings released.
 #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
-fn spawn_user_elf<R: blueos_loader::ElfReader>(
+fn spawn_user_elf<R: blueos_loader::ElfReader + Send + Sync + 'static>(
     proc: &Arc<crate::process::Process>,
     aspace: &Arc<crate::mm::address_space::AddressSpace>,
     stack_size: usize,
     name: &str,
     reader: R,
 ) -> bool {
-    let loaded = match crate::loader::load_user_elf(reader, aspace, None) {
+    let loaded = match crate::loader::load_user_elf(reader, aspace) {
         Ok(loaded) => loaded,
         Err(err) => {
             log::warn!(
@@ -125,22 +122,6 @@ fn spawn_user_elf<R: blueos_loader::ElfReader>(
     };
 
     let pc = loaded.entry().get() as usize;
-    use blueos_loader::ImageMapping;
-    let image_end = usize::try_from(loaded.executable_allocation().base().get())
-        .ok()
-        .and_then(|base| {
-            usize::try_from(loaded.executable_allocation().len())
-                .ok()
-                .and_then(|len| base.checked_add(len))
-        });
-    let Some(image_end) = image_end else {
-        log::warn!("init_user_app: image end overflow for {}", name);
-        return false;
-    };
-    if aspace.initialize_brk(image_end).is_err() {
-        log::warn!("init_user_app: could not initialize the break for {}", name);
-        return false;
-    }
     let argv = [name.as_bytes()];
     let sp = match crate::loader::startup::build_elf_user_stack(
         aspace,

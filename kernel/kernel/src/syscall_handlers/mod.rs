@@ -792,7 +792,7 @@ fn execve_impl(
         }
 
         let old_root = proc.address_space().root_address();
-        let loaded = match load_user_elf(reader, &new_aspace, Some(old_root)) {
+        let loaded = match load_user_elf(reader, &new_aspace) {
             Ok(l) => l,
             Err(err) => {
                 log::warn!("execve: loader pipeline failed: {:?}", err);
@@ -801,21 +801,6 @@ fn execve_impl(
         };
 
         let pc = loaded.entry().get() as usize;
-
-        use blueos_loader::ImageMapping;
-        let image_end = usize::try_from(loaded.executable_allocation().base().get())
-            .ok()
-            .and_then(|base| {
-                usize::try_from(loaded.executable_allocation().len())
-                    .ok()
-                    .and_then(|len| base.checked_add(len))
-            });
-        let Some(image_end) = image_end else {
-            return -(libc::ENOMEM as c_long);
-        };
-        if new_aspace.initialize_brk(image_end).is_err() {
-            return -(libc::ENOMEM as c_long);
-        }
 
         // --- 4. Build the ELF startup stack frame (argc/argv/envp/auxv) ----
         //
@@ -841,7 +826,7 @@ fn execve_impl(
         let irq = crate::support::DisableInterruptGuard::new();
         // Capture the new root PA before `new_aspace` is moved into the process.
         let new_aspace_root = new_aspace.root_address();
-        let _old_aspace = proc.replace_address_space(new_aspace);
+        let old_aspace = proc.replace_address_space(new_aspace);
 
         let frame = arch::Context::current_el0_svc_frame();
         unsafe { &mut *frame }.replace_current_user_image(pc, sp);
