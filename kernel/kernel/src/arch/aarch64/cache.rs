@@ -20,7 +20,7 @@
 //! `AddressSpace::write_image`), so the dirty D-cache lines are tagged with
 //! that alias, not the user VA.
 //!
-//! Per path 3, `boot::init_user_app` activates the user translation table for
+//! Per path 3, `process::init::init_user_app` activates the user translation table for
 //! the duration of the loader pipeline (before this stage runs) via
 //! `arch::switch_user_address_space`. With `TTBR0_EL1` walks enabled, `DC CVAU,
 //! <user_va>` translates through hardware and cleans the same physical line the
@@ -47,7 +47,7 @@ use blueos_loader::{
 ///
 /// The user translation table must already be active when `seal` runs, so that
 /// `DC CVAU` by user VA reaches the backing frames through hardware
-/// translation. `boot::init_user_app` establishes that activation (path 3); the
+/// translation. `process::init::init_user_app` establishes that activation (path 3); the
 /// scheduler re-establishes it on every context switch into the owning thread.
 pub struct Aarch64CodeCache;
 

@@ -16,7 +16,7 @@ use crate::{
     devices::{Device, DeviceClass},
     error::{code, Error},
     vfs::{
-        dcache::Dcache,
+        dcache::{Dcache, SYMLINK_MAX},
         dirent::DirBufferReader,
         file::FileAttr,
         fs::{FileSystem, FileSystemInfo},
@@ -51,8 +51,7 @@ enum TmpFileData {
     Directory(TmpDir),
     File(Vec<u8>),
     Device(Arc<dyn Device>),
-    // TODO: support symlink
-    // SymLink(String),
+    SymLink(Vec<u8>),
     Socket(),
 }
 
@@ -245,6 +244,25 @@ impl TmpInode {
             fs: fs.clone(),
         })
     }
+
+    fn new_symlink(
+        fs: &Weak<TmpFileSystem>,
+        inode_no: InodeNo,
+        mode: InodeMode,
+        target: &str,
+    ) -> Arc<Self> {
+        let target = target.as_bytes().to_vec();
+        let mut attr = InodeAttr::new(inode_no, InodeFileType::SymLink, mode, 0, 0, 0);
+        attr.set_size(target.len());
+        Arc::new_cyclic(|weak_inode| Self {
+            inner: RwLock::new(InnerNode {
+                attr,
+                data: TmpFileData::SymLink(target),
+            }),
+            this: weak_inode.clone(),
+            fs: fs.clone(),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -300,6 +318,13 @@ impl InnerNode {
     fn as_file_mut(&mut self) -> Option<&mut Vec<u8>> {
         match &mut self.data {
             TmpFileData::File(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    fn as_symlink(&self) -> Option<&[u8]> {
+        match &self.data {
+            TmpFileData::SymLink(target) => Some(target),
             _ => None,
         }
     }
@@ -436,6 +461,36 @@ impl InodeOps for TmpInode {
         Ok(inode)
     }
 
+    fn create_symlink(
+        &self,
+        name: &str,
+        target: &str,
+        mode: InodeMode,
+    ) -> Result<Arc<dyn InodeOps>, Error> {
+        if name.len() > NAME_MAX || target.len() > SYMLINK_MAX {
+            return Err(code::ENAMETOOLONG);
+        }
+        if name == "." || name == ".." {
+            return Err(code::EEXIST);
+        }
+        if target.is_empty() {
+            return Err(code::ENOENT);
+        }
+
+        let mut inner = self.inner.write();
+        let dir = inner.as_dir_mut().ok_or(code::ENOTDIR)?;
+        if dir.find(name).is_some() {
+            return Err(code::EEXIST);
+        }
+
+        let ino = self.fs.upgrade().unwrap().alloc_inode_no();
+        let inode = TmpInode::new_symlink(&self.fs, ino, mode, target);
+        dir.insert(name, &inode);
+        inner.inc_size();
+
+        Ok(inode)
+    }
+
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<i32, Error> {
         let inner = self.inner.read();
         // when operate an socket, this line should change
@@ -481,6 +536,16 @@ impl InodeOps for TmpInode {
         buf[..read_size].copy_from_slice(&data[read_pos..read_end]);
 
         Ok(read_size)
+    }
+
+    fn readlink(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        let inner = self.inner.read();
+        let Some(target) = inner.as_symlink() else {
+            return Err(code::EINVAL);
+        };
+        let n = target.len().min(buf.len());
+        buf[..n].copy_from_slice(&target[..n]);
+        Ok(n)
     }
 
     fn write_at(&self, offset: usize, buf: &[u8], nonblock: bool) -> Result<usize, Error> {
