@@ -110,11 +110,6 @@ impl AddressSpace {
         Ok(vma)
     }
 
-    /// Initialize the process break at the first page after the loaded image.
-    pub fn initialize_brk(&self, image_end: usize) -> Result<(), error::Error> {
-        self.state.lock().initialize_brk(image_end, self.user_end())
-    }
-
     /// Linux `brk`: return the resulting break, or the old break on failure.
     pub fn set_brk(&self, requested: usize) -> usize {
         self.state.lock().set_brk(requested)
@@ -595,10 +590,6 @@ mod tests {
 
         let last = translation(end - 1, FaultAccess::Write);
         parent.resolve_page_fault(&last).unwrap();
-        assert!(parent
-            .protect_image(start, 2 * p, MemFlags::empty())
-            .is_err());
-        parent.release_image(start, 2 * p);
         parent.write_image(end - 1, &[0xa5]).unwrap();
         parent.resolve_page_fault(&last).unwrap();
         assert_eq!(parent.state.lock().private_pages.len(), 1);

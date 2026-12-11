@@ -209,13 +209,14 @@ impl AddressSpace {
 
     /// Copy kernel bytes into this space's initial user stack, without activating it.
     ///
-    /// The entire destination is checked before copying. Empty writes may use
-    /// the exclusive stack top. All mappings must still be inactive; callers
-    /// must finish initialization before publishing the stack to a user thread.
-    /// This is a preparation interface, not runtime `copy_to_user`.
+    /// Pages touched by the write are backed on demand before anything is
+    /// copied. Empty writes may use the exclusive stack top. All mappings must
+    /// still be inactive; callers must finish initialization before publishing
+    /// the stack to a user thread. This is a preparation interface, not runtime
+    /// `copy_to_user`.
     ///
     /// Returns `ENOENT` without a stack, `EINVAL` for an out-of-stack or
-    /// overflowing range, and `EIO` for inconsistent stack metadata/backing.
+    /// overflowing range, and `EIO` for inconsistent stack metadata.
     #[cfg(paging)]
     pub fn write_user_stack(&self, destination: usize, bytes: &[u8]) -> Result<(), error::Error> {
         self.state.lock().write_user_stack(destination, bytes)
@@ -231,70 +232,20 @@ impl AddressSpace {
             .find_free_range(self.mmap_min, self.user_end(), len, align)
     }
 
-    /// Find a free range scanning down from the highest user address.
-    #[cfg(paging)]
-    pub fn find_free_range_high(&self, len: usize, align: usize) -> Option<usize> {
-        self.state
-            .lock()
-            .find_free_range_high(self.mmap_min, self.user_end(), len, align)
-    }
-
-    /// Back an exclusively reserved `[start, start+len)` image range with
-    /// zeroed, user read/write frames and register its VMA. The table stays
-    /// inactive. On failure no VMA or mapping is left behind.
-    ///
-    /// `flags` must include READ and WRITE; the loader grants those for the
-    /// initial copy/BSS phase and narrows them later via [`Self::protect_image`].
-    #[cfg(paging)]
-    pub fn load_image_range(
-        &self,
-        start: usize,
-        len: usize,
-        flags: MemFlags,
-    ) -> Result<(), error::Error> {
-        self.validate_range(start, start.checked_add(len).ok_or(error::code::EINVAL)?)?;
-        self.state.lock().load_image_range(start, len, flags)
-    }
-
-    /// Release a loaded image range: retire its mappings and drop its VMA.
-    #[cfg(paging)]
-    pub fn release_image(&self, start: usize, len: usize) {
-        self.state.lock().release_image(start, len)
-    }
-
-    /// Rewrite the access attributes of a loaded image range in place.
-    /// `flags` with no READ/WRITE/EXECUTE revokes access (NONE) while retaining
-    /// backing; otherwise the range becomes accessible with `flags`.
-    #[cfg(paging)]
-    pub fn protect_image(
-        &self,
-        start: usize,
-        len: usize,
-        flags: MemFlags,
-    ) -> Result<(), error::Error> {
-        self.state.lock().protect_image(start, len, flags)
-    }
-
-    /// Copy kernel bytes into a loaded image range. The destination must lie
-    /// inside a VMA mapped with READ|WRITE|USER. The table stays inactive; this
-    /// is a preparation interface, not runtime `copy_to_user`.
-    #[cfg(paging)]
-    pub fn write_image(&self, destination: usize, bytes: &[u8]) -> Result<(), error::Error> {
-        self.state.lock().write_image(destination, bytes)
-    }
-
-    /// Read bytes from a loaded image range into a kernel buffer. The source
+    /// Read bytes from a resident user page into a kernel buffer. The source
     /// must lie inside a VMA mapped with READ|USER and have a valid leaf on
-    /// every page (the live permission gate). The table stays inactive.
-    #[cfg(paging)]
+    /// every page. The table stays inactive; this is a test helper, not
+    /// runtime `copy_from_user`.
+    #[cfg(all(paging, test))]
     pub fn read_image(&self, source: usize, bytes: &mut [u8]) -> Result<(), error::Error> {
         self.state.lock().read_image(source, bytes)
     }
 
-    /// Zero `len` bytes of a loaded image range starting at `destination`.
-    #[cfg(paging)]
-    pub fn zero_image(&self, destination: usize, len: usize) -> Result<(), error::Error> {
-        self.state.lock().zero_image(destination, len)
+    /// Write kernel bytes into a resident user page of an inactive address
+    /// space. This is a test helper, not runtime `copy_to_user`.
+    #[cfg(all(paging, test))]
+    pub fn write_image(&self, destination: usize, bytes: &[u8]) -> Result<(), error::Error> {
+        self.state.lock().write_image(destination, bytes)
     }
 
     /// Build a native-word ELF-style startup stack in the inactive address space.
@@ -306,12 +257,14 @@ impl AddressSpace {
     /// Optional `execfn` and `random` payloads are copied onto the stack.
     /// The returned SP is 16-byte aligned. No CPU registers are changed.
     ///
-    /// Validation and backing checks precede all writes, under the state lock.
-    /// A successful rebuild replaces the prior startup image; callers must not
-    /// publish its addresses until preparation is complete.
+    /// The arguments are validated and the pages the image touches are backed
+    /// before any byte is written, under the state lock. A successful rebuild
+    /// replaces the prior startup image; callers must not publish its addresses
+    /// until preparation is complete.
     ///
     /// Returns `ENOENT` without a stack, `EINVAL` for embedded NUL/AT_NULL,
-    /// `ENOSPC` if the image does not fit, or `EIO` for inconsistent backing.
+    /// `ENOSPC` if the image does not fit, or `ENOMEM` if a page cannot be
+    /// backed.
     #[cfg(paging)]
     pub fn build_user_stack(
         &self,
@@ -731,7 +684,7 @@ mod tests {
         let v = Vma::new(0x1000, 0x3000, MemFlags::READ | MemFlags::WRITE).unwrap();
         assert_eq!(v.start(), 0x1000);
         assert_eq!(v.end(), 0x3000);
-        assert_eq!(v.len(), 0x2000);
+        assert_eq!(v.size(), 0x2000);
         assert!(v.flags().contains(MemFlags::READ));
         assert!(v.flags().contains(MemFlags::WRITE));
         assert!(!v.flags().contains(MemFlags::EXECUTE));
