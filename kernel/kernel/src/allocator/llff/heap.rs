@@ -29,7 +29,7 @@ impl LlffHeap {
 
     pub unsafe fn init(&self, start_addr: usize, size: usize) {
         let mut heap = self.heap.irqsave_lock();
-        (*heap).init(start_addr, size);
+        unsafe { (*heap).init(start_addr, size) };
     }
 
     pub fn alloc(&self, layout: Layout) -> Option<NonNull<u8>> {
@@ -40,12 +40,12 @@ impl LlffHeap {
 
     pub unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let mut heap = self.heap.irqsave_lock();
-        (*heap).deallocate(NonNull::new_unchecked(ptr), &layout);
+        unsafe { (*heap).deallocate(NonNull::new_unchecked(ptr), &layout) };
     }
 
     pub unsafe fn deallocate_unknown_align(&self, ptr: *mut u8) {
         let mut heap = self.heap.irqsave_lock();
-        (*heap).deallocate_unknown_align(NonNull::new_unchecked(ptr));
+        unsafe { (*heap).deallocate_unknown_align(NonNull::new_unchecked(ptr)) };
     }
 
     pub unsafe fn realloc(
@@ -55,7 +55,7 @@ impl LlffHeap {
         new_size: usize,
     ) -> Option<NonNull<u8>> {
         let mut heap = self.heap.irqsave_lock();
-        let new_ptr = (*heap).realloc(NonNull::new_unchecked(ptr), &layout, new_size);
+        let new_ptr = unsafe { (*heap).realloc(NonNull::new_unchecked(ptr), &layout, new_size) };
         new_ptr
     }
 
@@ -65,7 +65,8 @@ impl LlffHeap {
         new_size: usize,
     ) -> Option<NonNull<u8>> {
         let mut heap = self.heap.irqsave_lock();
-        let new_ptr = (*heap).realloc_unknown_align(NonNull::new_unchecked(ptr), new_size);
+        let new_ptr =
+            unsafe { (*heap).realloc_unknown_align(NonNull::new_unchecked(ptr), new_size) };
         new_ptr
     }
 
