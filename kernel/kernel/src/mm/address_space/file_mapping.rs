@@ -14,7 +14,11 @@
 
 //! Read private file pages through the direct map before publishing a user PTE.
 
-use super::{anonymous::attributes, AddressSpace, Backing, PageEntry, Vma};
+use super::{
+    anonymous::attributes,
+    vma::{MemoryBackend, Vma},
+    AddressSpace, PageEntry,
+};
 use crate::{
     arch::mmu::flush_tlb_all_inner_shareable,
     mm::{
@@ -75,7 +79,7 @@ pub(super) struct FilePage {
 
 impl FilePage {
     pub(super) fn at(vma: &Vma, base: usize) -> Option<Self> {
-        let Backing::File { source, offset } = &vma.backing else {
+        let MemoryBackend::File { source, offset } = &vma.backend else {
             return None;
         };
         Some(Self {

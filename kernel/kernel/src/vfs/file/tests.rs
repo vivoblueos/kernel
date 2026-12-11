@@ -220,7 +220,7 @@ fn exact_positional_read_rejects_offset_addition_overflow() {
 mod mappings {
     use super::*;
     use crate::mm::{
-        address_space::{AddressSpace, Backing, Placement, MMAP_MIN_DEFAULT as PAGE},
+        address_space::{vma::MemoryBackend, AddressSpace, Placement, MMAP_MIN_DEFAULT as PAGE},
         page_fault::{FaultAccess, PageFaultInfo, PageFaultKind, UserFaultError},
         MemFlags, VirtualAddress,
     };
@@ -251,7 +251,7 @@ mod mappings {
                     },
                     PAGE,
                     flags,
-                    Backing::Anonymous,
+                    MemoryBackend::Anonymous,
                 )
                 .unwrap();
             dst.fill(0xa5);
@@ -265,7 +265,7 @@ mod mappings {
                 },
                 PAGE,
                 flags,
-                Backing::File {
+                MemoryBackend::File {
                     source: file.mapping_source().unwrap(),
                     offset: 0,
                 },
@@ -321,7 +321,7 @@ mod mappings {
                 },
                 PAGE,
                 MemFlags::READ | MemFlags::EXECUTE | MemFlags::USER,
-                Backing::File {
+                MemoryBackend::File {
                     source: file.mapping_source().unwrap(),
                     offset: 0,
                 },

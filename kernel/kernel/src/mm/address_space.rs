@@ -18,6 +18,7 @@ extern crate alloc;
 mod anonymous;
 #[cfg(all(paging, enable_vfs))]
 mod file_mapping;
+pub(crate) mod vma;
 #[cfg(paging)]
 pub(crate) use anonymous::Placement;
 #[cfg(paging)]
@@ -26,9 +27,6 @@ mod user_stack;
 pub use user_stack::UserStackLayout;
 #[cfg(paging)]
 mod stack_startup;
-#[cfg(paging)]
-pub use stack_startup::UserStackStart;
-
 #[cfg(paging)]
 use crate::mm::{CachePolicy, MemType};
 #[cfg(paging)]
@@ -46,100 +44,15 @@ use crate::{error, mm::MemFlags, sync::SpinLock};
 use alloc::collections::BTreeMap;
 #[cfg(paging)]
 use alloc::vec::Vec;
+#[cfg(paging)]
+pub use stack_startup::UserStackStart;
+pub use vma::Vma;
 
 #[cfg(paging)]
 pub const MMAP_MIN_DEFAULT: usize = PageEntry::PAGE_SIZE;
 // Automatic-placement preference; explicit reservations may use lower addresses.
 #[cfg(not(paging))]
 pub const MMAP_MIN_DEFAULT: usize = 4096;
-
-#[cfg(paging)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Backing {
-    Reserved,
-    Anonymous,
-    #[cfg(enable_vfs)]
-    File {
-        source: alloc::sync::Arc<crate::vfs::MappedFile>,
-        offset: usize,
-    },
-}
-
-/// A contiguous virtual-address range `[start, end)`
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Vma {
-    start: usize,
-    end: usize,
-    flags: MemFlags,
-    #[cfg(paging)]
-    backing: Backing,
-}
-
-impl Vma {
-    /// Returns [`error::code::EINVAL`] if the range is empty or inverted
-    /// (`start >= end`).
-    pub const fn new(start: usize, end: usize, flags: MemFlags) -> Result<Self, error::Error> {
-        if start >= end {
-            return Err(error::code::EINVAL);
-        }
-        Ok(Self {
-            start,
-            end,
-            flags,
-            #[cfg(paging)]
-            backing: Backing::Reserved,
-        })
-    }
-
-    pub fn start(&self) -> usize {
-        self.start
-    }
-
-    pub fn end(&self) -> usize {
-        self.end
-    }
-
-    pub fn flags(&self) -> MemFlags {
-        self.flags
-    }
-
-    pub fn len(&self) -> usize {
-        self.end - self.start
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.end == self.start
-    }
-
-    /// `true` when `addr` lies in `[start, end)`.
-    pub fn contains(&self, addr: usize) -> bool {
-        self.start <= addr && addr < self.end
-    }
-
-    pub(crate) fn set_end(&mut self, new_end: usize) -> Result<(), error::Error> {
-        if new_end <= self.start {
-            return Err(error::code::EINVAL);
-        }
-        self.end = new_end;
-        Ok(())
-    }
-
-    /// Change `start`. Because `start` is the BTreeMap key, the caller **must**
-    /// remove the node from the tree and re-insert it under the new key after
-    /// this call (see the [`AddressSpace`] invariant). Re-validates
-    /// `start < end`.
-    pub(crate) fn set_start(&mut self, new_start: usize) -> Result<(), error::Error> {
-        if new_start >= self.end {
-            return Err(error::code::EINVAL);
-        }
-        self.start = new_start;
-        Ok(())
-    }
-
-    pub(crate) fn set_flags(&mut self, flags: MemFlags) {
-        self.flags = flags;
-    }
-}
 
 #[cfg(paging)]
 #[must_use = "dropping the state releases its inactive mappings and tables"]
@@ -599,12 +512,14 @@ impl AddressSpace {
                 continue;
             }
             {
+                use crate::mm::address_space::vma::MemoryBackend;
+
                 let mut state = self.state.irqsave_lock();
                 if Self::overlaps(&state.vmas, start, end) {
                     return Err(error::code::EEXIST);
                 }
                 state.vmas.insert(start, vma.clone());
-                if vma.backing != Backing::Reserved {
+                if vma.backend != MemoryBackend::Reserved {
                     state.copy_private_pages(&mut parent_state, vma)?;
                     continue;
                 }

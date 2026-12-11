@@ -37,7 +37,7 @@ pub fn do_mmap(
     offset: isize,
 ) -> isize {
     use crate::mm::{
-        address_space::{Backing, Placement, MMAP_MIN_DEFAULT},
+        address_space::{vma::MemoryBackend, Placement, MMAP_MIN_DEFAULT},
         page_fault::{FaultAccess, PageFaultInfo, PageFaultKind},
         MemFlags, VirtualAddress,
     };
@@ -92,7 +92,7 @@ pub fn do_mmap(
     }
     let aspace = process.address_space();
     let backing = if anonymous {
-        Backing::Anonymous
+        MemoryBackend::Anonymous
     } else {
         #[cfg(enable_vfs)]
         {
@@ -103,7 +103,7 @@ pub fn do_mmap(
                 return -(libc::ENODEV as isize);
             };
             match file.mapping_source() {
-                Ok(source) => Backing::File {
+                Ok(source) => MemoryBackend::File {
                     source,
                     offset: offset as usize,
                 },
