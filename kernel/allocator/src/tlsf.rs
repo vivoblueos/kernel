@@ -1043,8 +1043,7 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         // subexpressions such as `block.as_ref().common.size - SIZE_USED`
         let old_size = unsafe { size_of_allocation_in_block(ptr, block) };
 
-        let new_layout =
-            unsafe { Layout::from_size_align_unchecked(new_size, mem::size_of::<usize>()) };
+        let new_layout = Layout::from_size_align(new_size, mem::size_of::<usize>()).ok()?;
         // First try to shrink or grow the block in-place (i.e., without
         // allocating a whole new memory block).
         if let Some(x) = unsafe { self.reallocate_inplace(ptr, block, &new_layout) } {
