@@ -560,10 +560,6 @@ mod tests {
 
         let last = translation(end - 1, FaultAccess::Write);
         parent.resolve_page_fault(&last).unwrap();
-        assert!(parent
-            .protect_image(start, 2 * p, MemFlags::empty())
-            .is_err());
-        parent.release_image(start, 2 * p);
         parent.write_image(end - 1, &[0xa5]).unwrap();
         parent.resolve_page_fault(&last).unwrap();
         assert_eq!(parent.state.irqsave_lock().private_pages.len(), 1);

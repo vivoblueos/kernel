@@ -299,115 +299,10 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .filter(|candidate| *candidate >= floor)
     }
 
-    /// Back an exclusively reserved `[start, start+len)` image range with
-    /// zeroed, user read/write frames and register its VMA. The table stays
-    /// inactive. On failure no VMA or mapping is left behind.
-    pub(super) fn load_image_range(
-        &mut self,
-        start: usize,
-        len: usize,
-        flags: MemFlags,
-    ) -> Result<(), error::Error> {
-        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
-        if AddressSpace::overlaps(&self.vmas, start, end) {
-            return Err(error::code::EEXIST);
-        }
-        let vma = Vma::new(start, end, flags)?;
-        self.vmas.insert(start, vma);
-        // SAFETY: the caller serialized this state, the range was just reserved
-        // exclusively, has no users, and this table was never active.
-        let mapped = unsafe {
-            self.mapper.map_owned_range(
-                VirtualAddress::new(start),
-                len,
-                MemAttribute {
-                    flags,
-                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                },
-                FrameInit::Zeroed,
-                || {},
-            )
-        };
-        if mapped.is_err() {
-            self.vmas.remove(&start);
-            return Err(error::code::ENOMEM);
-        }
-        Ok(())
-    }
-
-    /// Release a loaded image range: retire its mappings and drop its VMA.
-    pub(super) fn release_image(&mut self, start: usize, len: usize) {
-        // An image handle owns one whole reservation. A stale handle must
-        // never release the backing of a new anonymous VMA at the same VA.
-        if !self
-            .vmas
-            .get(&start)
-            .is_some_and(|vma| vma.backend == MemoryBackend::Reserved && vma.len() == len)
-        {
-            return;
-        }
-        // SAFETY: the caller exclusively owns this range and serializes the
-        // state; tables have never been active.
-        unsafe {
-            self.mapper
-                .release_owned_range(VirtualAddress::new(start), len, || {});
-        }
-        self.vmas.remove(&start);
-    }
-
-    /// Rewrite the access attributes of a loaded image range in place.
-    /// `flags` with no READ/WRITE/EXECUTE revokes access (NONE) while retaining
-    /// backing; otherwise the range becomes accessible with `flags`.
-    ///
-    /// The image is backed by one VMA spanning the whole allocation, while this
-    /// call narrows per-segment sub-ranges. The VMA is a bounds reservation, not
-    /// a per-page permission record: the page table is the live authority, and
-    /// `translate` (used by read/write/zero) succeeds only while a leaf is valid.
-    /// So the VMA's flags are left at the loader's initial READ|WRITE|USER and
-    /// are not rewritten here — `validate_image_read`/`prepare_image_write`
-    /// additionally require a valid leaf on every page, which is the real gate.
-    pub(super) fn protect_image(
-        &mut self,
-        start: usize,
-        len: usize,
-        flags: MemFlags,
-    ) -> Result<(), error::Error> {
-        if len == 0 {
-            return Ok(());
-        }
-        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
-        let in_image = self
-            .vmas
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(_, vma)| vma.backend == MemoryBackend::Reserved && end <= vma.end());
-        if !in_image {
-            return Err(error::code::EINVAL);
-        }
-        // SAFETY: the caller serializes this state and exclusively owns the
-        // range; the table is inactive.
-        unsafe {
-            self.mapper.reprotect_range(
-                VirtualAddress::new(start),
-                len,
-                MemAttribute {
-                    flags,
-                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                },
-                || {},
-            )
-        }
-        .map_err(|e| {
-            log::warn!("reprotect_range({:#x}, {}, {:?}): {}", start, len, flags, e);
-            error::code::EIO
-        })
-    }
-
-    /// Read bytes from a loaded image range into a kernel buffer, checking the
+    /// Read bytes from a resident user page into a kernel buffer, checking the
     /// source VMA and every backing page before reading. Mirrors `write_image`.
     /// The page table is the live permission authority: a `translate` succeeds
-    /// only while a leaf is valid, so a NONE-revoked range correctly rejects
-    /// reads even though the backing PFN is retained.
+    /// only while a leaf is valid, so an unmapped page correctly rejects reads.
     pub(super) fn read_image(&self, source: usize, bytes: &mut [u8]) -> Result<(), error::Error> {
         self.validate_image_read(source, bytes.len())?;
         let mut copied = 0;
@@ -445,26 +340,6 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             // The source slice is kernel memory and both chunks are in bounds.
             unsafe { core::ptr::copy(bytes.as_ptr().add(copied), target, len) };
             copied += len;
-        }
-        Ok(())
-    }
-
-    /// Zero `len` bytes of a loaded image range starting at `destination`.
-    pub(super) fn zero_image(
-        &mut self,
-        destination: usize,
-        len: usize,
-    ) -> Result<(), error::Error> {
-        self.prepare_image_write(destination, len)?;
-        let mut zeroed = 0;
-        while zeroed < len {
-            let va = destination + zeroed;
-            let chunk = (PageEntry::PAGE_SIZE - va % PageEntry::PAGE_SIZE).min(len - zeroed);
-            let physical = self.mapper.translate(va).expect("validated image page");
-            let target = kernel_phys_to_virt(physical).into_raw() as *mut u8;
-            // SAFETY: same exclusivity and validation as write_image.
-            unsafe { core::ptr::write_bytes(target, 0, chunk) };
-            zeroed += chunk;
         }
         Ok(())
     }
