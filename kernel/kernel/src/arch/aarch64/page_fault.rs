@@ -216,8 +216,7 @@ mod user_tests {
                 arch::switch_user_address_space(Some(root), None);
                 assert_eq!(arch::active_user_root(), None);
             }
-            let loaded =
-                crate::loader::load_user_elf(SliceElfReader::new(elf), space).unwrap();
+            let loaded = crate::loader::load_user_elf(SliceElfReader::new(elf), space).unwrap();
             assert_eq!(loaded.entry().get(), PC as u64);
             core::mem::forget(loaded);
             let mut word = [0; 8];
