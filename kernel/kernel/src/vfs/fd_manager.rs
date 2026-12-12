@@ -35,6 +35,10 @@ pub const STDERR_FILENO: c_int = 2;
 /// First available file descriptor
 pub const FIRST_FD: usize = 3;
 
+/// Per-process upper bound on open file descriptors.
+/// Bounds the fd table that user space can grow via `F_DUPFD`.
+pub const MAX_FD: usize = 1024;
+
 /// File descriptor manager
 #[derive(Clone)]
 pub struct FdManager {
@@ -73,16 +77,25 @@ impl FdManager {
         fd as c_int
     }
 
+    /// Validate and normalize the `minfd` argument of `F_DUPFD`.
+    ///
+    /// A negative `minfd` would wrap when cast to `usize`; a value at or above
+    /// `MAX_FD` would grow the fd table without bound. POSIX/Linux report
+    /// `EINVAL` for both cases.
+    fn resolve_minfd(minfd: c_int) -> Result<usize, Error> {
+        if minfd < 0 || (minfd as usize) >= MAX_FD {
+            return Err(code::EINVAL);
+        }
+        Ok(core::cmp::max(minfd as usize, FIRST_FD))
+    }
+
     /// Duplicate file descriptor
     pub fn dup_fd(&mut self, fd: c_int, minfd: c_int, close_on_exec: bool) -> Result<c_int, Error> {
         let Some(file) = self.get_file_ops(fd) else {
             return Err(code::EBADF);
         };
 
-        let mut new_fd = minfd as usize;
-        if new_fd < FIRST_FD {
-            new_fd = FIRST_FD;
-        }
+        let mut new_fd = Self::resolve_minfd(minfd)?;
         // find minfd
         let len = self.fds.len();
         while new_fd < len && self.fds[new_fd].is_some() {
@@ -189,5 +202,29 @@ impl FdManager {
         }
 
         self.next_fd = next_fd;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blueos_test_macro::test;
+
+    #[test]
+    fn test_resolve_minfd_accepts_valid() {
+        assert_eq!(FdManager::resolve_minfd(10), Ok(10));
+        assert_eq!(FdManager::resolve_minfd(0), Ok(FIRST_FD));
+    }
+
+    #[test]
+    fn test_resolve_minfd_rejects_negative() {
+        assert_eq!(FdManager::resolve_minfd(-1), Err(code::EINVAL));
+        assert_eq!(FdManager::resolve_minfd(c_int::MIN), Err(code::EINVAL));
+    }
+
+    #[test]
+    fn test_resolve_minfd_rejects_oversized() {
+        assert_eq!(FdManager::resolve_minfd(MAX_FD as c_int), Err(code::EINVAL));
+        assert_eq!(FdManager::resolve_minfd(c_int::MAX), Err(code::EINVAL));
     }
 }
