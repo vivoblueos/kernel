@@ -22,7 +22,7 @@ use crate::{
 use core::{
     ffi::{CStr, FromBytesUntilNulError},
     marker::PhantomData,
-    mem::{align_of, offset_of, size_of, transmute},
+    mem::{align_of, offset_of, size_of},
 };
 
 /// File type enum
@@ -57,7 +57,19 @@ impl From<InodeFileType> for DirentType {
 
 impl From<u8> for DirentType {
     fn from(value: u8) -> Self {
-        unsafe { transmute(value) }
+        match value {
+            0 => Self::Unknown,
+            1 => Self::Fifo,
+            2 => Self::Chr,
+            4 => Self::Dir,
+            6 => Self::Blk,
+            8 => Self::Reg,
+            10 => Self::Lnk,
+            12 => Self::Sock,
+            14 => Self::Wht,
+            // Any other byte would create an invalid enum value (UB).
+            _ => Self::Unknown,
+        }
     }
 }
 
@@ -116,7 +128,7 @@ impl Dirent {
 
     /// Get the file type
     pub fn type_(&self) -> DirentType {
-        unsafe { transmute(self.d_type) }
+        DirentType::from(self.d_type)
     }
 
     /// Get the length of the dirent
@@ -201,6 +213,37 @@ impl<'a> DirBufferReader<'a> {
 mod tests {
     use super::*;
     use blueos_test_macro::test;
+
+    #[test]
+    fn test_dirent_type_from_u8() {
+        // Every valid on-disk d_type value must round-trip.
+        assert_eq!(DirentType::from(0u8), DirentType::Unknown);
+        assert_eq!(DirentType::from(1u8), DirentType::Fifo);
+        assert_eq!(DirentType::from(2u8), DirentType::Chr);
+        assert_eq!(DirentType::from(4u8), DirentType::Dir);
+        assert_eq!(DirentType::from(6u8), DirentType::Blk);
+        assert_eq!(DirentType::from(8u8), DirentType::Reg);
+        assert_eq!(DirentType::from(10u8), DirentType::Lnk);
+        assert_eq!(DirentType::from(12u8), DirentType::Sock);
+        assert_eq!(DirentType::from(14u8), DirentType::Wht);
+        // Invalid bytes used to construct an invalid enum value (undefined behavior).
+        for value in [3u8, 5, 7, 9, 11, 13, 15, 255] {
+            assert_eq!(DirentType::from(value), DirentType::Unknown);
+        }
+    }
+
+    #[test]
+    fn test_dirent_type_of_invalid_byte() {
+        let dirent = Dirent {
+            d_ino: 0,
+            d_off: 0,
+            d_reclen: 0,
+            d_type: 3,
+            d_namlen: 0,
+            d_name: [],
+        };
+        assert_eq!(dirent.type_(), DirentType::Unknown);
+    }
 
     #[test]
     fn test_dirent() {
