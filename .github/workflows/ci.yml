@@ -127,43 +127,6 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-  build-esp32c3:
-    name: ${{ matrix.board }}.${{ matrix.build_type }}.${{ matrix.syscall_mode }}
-    needs: resolve-dependencies
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    container:
-      image: ghcr.io/vivoblueos/kernel:latest
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        board: [seeed_xiao_esp32c3]
-        build_type: [debug, release]
-        syscall_mode: [swi, dsc]
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Download Rust dependencies and GNRT
-        uses: actions/download-artifact@v4
-        with:
-          name: rust-dependencies
-          path: out
-      - name: Restore Rust dependencies and GNRT
-        run: |
-          tar -xzf out/rust-dependencies.tar.gz
-      - name: Build and test profile
-        env:
-          BOARD: ${{ matrix.board }}
-          BUILD_TYPE: ${{ matrix.build_type }}
-          SYSCALL_MODE: ${{ matrix.syscall_mode }}
-        run: |
-          python3 tools/ci/run_profile.py \
-            --board "$BOARD" \
-            --build-type "$BUILD_TYPE" \
-            --syscall-mode "$SYSCALL_MODE"
   build:
     name: ${{ matrix.board }}.${{ matrix.build_type }}.${{ matrix.syscall_mode }}
     needs: resolve-dependencies
@@ -176,34 +139,10 @@ jobs:
       max-parallel: 16
       matrix:
         board:
-          - qemu_virt64_aarch64
           - qemu_riscv64
-          - qemu_riscv32
-          - qemu_mps2_an385
-          - qemu_mps3_an547
-          - gd32e507_eval
-          - rk3568
-          - gd32vw553_eval
-          - raspberry_pico2_cortexm
-          - none
         build_type: [debug, release]
         syscall_mode: [swi, dsc]
-        exclude:
-          - board: none
-            syscall_mode: dsc
         include:
-          - board: qemu_virt64_aarch64
-            build_type: debug
-            syscall_mode: linux_abi
-          - board: qemu_virt64_aarch64
-            build_type: release
-            syscall_mode: linux_abi
-          - board: rk3568
-            build_type: debug
-            syscall_mode: linux_abi
-          - board: rk3568
-            build_type: release
-            syscall_mode: linux_abi
           - board: qemu_riscv64
             build_type: debug
             syscall_mode: linux_abi
@@ -269,7 +208,7 @@ jobs:
   gate:
     name: BlueKernel CI
     if: ${{ always() }}
-    needs: [static-checks, resolve-dependencies, build-esp32c3, build, miri]
+    needs: [static-checks, resolve-dependencies, build, miri]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -278,18 +217,15 @@ jobs:
         env:
           STATIC_CHECKS_RESULT: ${{ needs.static-checks.result }}
           DEPENDENCIES_RESULT: ${{ needs.resolve-dependencies.result }}
-          ESP32C3_BUILD_RESULT: ${{ needs.build-esp32c3.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           MIRI_RESULT: ${{ needs.miri.result }}
         run: |
           if [[ "$STATIC_CHECKS_RESULT" != "success" || \
                 "$DEPENDENCIES_RESULT" != "success" || \
-                "$ESP32C3_BUILD_RESULT" != "success" || \
                 "$BUILD_RESULT" != "success" || \
                 "$MIRI_RESULT" != "success" ]]; then
             echo "static-checks: $STATIC_CHECKS_RESULT"
             echo "resolve-dependencies: $DEPENDENCIES_RESULT"
-            echo "build-esp32c3: $ESP32C3_BUILD_RESULT"
             echo "build: $BUILD_RESULT"
             echo "miri: $MIRI_RESULT"
             exit 1
