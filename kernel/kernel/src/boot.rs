@@ -108,12 +108,32 @@ extern "C" fn init() {
     {
         use crate::devices::virtio;
         use flat_device_tree::Fdt;
-        // initialize fdt
-        // SAFETY: We trust that the FDT pointer we were given is valid, and this is the only time we
-        // use it.
-        let fdt = unsafe { Fdt::from_ptr(crate::boards::DRAM_BASE as *const u8).unwrap() };
-        // initialize virtio
-        virtio::init_virtio(&fdt);
+        // Locate the device tree. Per the RISC-V boot protocol the DTB address
+        // is passed in `a1`; it may be repositioned based on RAM size and must
+        // not be hardcoded. Use the address captured from `a1` on all RV64
+        // platforms, so every RV64 board benefits -- not just QEMU. Other
+        // architectures (e.g. AArch64) keep the fixed `DRAM_BASE` convention.
+        #[cfg(target_arch = "riscv64")]
+        let fdt_addr = crate::arch::riscv::boot_dtb_addr();
+        #[cfg(not(target_arch = "riscv64"))]
+        let fdt_addr = crate::boards::DRAM_BASE as *const u8;
+        // SAFETY: The FDT pointer came from the bootloader/firmware and is
+        // valid for the kernel's lifetime; this is the only place we use it.
+        // Some RV64 test images (e.g. loader_unittest) use an entry path that
+        // does not go through `bootstrap`, so a1 is not captured there;
+        // tolerate a missing/invalid FDT by skipping virtio instead of
+        // panicking. Other architectures keep the original strict behavior.
+        #[cfg(target_arch = "riscv64")]
+        if let Ok(fdt) = unsafe { Fdt::from_ptr(fdt_addr) } {
+            virtio::init_virtio(&fdt);
+        } else {
+            log::warn!("No valid FDT from a1; skipping virtio init");
+        }
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            let fdt = unsafe { Fdt::from_ptr(fdt_addr).unwrap() };
+            virtio::init_virtio(&fdt);
+        }
     }
     #[cfg(spi_core)]
     crate::boards::init_spi_bus();

@@ -526,7 +526,36 @@ impl Context {
     }
 }
 
+/// Device-tree blob address passed in `a1` by the RISC-V boot protocol.
+///
+/// RV64-only: `boot.rs` needs the FDT pointer whenever virtio is enabled, on
+/// any RV64 board. Per the RISC-V boot protocol the DTB may be repositioned
+/// (e.g. based on RAM size), so its address cannot be hardcoded; capturing it
+/// from `a1` benefits all RV64 platforms, not just QEMU. RV32 does not enable
+/// virtio, so this whole facility is gated out there and `bootstrap` stays
+/// byte-for-byte unchanged on RV32.
+#[cfg(target_arch = "riscv64")]
+static mut BOOT_DTB_ADDR: usize = 0;
+
+/// Return the boot-time device-tree blob address captured from `a1`.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn boot_dtb_addr() -> *const u8 {
+    unsafe { BOOT_DTB_ADDR as *const u8 }
+}
+
 pub(crate) extern "C" fn bootstrap() {
+    // RV64 only: capture the DTB pointer in a1 before the asm below can
+    // reassign it. `arch_bootstrap!` reaches here touching only gp/sp/t0/t1.
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!(
+            "la {t}, {slot}",
+            "sd a1, 0({t})",
+            t = out(reg) _,
+            slot = sym BOOT_DTB_ADDR,
+            options(nostack),
+        );
+    }
     #[cfg(has_mie)]
     unsafe {
         core::arch::asm!(

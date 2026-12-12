@@ -26,7 +26,9 @@ qemu_extra_args = [
 qemu_net_args = []
 qemu_block_args = []
 board_deps = [
+  "//external/rust:flat_device_tree",
   "//external/rust:semihosting",
   "//external/rust:smoltcp",
   "//external/rust:unwinding",
+  "//external/rust:virtio-drivers",
 ]
