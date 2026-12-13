@@ -123,7 +123,8 @@ if (_loader_backend_enabled) {
 # returns a `u32` to the loader integration test. Defined before both
 # `kernel_unittest` and `blueos` so each
 # can graft the ELF path into its rustenv under the same gate.
-_exec_app_embed_enabled = board == "qemu_virt64_aarch64" || board == "qemu_riscv64"
+_exec_app_embed_enabled =
+    board == "qemu_virt64_aarch64" || board == "qemu_riscv64"
 if (_exec_app_embed_enabled) {
   _exec_app_label = "//kernel/loader/tests/inputs/exec_app:boot_exec_app"
   _exec_app_path =
