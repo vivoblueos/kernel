@@ -72,41 +72,13 @@ pub extern "C" fn local_irq_enabled() -> bool {
     x & MSTATUS_MIE != 0
 }
 
-// Per-hart system stack size; arch_bootstrap! multiplies it by mhartid.
-// BlueOS rustc 1.96.0-dev (894b8c318 2026-10-14) still rejects this mul in
-// the full kernel's module-level assembly without .option arch, +zmmul.
-// Keep the scoped assembler option and the M-extension check below.
+// Per-hart system stack size. The bootstrap asm that consumes this lives in
+// `kernel/kernel/src/arch/riscv/mod.rs` (`arch_bootstrap!`), the single source
+// of truth used by `boot.rs`. This crate used to carry a duplicate macro, but
+// two independently-evolving copies of the same boot sequence are a hazard;
+// the duplicate was removed. Keep this constant as the arch crate's own copy
+// for any future migration of the boot path into this crate.
 pub const BOOT_STACK_SIZE: usize = 0x1000;
-
-// arch_bootstrap! emits a real mul, so a target
-// without the M extension must fail the build instead of trapping at boot.
-#[cfg(not(target_feature = "m"))]
-compile_error!("arch_bootstrap! uses mul; this target lacks the M extension");
-
-#[macro_export]
-macro_rules! arch_bootstrap {
-    ($stack_start:path, $stack_end:path, $cont: path) => {
-        core::arch::naked_asm!(
-            "csrci mstatus, 0x8",
-            "la gp, __global_pointer$",
-            "la sp, {stack_end}",
-            "csrr t0, mhartid",
-            ".option push",
-            ".option arch, +zmmul",
-            "li t1, {stack_size}",
-            "mul t0, t0, t1",
-            ".option pop",
-            "sub sp, sp, t0",
-            "call {bootstrap}",
-            "la t0, {cont}",
-            "jalr x0, t0, 0",
-            stack_size = const $crate::riscv::BOOT_STACK_SIZE,
-            stack_end = sym $stack_end,
-            bootstrap = sym $crate::riscv::bootstrap,
-            cont = sym $cont,
-        );
-    }
-}
 
 #[cfg(target_pointer_width = "64")]
 #[macro_export]
