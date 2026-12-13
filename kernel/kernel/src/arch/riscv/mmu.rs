@@ -160,13 +160,7 @@ impl Pte {
     /// the hardware or software updates them on access.
     #[inline]
     pub const fn leaf(phys: usize, perms: Perms) -> Self {
-        Self(
-            Self::ppn_field(phys)
-                | perms.to_pte()
-                | PTE_V
-                | PTE_A
-                | PTE_D,
-        )
+        Self(Self::ppn_field(phys) | perms.to_pte() | PTE_V | PTE_A | PTE_D)
     }
 
     #[inline]
@@ -421,7 +415,10 @@ pub unsafe fn map_range(
         return Err(MapError::InvalidRange);
     }
     let pages = size.div_ceil(PAGE_SIZE);
-    if va.checked_add(pages * PAGE_SIZE).is_none_or(|end| end > VA_LIMIT) {
+    if va
+        .checked_add(pages * PAGE_SIZE)
+        .is_none_or(|end| end > VA_LIMIT)
+    {
         return Err(MapError::InvalidRange);
     }
 
@@ -894,7 +891,10 @@ mod tests {
 
         let next = Pte::next_table(TARGET_BASE + 0x1000);
         assert!(next.is_valid());
-        assert!(!next.is_leaf(), "a next-level pointer must not look like a leaf");
+        assert!(
+            !next.is_leaf(),
+            "a next-level pointer must not look like a leaf"
+        );
         assert_eq!(next.phys(), TARGET_BASE + 0x1000);
     }
 
@@ -986,7 +986,13 @@ mod tests {
             );
             // Leaving the 39-bit space is caught rather than silently wrapped.
             assert_eq!(
-                map_range(root, VA_LIMIT - PAGE_SIZE, TARGET_BASE, 2 * PAGE_SIZE, Perms::RW_USER),
+                map_range(
+                    root,
+                    VA_LIMIT - PAGE_SIZE,
+                    TARGET_BASE,
+                    2 * PAGE_SIZE,
+                    Perms::RW_USER
+                ),
                 Err(MapError::InvalidRange)
             );
         }
@@ -1017,13 +1023,22 @@ mod tests {
         // Without the U bit the process could not fetch a single instruction
         // once `enter_user` drops to U-mode.
         let (_, image) = unsafe { translate(root, VA_BASE) }.unwrap();
-        assert!(image.contains(Perms::USER), "user image must be U-accessible");
+        assert!(
+            image.contains(Perms::USER),
+            "user image must be U-accessible"
+        );
         assert!(image.contains(Perms::EXEC));
 
         let (_, stack) = unsafe { translate(root, stack_va) }.unwrap();
         assert_eq!(stack, Perms::RW_USER);
-        assert!(!stack.contains(Perms::EXEC), "a stack must never be executable");
-        assert!(!stack.contains(Perms::USER) == false, "stack must be U-accessible");
+        assert!(
+            !stack.contains(Perms::EXEC),
+            "a stack must never be executable"
+        );
+        assert!(
+            !stack.contains(Perms::USER) == false,
+            "stack must be U-accessible"
+        );
     }
 
     #[test]
@@ -1035,7 +1050,14 @@ mod tests {
         let va_far = VA_BASE + 2 * 1024 * 1024;
         unsafe {
             map_range(root, VA_BASE, TARGET_BASE, PAGE_SIZE, Perms::RO_USER).unwrap();
-            map_range(root, va_far, TARGET_BASE + 0x10_0000, PAGE_SIZE, Perms::RX_USER).unwrap();
+            map_range(
+                root,
+                va_far,
+                TARGET_BASE + 0x10_0000,
+                PAGE_SIZE,
+                Perms::RX_USER,
+            )
+            .unwrap();
         }
         let (pa_near, near_perms) = unsafe { translate(root, VA_BASE) }.unwrap();
         let (pa_far, far_perms) = unsafe { translate(root, va_far) }.unwrap();

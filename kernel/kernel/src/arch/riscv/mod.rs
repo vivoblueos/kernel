@@ -548,8 +548,7 @@ impl Context {
 /// memory model on an SMP (`-smp 32`) machine. Relaxed ordering is enough —
 /// publication happens-before `init()` runs, and the value is written once.
 #[cfg(target_arch = "riscv64")]
-static BOOT_DTB_ADDR: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+static BOOT_DTB_ADDR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Return the boot-time device-tree blob address captured from `a1`.
 #[cfg(target_arch = "riscv64")]
