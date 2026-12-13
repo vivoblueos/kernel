@@ -97,6 +97,7 @@ class Checker(object):
         self.script = os.path.abspath(script)
         self.timeout = 1 << 30
         self.total_timeout = 1 << 30
+        self.timed_out = False
         self.rules = []
         self.succ_lines = []
         self.fail_lines = []
@@ -226,6 +227,7 @@ class Checker(object):
                         break
         except asyncio.TimeoutError:
             LOGGER.error('Check Timeout')
+            self.timed_out = True
             succ = False
         try:
             process.kill()
@@ -299,11 +301,21 @@ class DirectiveParser(object):
 
 
 def run_and_check(config):
-    checker = Checker(config.s, config.t)
-    directive_parser = DirectiveParser(checker)
-    if not directive_parser.parse(config.check_file):
-        return -1
-    return checker.run_and_check()
+    # A checker *timeout* says the guest produced no verdict, not that it
+    # produced a wrong one: on a shared CI host the emulator can be starved of
+    # host CPU for the whole budget. Give such a run one more chance. Panics,
+    # assertion failures and count mismatches are verdicts and never retried.
+    for attempt in range(2):
+        checker = Checker(config.s, config.t)
+        directive_parser = DirectiveParser(checker)
+        if not directive_parser.parse(config.check_file):
+            return -1
+        status = checker.run_and_check()
+        if status == 0 or not checker.timed_out:
+            return status
+        LOGGER.warning('Retrying the check after a timeout (attempt %d)',
+                       attempt + 1)
+    return -1
 
 
 def main():
