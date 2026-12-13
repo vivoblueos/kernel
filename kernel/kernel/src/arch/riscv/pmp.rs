@@ -87,8 +87,12 @@ pub(crate) unsafe fn open_user_window() {
     let cfg: usize;
     core::arch::asm!(
         "csrr {cfg}, pmpcfg0",
-        "csrw pmpaddr0, {addr}",
+        // Disable entry 0 *before* the address changes: with a bootloader that
+        // already left it enabled, writing `pmpaddr0` first would expose one
+        // instruction's worth of "new address, still enabled" to the hart.
         "andi {cfg}, {cfg}, -256",
+        "csrw pmpcfg0, {cfg}",
+        "csrw pmpaddr0, {addr}",
         "or {cfg}, {cfg}, {entry}",
         "csrw pmpcfg0, {cfg}",
         "fence",
