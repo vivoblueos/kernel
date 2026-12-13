@@ -74,6 +74,12 @@ class Profile:
         ]
         if self.board != "none":
             args.append(f'syscall_mode="{self.syscall_mode}"')
+        if self.board == "qemu_riscv64":
+            # Every vCPU of the `virt` machine is a TCG thread. The default 32
+            # vCPUs oversubscribe a 4-vCPU CI runner and the SMP boot path ends
+            # up timing out before the guest prints its first line; four vCPUs
+            # still exercise multicore boot.
+            args.append("qemu_vcpus=4")
         return " ".join(args)
 
 

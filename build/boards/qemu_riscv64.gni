@@ -28,6 +28,14 @@ loader_test_relocation = {
   permissions = "rwx"
 }
 
+declare_args() {
+  # Number of vCPUs of the QEMU `virt` machine. Each one is a TCG thread, so the
+  # value must fit the host that runs the emulator as well as the kernel's
+  # `CONFIG_NUM_CORES`. CI lowers it because 32 TCG vCPUs oversubscribe a
+  # 4-vCPU runner and the SMP boot path then hangs before printing anything.
+  qemu_vcpus = 32
+}
+
 qemu_exe = "qemu-system-riscv64"
 qemu_machine = "virt"
 
@@ -35,7 +43,7 @@ qemu_extra_args = [
   "-bios",
   "none",
   "-smp",
-  "32",
+  "${qemu_vcpus}",
 ]
 qemu_net_args = []
 qemu_block_args = []
