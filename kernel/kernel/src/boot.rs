@@ -410,7 +410,10 @@ pub(crate) fn init_frames(regions: &[crate::mm::memory_bank::MemoryRegion]) {
     }
 }
 
-#[cfg(not(paging))]
+// RV64 under paging still initializes the buddy-backed heap here: the M-mode
+// kernel is never translated, so there is no page_heap to publish. The board's
+// staged init calls this directly instead of the generic boot path.
+#[cfg(any(not(paging), target_arch = "riscv64"))]
 #[inline(never)]
 pub(crate) fn init_heap() {
     if INIT_HEAP_DONE.load(Ordering::Acquire) {

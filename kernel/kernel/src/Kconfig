@@ -30,8 +30,18 @@ config ENABLE_PROCESS
       its own file descriptor table. Disable to run applications as threads
       with one shared file descriptor table.
 
+# Page-table-based virtual memory. Architectures that can translate user
+# addresses select this (AArch64 boards and QEMU RISC-V64); the shared paging
+# layer then compiles in and the allocator/memory layout switches accordingly.
+config PAGING
+    bool
+    help
+      Enable the shared page-table layer. Selected by the board, never by the
+      user: enabling it on a board whose arch layer has no page format breaks
+      the build.
+
 config USER_MODE
-    def_bool ENABLE_PROCESS && AARCH64 && PAGING
+    def_bool ENABLE_PROCESS && PAGING && (AARCH64 || RISCV64)
 
 config ENABLE_SYSCALL
     default y

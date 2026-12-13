@@ -697,6 +697,17 @@ pub fn flush_tlb() {
     }
 }
 
+/// Publish page-table writes to every hart, as the cross-arch kernel-space
+/// layer expects.
+///
+/// The M-mode kernel is never translated, so there is no kernel translation to
+/// invalidate; the user-space TLB is what can hold a stale entry and one
+/// `sfence.vma` is the whole protocol on this port.
+#[inline]
+pub fn sync_kernel_mappings() {
+    flush_tlb();
+}
+
 /// Free a whole address space: every page-table frame under `root_phys`.
 ///
 /// Target frames mapped by [`map_range`] are untouched — free those with

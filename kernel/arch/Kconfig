@@ -63,6 +63,12 @@ config RISCV
     bool "RISC-V"
     default n
 
+# RV32 boards have no usable MMU or user-mode path, so features that need a
+# 64-bit address space must key off this narrower symbol rather than RISCV.
+config RISCV64
+    bool "RISC-V 64-bit"
+    default n
+
 if RISCV
     rsource "riscv/Kconfig"
 endif

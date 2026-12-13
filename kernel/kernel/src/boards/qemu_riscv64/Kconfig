@@ -23,6 +23,8 @@ config SOC_QEMU_VIRT_RISCV64
     bool "Qemu Virt Riscv64"
     default y
     select RISCV
+    select RISCV64
+    select PAGING
     select HAS_MIE
     select HAS_MTIME
     select HAS_PLIC

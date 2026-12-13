@@ -19,6 +19,11 @@ pub(crate) mod irq;
 // therefore also includable in host unit tests.
 #[cfg(target_arch = "riscv64")]
 pub(crate) mod mmu;
+// Sv39 descriptor encoding for the generic `PageMapper`. Only RV64 has a usable
+// MMU and only when the shared paging layer is compiled in, so both gates are
+// required; RV32 keeps its existing module set byte-for-byte.
+#[cfg(all(paging, target_arch = "riscv64"))]
+pub(crate) mod page;
 // PMP opens the low 4 GiB to U-mode. The function body is itself gated on
 // target_pointer_width = 64, so this declaration is safe on every board.
 mod pmp;

@@ -649,11 +649,15 @@ define_syscall_handler!(application_finish_exit() -> c_long {
 fn fork_impl() -> core::ffi::c_long {
     use core::ffi::c_long;
 
-    #[cfg(not(all(paging, enable_vfs)))]
+    // The child context is copied field-by-field through the aarch64 frame
+    // layout (`x0`/`elr`/`sp_el0`). RV64 needs its own translation of that
+    // copy before fork can be enabled there; ENOSYS is the honest answer until
+    // then.
+    #[cfg(not(all(paging, enable_vfs, target_arch = "aarch64")))]
     {
         -(libc::ENOSYS as c_long)
     }
-    #[cfg(all(paging, enable_vfs))]
+    #[cfg(all(paging, enable_vfs, target_arch = "aarch64"))]
     {
         use crate::{arch::Context as ArchContext, process::ProcessManager};
 
@@ -712,11 +716,14 @@ fn execve_impl(
 ) -> core::ffi::c_long {
     use core::ffi::{c_char, c_long, CStr};
 
-    #[cfg(not(all(paging, enable_vfs)))]
+    // Only the aarch64 path has a native code-cache backend today. RV64 has
+    // paging and user mode but no `execve` image loader yet; returning ENOSYS
+    // keeps the call well-defined until the native backend lands.
+    #[cfg(not(all(paging, enable_vfs, target_arch = "aarch64")))]
     {
         -(libc::ENOSYS as c_long)
     }
-    #[cfg(all(paging, enable_vfs))]
+    #[cfg(all(paging, enable_vfs, target_arch = "aarch64"))]
     {
         use crate::{
             arch::{self, Aarch64CodeCache},

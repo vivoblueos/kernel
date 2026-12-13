@@ -2,23 +2,26 @@
 
 choice
     prompt "Memory allocation algorithm"
-    default ALLOCATOR_PAGE_HEAP if PAGING
+    default ALLOCATOR_PAGE_HEAP if PAGING && !RISCV64
     default ALLOCATOR_TLSF
     config ALLOCATOR_PAGE_HEAP
         bool "Page-backed dynamic kernel heap"
-        depends on PAGING
+        # RV64 keeps its buddy-backed heap under paging: the M-mode kernel is
+        # never translated, so page_heap's kernel address space has nothing to
+        # serve there, and the Sv39 tables take frames straight from buddy.
+        depends on PAGING && !RISCV64
     config ALLOCATOR_TLSF
         bool "TLSF algorithm"
-        depends on !PAGING
+        depends on !PAGING || RISCV64
     config ALLOCATOR_SLAB
         bool "SLAB algorithm (static)"
-        depends on !PAGING
+        depends on !PAGING || RISCV64
     config ALLOCATOR_SLAB_DYNAMIC
         bool "SLAB algorithm (dynamic, with page pool)"
-        depends on !PAGING
+        depends on !PAGING || RISCV64
     config ALLOCATOR_LLFF
         bool "LLFF algorithm"
-        depends on !PAGING
+        depends on !PAGING || RISCV64
 endchoice
 
 config ALLOCATOR
@@ -44,7 +47,9 @@ config SLAB_DYNAMIC_MAX_TOTAL_PAGES
 
 config ALLOCATOR_BUDDY
     bool "Enable buddy allocator as physical page manager"
-    depends on !PAGING
+    # RV64 under paging keeps buddy as the physical page source; Sv39 page-table
+    # frames are allocated from the same pool through allocator/frame.rs.
+    depends on !PAGING || RISCV64
     default n
     help
         Enable the buddy allocator to manage all physical memory pages.

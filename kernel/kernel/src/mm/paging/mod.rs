@@ -15,14 +15,16 @@
 pub mod first_fit;
 pub mod mapper;
 
+#[cfg(target_arch = "aarch64")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::mm::{
-    memory_bank::MemoryBank, CachePolicy, MemAttribute, MemFlags, MemType, PhysicalAddress,
-};
+#[cfg(target_arch = "aarch64")]
+use crate::mm::{memory_bank::MemoryBank, CachePolicy, MemFlags, MemType};
+use crate::mm::{MemAttribute, PhysicalAddress};
 
 // Used before BSS initialization; retain publication when CPU0 clears BSS so
 // secondary CPUs can still enter through the shared bootstrap table.
+#[cfg(target_arch = "aarch64")]
 #[cfg_attr(compatible_old_toolchain, link_section = ".data")]
 #[cfg_attr(not(compatible_old_toolchain), unsafe(link_section = ".data"))]
 static PAGETABLE_INIT_DONE: AtomicBool = AtomicBool::new(false);
@@ -32,6 +34,11 @@ static PAGETABLE_INIT_DONE: AtomicBool = AtomicBool::new(false);
 pub struct PageEntry(usize);
 
 // Safety: Only be used before the MMU is enabled.
+///
+/// AArch64-only: the body loads `BOOT_PAGE_TABLE` with an AArch64 `ldr`
+/// literal and relies on the arm64 linker script. The generic mapper below is
+/// arch-neutral; this bootstrap helper is not.
+#[cfg(target_arch = "aarch64")]
 pub unsafe extern "C" fn init_boot_pgtable<P: PageFormat>() -> usize {
     let cpu_id = crate::arch::current_cpu_id();
 

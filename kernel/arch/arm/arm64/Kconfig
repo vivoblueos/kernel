@@ -7,9 +7,6 @@ config KERNEL_PHYS_BASE
 config NUM_IRQS
     int
 
-config PAGING
-    bool
-
 choice
     prompt "AArch64 virtual address size"
     default AARCH64_VA_BITS_39

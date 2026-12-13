@@ -14,10 +14,10 @@
 
 extern crate alloc;
 
-#[cfg(all(paging, allocator_buddy))]
+#[cfg(all(paging, allocator_buddy, not(target_arch = "riscv64")))]
 compile_error!("paging and the independent buddy physical allocator cannot manage the same RAM");
 
-#[cfg(all(paging, not(allocator = "page_heap")))]
+#[cfg(all(paging, not(allocator = "page_heap"), not(target_arch = "riscv64")))]
 compile_error!("paging requires the page_heap allocator");
 #[cfg(all(not(paging), allocator = "page_heap"))]
 compile_error!("the page_heap allocator requires paging");
@@ -191,7 +191,7 @@ impl KernelAllocator {
 /// The physical memory range is currently hard-coded per board via
 /// `PHYS_DRAM_BASE` and `PHYS_DRAM_SIZE`. This should be replaced with
 /// FDT/DTB dynamic detection in a future update.
-#[cfg(not(paging))]
+#[cfg(any(not(paging), target_arch = "riscv64"))]
 pub fn init_heap(start: *mut u8, end: *mut u8) {
     let start_addr = start as usize;
     let size = (end as usize)
@@ -226,7 +226,7 @@ pub fn init_heap(start: *mut u8, end: *mut u8) {
 }
 
 /// Initialize the demand-backed heap after the permanent kernel table is published.
-#[cfg(paging)]
+#[cfg(allocator = "page_heap")]
 pub(crate) fn init_paged_heap() -> Result<(), HeapError> {
     use crate::mm::kernel_space::{HEAP_END, HEAP_START};
     use allocator_crate::page_heap::{PageWindow, PAGE_SIZE};
@@ -236,7 +236,7 @@ pub(crate) fn init_paged_heap() -> Result<(), HeapError> {
     unsafe { HEAP.init(window) }
 }
 
-#[cfg(paging)]
+#[cfg(allocator = "page_heap")]
 pub fn heap_stats() -> HeapStats {
     HEAP.heap_stats()
 }
@@ -250,11 +250,11 @@ pub fn memory_info() -> MemoryInfo {
 // TODO: Make malloc a blocking API, i.e., if the heap lock is
 // acquired by another thread, current thread should be suspended.
 pub fn malloc(size: usize) -> *mut u8 {
-    #[cfg(paging)]
+    #[cfg(allocator = "page_heap")]
     {
         HEAP.malloc(size)
     }
-    #[cfg(not(paging))]
+    #[cfg(not(allocator = "page_heap"))]
     {
         if core::intrinsics::unlikely(size == 0) {
             return ptr::null_mut();
@@ -272,11 +272,11 @@ pub fn malloc(size: usize) -> *mut u8 {
 ///
 /// * `ptr` - A pointer pointing to the memory location to be freed.
 pub fn free(ptr: *mut u8) {
-    #[cfg(paging)]
+    #[cfg(allocator = "page_heap")]
     {
         unsafe { HEAP.free(ptr) }
     }
-    #[cfg(not(paging))]
+    #[cfg(not(allocator = "page_heap"))]
     {
         if core::intrinsics::unlikely(ptr.is_null()) {
             return;
@@ -292,11 +292,11 @@ pub fn free(ptr: *mut u8) {
 /// * `ptr` - A pointer pointing to the memory location to be reallocated.
 /// * `newsize` - The new size for the reallocated memory.
 pub fn realloc(ptr: *mut u8, newsize: usize) -> *mut u8 {
-    #[cfg(paging)]
+    #[cfg(allocator = "page_heap")]
     {
         unsafe { HEAP.c_realloc(ptr, newsize) }
     }
-    #[cfg(not(paging))]
+    #[cfg(not(allocator = "page_heap"))]
     {
         if newsize == 0 {
             free(ptr);
@@ -350,11 +350,11 @@ pub fn realloc_align(ptr: *mut u8, size: usize, align: usize) -> *mut u8 {
 /// * `count` - Number of elements to allocate space for.
 /// * `size` - Size of each element.
 pub fn calloc(count: usize, size: usize) -> *mut u8 {
-    #[cfg(paging)]
+    #[cfg(allocator = "page_heap")]
     {
         HEAP.calloc(count, size)
     }
-    #[cfg(not(paging))]
+    #[cfg(not(allocator = "page_heap"))]
     {
         // `count * size` may overflow `usize` (e.g. 1024 * 800000000 on 32-bit
         // targets). A wrapping product yields a bogus smaller size, silently
@@ -384,11 +384,11 @@ pub fn calloc(count: usize, size: usize) -> *mut u8 {
 /// * `size` - Minimum size of the memory region to allocate.
 /// * `align` - Alignment requirement for the returned memory.
 pub fn malloc_align(size: usize, align: usize) -> *mut u8 {
-    #[cfg(paging)]
+    #[cfg(allocator = "page_heap")]
     {
         HEAP.malloc_align(size, align)
     }
-    #[cfg(not(paging))]
+    #[cfg(not(allocator = "page_heap"))]
     {
         if core::intrinsics::unlikely(size == 0) {
             return ptr::null_mut();
@@ -406,11 +406,11 @@ pub fn malloc_align(size: usize, align: usize) -> *mut u8 {
 ///
 /// * `ptr` - Pointer to the memory region to deallocate.
 pub fn free_align(ptr: *mut u8, align: usize) {
-    #[cfg(paging)]
+    #[cfg(allocator = "page_heap")]
     {
         unsafe { HEAP.free_align(ptr, align) }
     }
-    #[cfg(not(paging))]
+    #[cfg(not(allocator = "page_heap"))]
     {
         if ptr.is_null() {
             return;
@@ -423,11 +423,11 @@ pub fn free_align(ptr: *mut u8, align: usize) {
 }
 
 pub(crate) fn get_max_free_block_size() -> usize {
-    #[cfg(paging)]
+    #[cfg(allocator = "page_heap")]
     {
         HEAP.get_max_free_block_size()
     }
-    #[cfg(not(paging))]
+    #[cfg(not(allocator = "page_heap"))]
     {
         unsafe { HEAP.get_max_free_block_size() }
     }
@@ -470,7 +470,7 @@ mod tests {
     use alloc::{alloc::Layout, boxed::Box, vec, vec::Vec};
     use blueos_test_macro::test;
 
-    #[cfg(paging)]
+    #[cfg(allocator = "page_heap")]
     #[test]
     fn paged_public_allocation_validates_inputs_and_zeroes_payload() {
         assert!(malloc(usize::MAX).is_null());
@@ -499,7 +499,7 @@ mod tests {
         free_align(aligned, 8192);
     }
 
-    #[cfg(paging)]
+    #[cfg(allocator = "page_heap")]
     #[test]
     fn paged_public_statistics_keep_physical_and_object_units_separate() {
         let info = memory_info();
@@ -515,7 +515,7 @@ mod tests {
         assert!(get_max_free_block_size() > 0);
     }
 
-    #[cfg(not(paging))]
+    #[cfg(not(allocator = "page_heap"))]
     #[test]
     fn max_free_block_comprehensive() {
         const SIZE: usize = 64 * 1024;
