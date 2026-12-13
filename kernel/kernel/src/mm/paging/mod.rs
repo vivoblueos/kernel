@@ -123,6 +123,14 @@ pub trait PageFormat {
     const LEVELS: u8;
     const VIRT_ADDR_BITS: u8;
     const PHYS_ADDR_BITS: u8;
+    /// Width of the address window user mappings are allowed to occupy.
+    ///
+    /// `VIRT_ADDR_BITS` is the width of the *encoded* address, which is not the
+    /// same thing: Sv39 names 39-bit addresses but bit 38 selects the half, so
+    /// the low window is `[0, 1 << 38)`. AArch64 splits at the same place, and
+    /// its `1 << VIRT_ADDR_BITS` upper bound is what `user_end` has always
+    /// published, so the default keeps that behaviour.
+    const VA_WINDOW_BITS: u8 = Self::VIRT_ADDR_BITS;
 
     fn get_translate(base: usize, att: MemAttribute, is_block: bool) -> usize;
     fn get_index(base: usize, level: u8) -> usize;
@@ -143,6 +151,14 @@ pub trait PageFormat {
     /// the descriptor type and RISC-V with "any permission bit set"; a walker
     /// that needs to tell "next table" from "data page" must ask here.
     fn is_leaf(entry: usize) -> bool;
+    /// Whether `addr` is an address this format can be asked to map.
+    ///
+    /// The default accepts the low half `[0, 1 << VA_WINDOW_BITS)` and the
+    /// canonical high half, which is what a split AArch64 layout needs.
+    fn valid_va(addr: usize) -> bool {
+        let mask = (1usize << Self::VA_WINDOW_BITS) - 1;
+        addr <= mask || addr >= !mask
+    }
 }
 
 #[derive(Debug)]

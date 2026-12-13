@@ -341,7 +341,10 @@ impl AddressSpace {
     pub fn user_end(&self) -> usize {
         #[cfg(paging)]
         {
-            1usize << PageEntry::VIRT_ADDR_BITS
+            // The window the format can actually map, not the width of the
+            // encoded address: on Sv39 those differ by one bit, and a bound one
+            // bit too high hands out VAs the hardware never resolves.
+            1usize << <PageEntry as PageFormat>::VA_WINDOW_BITS
         }
         #[cfg(not(paging))]
         {
@@ -669,7 +672,10 @@ mod tests {
         assert_eq!(aspace.count(), 0);
         assert_eq!(aspace.mmap_min(), MMAP_MIN_DEFAULT);
         #[cfg(paging)]
-        assert_eq!(aspace.user_end(), 1usize << PageEntry::VIRT_ADDR_BITS);
+        assert_eq!(
+            aspace.user_end(),
+            1usize << <PageEntry as PageFormat>::VA_WINDOW_BITS
+        );
         #[cfg(not(paging))]
         assert_eq!(aspace.user_end(), usize::MAX);
         assert!(aspace.find_containing(0).is_none());

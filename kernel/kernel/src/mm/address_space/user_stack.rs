@@ -45,7 +45,9 @@ impl UserStackLayout {
         if size == 0
             || !size.is_multiple_of(page)
             || !top.is_multiple_of(page)
-            || top > (1usize << PageEntry::VIRT_ADDR_BITS)
+            // `top` is exclusive, so it may sit on the window's upper bound;
+            // anything past it is a VA this format cannot map.
+            || top > (1usize << <PageEntry as PageFormat>::VA_WINDOW_BITS)
         {
             return Err(error::code::EINVAL);
         }

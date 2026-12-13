@@ -37,6 +37,15 @@ const LEVELS: u8 = 3;
 const VIRT_ADDR_BITS: u8 = 39;
 /// Sv39 PPNs are 44 bits, so physical addresses are `12 + 44 = 56` bits wide.
 const PHYS_ADDR_BITS: u8 = 56;
+/// The low window of the 39-bit space: `[0, 1 << 38)`.
+///
+/// Bit 38 selects the half here, so `1 << VIRT_ADDR_BITS` is not a usable upper
+/// bound. Only addresses below `1 << 38` are canonical with bits [63:39] clear;
+/// `[1 << 38, 1 << 39)` has bit 38 set and zeros above it, which is a
+/// non-canonical encoding — the hardware faults on it, while the index bits
+/// [38:12] are identical to a low address, so a walker that accepted it would
+/// alias the low window.
+const VA_WINDOW_BITS: u8 = 38;
 
 const PTE_V: usize = 1 << 0;
 const PTE_R: usize = 1 << 1;
@@ -70,6 +79,7 @@ impl PageFormat for PageEntry {
     const LEVELS: u8 = LEVELS;
     const VIRT_ADDR_BITS: u8 = VIRT_ADDR_BITS;
     const PHYS_ADDR_BITS: u8 = PHYS_ADDR_BITS;
+    const VA_WINDOW_BITS: u8 = VA_WINDOW_BITS;
 
     /// A non-leaf entry: `V = 1` with `R = W = X = 0` points at the next table.
     fn table_descriptor(base: usize) -> usize {
@@ -149,6 +159,12 @@ impl PageFormat for PageEntry {
         // (PBMT is an extension, and the kernel never translates its own
         // accesses). `att.memory_type` only decides the executable check above.
         ppn_field(base) | entry
+    }
+
+    /// Sv39 U-mode lives in the low half only; the high half needs bits [63:39]
+    /// all ones *and* bit 38 set, which this port never maps.
+    fn valid_va(addr: usize) -> bool {
+        addr < (1usize << VA_WINDOW_BITS)
     }
 
     fn get_index(base: usize, level: u8) -> usize {
@@ -245,5 +261,18 @@ mod tests {
     fn invalid_entry_decodes_to_none() {
         assert!(!PageEntry::is_valid(0));
         assert_eq!(PageEntry::table_address(0), None);
+    }
+
+    #[test]
+    fn only_the_low_window_is_mappable() {
+        assert!(PageEntry::valid_va(0));
+        assert!(PageEntry::valid_va(PAGE_SIZE));
+        assert!(PageEntry::valid_va((1usize << VA_WINDOW_BITS) - PAGE_SIZE));
+        // Inside the encoded 39-bit space, outside the window: bit 38 set with
+        // bits [63:39] clear is non-canonical for the hardware.
+        assert!(!PageEntry::valid_va(1usize << VA_WINDOW_BITS));
+        assert!(!PageEntry::valid_va(1usize << VIRT_ADDR_BITS));
+        // The high half needs a sign extension this port never maps.
+        assert!(!PageEntry::valid_va(0xffff_ff80_0000_1000));
     }
 }

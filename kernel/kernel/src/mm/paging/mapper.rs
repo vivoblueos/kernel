@@ -98,8 +98,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
     }
 
     fn valid_va(addr: usize) -> bool {
-        let mask = (1usize << P::VIRT_ADDR_BITS) - 1;
-        addr <= mask || addr >= !mask
+        P::valid_va(addr)
     }
 
     /// The next-level table `entry` points at, or `None` when the descent must
@@ -192,7 +191,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             .ok_or("virtual mapping range overflow")?;
         if !Self::valid_va(virt.into_raw())
             || !Self::valid_va(end - 1)
-            || (virt.into_raw() >> P::VIRT_ADDR_BITS) != ((end - 1) >> P::VIRT_ADDR_BITS)
+            || (virt.into_raw() >> P::VA_WINDOW_BITS) != ((end - 1) >> P::VA_WINDOW_BITS)
         {
             return Err("mapping range exceeds address space");
         }
@@ -258,7 +257,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         // before entering a path that can release any existing table entries.
         if !Self::valid_va(start)
             || !Self::valid_va(end - 1)
-            || (start >> P::VIRT_ADDR_BITS) != ((end - 1) >> P::VIRT_ADDR_BITS)
+            || (start >> P::VA_WINDOW_BITS) != ((end - 1) >> P::VA_WINDOW_BITS)
         {
             return Err("mapping range exceeds address space");
         }
@@ -326,7 +325,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         }
         if !Self::valid_va(start)
             || !Self::valid_va(end - 1)
-            || (start >> P::VIRT_ADDR_BITS) != ((end - 1) >> P::VIRT_ADDR_BITS)
+            || (start >> P::VA_WINDOW_BITS) != ((end - 1) >> P::VA_WINDOW_BITS)
         {
             return Err("mapping range exceeds address space");
         }
@@ -533,7 +532,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         }
         if !Self::valid_va(start)
             || !Self::valid_va(end - 1)
-            || (start >> P::VIRT_ADDR_BITS) != ((end - 1) >> P::VIRT_ADDR_BITS)
+            || (start >> P::VA_WINDOW_BITS) != ((end - 1) >> P::VA_WINDOW_BITS)
         {
             return Err("reprotect range exceeds address space");
         }
@@ -616,7 +615,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             .ok_or("physical mapping range overflow")?;
         if !Self::valid_va(virt.into_raw())
             || !Self::valid_va(end - 1)
-            || (virt.into_raw() >> P::VIRT_ADDR_BITS) != ((end - 1) >> P::VIRT_ADDR_BITS)
+            || (virt.into_raw() >> P::VA_WINDOW_BITS) != ((end - 1) >> P::VA_WINDOW_BITS)
             || phys_end > (1usize << P::PHYS_ADDR_BITS)
         {
             return Err("mapping range exceeds address space");

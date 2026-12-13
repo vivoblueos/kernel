@@ -66,8 +66,18 @@ pub const ENTRIES: usize = 512;
 const VPN_SHIFT: [usize; LEVELS] = [12, 21, 30];
 const INDEX_MASK: usize = ENTRIES - 1;
 
-/// Highest virtual address Sv39 can name: bits [38:0], sign-extended.
-const VA_LIMIT: usize = 1usize << 39;
+/// Exclusive upper bound of the window this port maps for U-mode.
+///
+/// Sv39 names 39-bit addresses, but bit 38 is the half selector: an address
+/// with bit 38 set is canonical only when bits [63:39] are all ones. U-mode
+/// here runs in the low half, so the usable window is `[0, 1 << 38)`.
+///
+/// `1 << 39` — the literal width of the encoding — is the wrong bound, and not
+/// just cosmetically: `[1 << 38, 1 << 39)` has bit 38 set with zeros above it,
+/// which is non-canonical for the hardware but indexes the *same* VPN bits as a
+/// low address. Anything that accepted it (a copy helper, a syscall argument)
+/// silently aliased the low window instead of faulting.
+const VA_LIMIT: usize = 1usize << 38;
 
 // ---------------------------------------------------------------------------
 // satp
@@ -631,6 +641,13 @@ pub unsafe fn unmap_range(root_phys: usize, va: usize, size: usize) -> MapResult
 /// # Safety
 /// `root_phys` must be a live root table.
 pub unsafe fn translate(root_phys: usize, va: usize) -> Option<(usize, Perms)> {
+    // Only the low window is mapped. Without this check the VPN bits of a
+    // non-canonical or high-half address index the same root entries as a low
+    // one, so `1 << 39 + offset` would translate to (and read/write) the low
+    // mapping instead of faulting.
+    if va >= VA_LIMIT {
+        return None;
+    }
     let mut table = root_phys;
     for level in (0..LEVELS).rev() {
         let index = (va >> VPN_SHIFT[level]) & INDEX_MASK;
@@ -1045,6 +1062,30 @@ mod tests {
         assert!(unsafe { translate(root, VA_BASE + PAGE_SIZE) }.is_none());
         // A different, never-touched region.
         assert!(unsafe { translate(root, 0x0040_0000) }.is_none());
+    }
+
+    /// `VA_LIMIT` is the low window, not the width of the encoding: an address
+    /// above it shares VPN bits with a mapped low address, so a walker without
+    /// the bound resolved — and `copy_from_user` read — the low mapping.
+    #[test]
+    fn addresses_above_the_window_do_not_alias() {
+        let _g = begin();
+        let root = new_root().unwrap();
+        unsafe {
+            map_range(root, VA_BASE, TARGET_BASE, PAGE_SIZE, Perms::RW_USER).unwrap();
+        }
+        assert!(unsafe { translate(root, VA_BASE) }.is_some());
+        for va in [
+            VA_LIMIT + VA_BASE,
+            1usize << 39,
+            (1usize << 39) + VA_BASE,
+            0xffff_ff80_0000_0000 + VA_BASE,
+        ] {
+            assert!(
+                unsafe { translate(root, va) }.is_none(),
+                "address {va:#x} must not resolve through the low mapping"
+            );
+        }
     }
 
     #[test]
