@@ -723,7 +723,14 @@ impl Context {
 /// address during boot, and `static mut` would be a data race under Rust's
 /// memory model on an SMP (`-smp 32`) machine. Relaxed ordering is enough —
 /// publication happens-before `init()` runs, and the value is written once.
+///
+/// `link_section = ".data"` is load-bearing, not decoration: a zero-initialized
+/// static would otherwise land in `.bss`, and `bootstrap` runs *before*
+/// `init_runtime`→`init_bss` zeroes that range. The kernel would then read 0
+/// back and quietly skip virtio. It is pinned to `.data` for the same reason
+/// `INIT_BSS_DONE`/`INIT_VFS_DONE` in `boot.rs` are.
 #[cfg(target_arch = "riscv64")]
+#[unsafe(link_section = ".data")]
 static BOOT_DTB_ADDR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Return the boot-time device-tree blob address captured from `a1`.
