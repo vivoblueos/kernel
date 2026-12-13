@@ -175,10 +175,16 @@ impl PageFormat for PageEntry {
     }
 }
 
-#[cfg(all(test, not(target_arch = "riscv64")))]
+// `mod page` only exists on RV64, so the suite has to run in the RV64 test
+// image to run at all. It is integer-only: `MemAttribute` in, PTE out, no
+// translator and no frames. `#[test]` is the harness attribute from
+// `blueos_test_macro`, not the builtin one, which would drag libtest and std
+// into this `#![no_std]` crate.
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mm::{CachePolicy, MemFlags, MemType};
+    use blueos_test_macro::test;
 
     fn att(flags: MemFlags) -> MemAttribute {
         MemAttribute {
