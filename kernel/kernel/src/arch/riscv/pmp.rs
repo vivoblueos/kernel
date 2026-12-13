@@ -80,11 +80,21 @@ const _: () = assert!(PMPADDR0_NAPOT_4GIB == 0x1fff_ffff);
 /// can enter U-mode.
 #[cfg(target_pointer_width = "64")]
 pub(crate) unsafe fn open_user_window() {
+    // Read-modify-write the low byte: `pmpcfg0` packs four (rv32) or eight
+    // (rv64) entries, and a plain `csrw` would clear whatever a bootloader or
+    // firmware left in entries 1..N. The `fence` orders the CSR writes before
+    // any later access that PMP will check.
+    let cfg: usize;
     core::arch::asm!(
+        "csrr {cfg}, pmpcfg0",
         "csrw pmpaddr0, {addr}",
+        "andi {cfg}, {cfg}, -256",
+        "or {cfg}, {cfg}, {entry}",
         "csrw pmpcfg0, {cfg}",
+        "fence",
+        cfg = out(reg) cfg,
         addr = in(reg) PMPADDR0_NAPOT_4GIB,
-        cfg = in(reg) CFG_RWX_NAPOT,
+        entry = in(reg) CFG_RWX_NAPOT,
         options(nostack),
     );
 }
