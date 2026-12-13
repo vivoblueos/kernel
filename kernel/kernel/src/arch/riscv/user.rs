@@ -123,6 +123,14 @@ impl Context {
     /// us, which is exactly what a program's `_start` expects.
     pub(crate) fn init_user(&mut self, pc: usize, sp: usize) -> &mut Self {
         self.init();
+        // `init` loads the kernel's `__global_pointer$` so a kernel thread can
+        // run C-ABI code; a user program must not inherit it. Two reasons: it
+        // hands U-mode a kernel image address for free, and `gp`-relative
+        // addressing would let the first function that uses `%gp_rel` read
+        // kernel `.sdata`. `replace_current_user_image` already zeroes it, so a
+        // program started by `execve` and one started by `exec` would otherwise
+        // disagree about the value.
+        self.gp = 0;
         self.mepc = pc;
         self.mscratch = sp;
         // `mret` returns to `MPP` and reloads `MIE` from `MPIE`. Without this
