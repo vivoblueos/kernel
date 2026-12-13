@@ -1,6 +1,10 @@
-// NEWLINE-TIMEOUT: 15
+// TOTAL-TIMEOUT: 300
+// NEWLINE-TIMEOUT: 120
 // ASSERT-SUCC: coverage test end.
 // ASSERT-FAIL: Backtrace in Panic.*
+//
+// Shared CI hosts compile other check targets in parallel with this one, so a
+// boot phase can go quiet for tens of seconds.
 
 #![no_std]
 extern crate alloc;

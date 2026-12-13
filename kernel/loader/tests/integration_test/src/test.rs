@@ -1,6 +1,11 @@
-// NEWLINE-TIMEOUT: 10
+// TOTAL-TIMEOUT: 300
+// NEWLINE-TIMEOUT: 120
 // ASSERT-SUCC: Loader integration test ended
 // ASSERT-FAIL: Backtrace in Panic.*
+//
+// The guest boots a user payload from a FAT image and runs the loader end to
+// end. On a shared CI host a whole boot phase can go quiet for tens of
+// seconds, so the gap cap only catches a hung guest.
 
 #![no_main]
 #![no_std]
