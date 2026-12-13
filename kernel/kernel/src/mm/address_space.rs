@@ -23,6 +23,8 @@ mod stack_startup;
 #[cfg(paging)]
 pub use stack_startup::UserStackStart;
 
+#[cfg(all(paging, target_arch = "riscv64"))]
+use crate::allocator::frame::BuddyPagingAlloc;
 #[cfg(paging)]
 use crate::mm::{CachePolicy, MemType};
 #[cfg(paging)]
@@ -134,10 +136,21 @@ impl AddressSpaceState {
     }
 }
 
-#[cfg(paging)]
+#[cfg(all(paging, not(target_arch = "riscv64")))]
 type State = AddressSpaceState<&'static FirstFitFrameAllocator>;
+#[cfg(all(paging, target_arch = "riscv64"))]
+type State = AddressSpaceState<&'static BuddyPagingAlloc>;
 #[cfg(not(paging))]
 type State = AddressSpaceState;
+
+/// Frame source for paging-supported address spaces.
+///
+/// RV64 keeps its frames in the buddy heap (the only heap there), while the
+/// other paging boards use the boot first-fit allocator.
+#[cfg(all(paging, not(target_arch = "riscv64")))]
+type ActiveFrameAllocator = FirstFitFrameAllocator;
+#[cfg(all(paging, target_arch = "riscv64"))]
+type ActiveFrameAllocator = BuddyPagingAlloc;
 
 /// A process's independent virtual address space.
 ///
@@ -159,7 +172,7 @@ impl AddressSpace {
     pub fn new() -> Result<Self, error::Error> {
         #[cfg(paging)]
         {
-            Self::new_with_allocator(FirstFitFrameAllocator::instance())
+            Self::new_with_allocator(ActiveFrameAllocator::instance())
         }
         #[cfg(not(paging))]
         {
@@ -173,9 +186,7 @@ impl AddressSpace {
     }
 
     #[cfg(paging)]
-    fn new_with_allocator(
-        allocator: &'static FirstFitFrameAllocator,
-    ) -> Result<Self, error::Error> {
+    fn new_with_allocator(allocator: &'static ActiveFrameAllocator) -> Result<Self, error::Error> {
         Ok(Self {
             state: SpinLock::new(AddressSpaceState::new(allocator)?),
             mmap_min: MMAP_MIN_DEFAULT,
@@ -665,7 +676,8 @@ mod tests {
         assert!(aspace.find_containing(0x1000).is_none());
     }
 
-    #[cfg(paging)]
+    // Compares against the published kernel root, which RV64 never creates.
+    #[cfg(all(paging, not(target_arch = "riscv64")))]
     #[test]
     fn address_space_roots_are_private_and_empty() {
         use crate::mm::{kernel_phys_to_virt, kernel_space::KernelAddressSpace};
@@ -696,7 +708,9 @@ mod tests {
         assert_eq!((TTBR0_EL1.get(), TTBR1_EL1.get()), before);
     }
 
-    #[cfg(paging)]
+    // RV64 has no uninitialised first-fit pool to probe: its frames come from
+    // the buddy heap, which is always up by the time a space is created.
+    #[cfg(all(paging, not(target_arch = "riscv64")))]
     #[test]
     fn address_space_creation_reports_missing_root_frame() {
         static EMPTY: FirstFitFrameAllocator = FirstFitFrameAllocator::new();
@@ -760,7 +774,10 @@ mod tests {
         assert!(space.is_empty());
     }
 
-    #[cfg(paging)]
+    // The kernel window begins at KERNEL_VIRT_OFFSET, which is zero on RV64
+    // (M-mode identity map): there is no separate high-half kernel interval to
+    // reject, so this scenario only exists on boards with a split layout.
+    #[cfg(all(paging, not(target_arch = "riscv64")))]
     #[test]
     fn address_space_rejects_kernel_intervals_without_restricting_vma() {
         let space = AddressSpace::new().unwrap();

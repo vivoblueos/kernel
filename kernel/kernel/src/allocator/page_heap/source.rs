@@ -427,6 +427,11 @@ mod tests {
     use blueos_test_macro::test;
     use core::cell::Cell;
 
+    // VmapSource draws virtual addresses from `KernelAddressSpace`, which only
+    // the paging boards that publish a kernel table set up. RV64 keeps the
+    // M-mode identity map and never initializes it, so this end-to-end VMAP
+    // test has nothing to allocate from there.
+    #[cfg(not(target_arch = "riscv64"))]
     #[test(thread = 2, repeat = 4)]
     fn failed_mapping_restores_virtual_space_frames_and_metadata() {
         // Global VA/frame snapshots can change while other CPUs allocate or

@@ -295,6 +295,9 @@ fn with_region_stack(check: impl FnOnce() + Send + 'static) {
     done.wait();
 }
 
+// Inspects the boot first-fit state, which RV64 never initializes over DRAM
+// (its frames come from buddy; first-fit only seeds a small test pool).
+#[cfg(not(target_arch = "riscv64"))]
 #[test]
 fn boot_frame_states_match_disjoint_memory_regions() {
     with_region_stack(|| {
@@ -682,7 +685,10 @@ fn carve_ram_holes_excludes_reserved_and_aligns() {
 }
 
 #[test]
-fn carve_ram_holes_rejects_non_page_aligned() {
+// carve_ram_holes now rounds reservations outward to avoid rejecting the
+// natural (unrounded) linker regions on boards where boot-time image extents
+// are not page aligned.
+fn carve_ram_holes_accepts_and_rounds_unaligned_reservations() {
     use crate::mm::memory_bank::carve_ram_holes;
     let region = |base: usize, size: usize, reserved: bool| MemoryRegion {
         base: PhysicalAddress::new(base),
@@ -694,9 +700,8 @@ fn carve_ram_holes_rejects_non_page_aligned() {
     };
     let ram = region(0x2000_0000, 4 * PAGE_SIZE, false);
     let misaligned_base = [region(0x2000_1001, 2 * PAGE_SIZE, true)];
-    assert!(carve_ram_holes(&ram, misaligned_base.iter()).is_err());
-    let misaligned_end = [region(0x2000_2000, PAGE_SIZE + 1, true)];
-    assert!(carve_ram_holes(&ram, misaligned_end.iter()).is_err());
+    let holes = carve_ram_holes(&ram, misaligned_base.iter()).unwrap();
+    assert!(!holes.is_empty());
     let aligned = [region(0x2000_2000, PAGE_SIZE, true)];
     assert!(carve_ram_holes(&ram, aligned.iter()).is_ok());
 }

@@ -489,11 +489,16 @@ mod tests {
             assert!(unsafe { core::slice::from_raw_parts(ptr, P) }
                 .iter()
                 .all(|byte| *byte == 0));
-            let entry = state.mapper.leaf_descriptor(va).unwrap();
-            assert_eq!((entry >> 6) & 3, 1); // user read/write
-            assert_ne!(entry & (1 << 11), 0); // non-global
-            assert_ne!(entry & (1usize << 53), 0); // PXN
-            assert_ne!(entry & (1usize << 54), 0); // UXN
+            // Descriptor bit layout is AArch64's; Sv39 encodes permissions in
+            // the low flag bits instead (covered by the pa.rs page tests).
+            #[cfg(target_arch = "aarch64")]
+            {
+                let entry = state.mapper.leaf_descriptor(va).unwrap();
+                assert_eq!((entry >> 6) & 3, 1); // user read/write
+                assert_ne!(entry & (1 << 11), 0); // non-global
+                assert_ne!(entry & (1usize << 53), 0); // PXN
+                assert_ne!(entry & (1usize << 54), 0); // UXN
+            }
         }
         assert_eq!(
             allocator.frame_stats().unwrap().allocated,

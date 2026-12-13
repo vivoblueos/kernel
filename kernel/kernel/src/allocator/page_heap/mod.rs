@@ -13,7 +13,10 @@
 // limitations under the License.
 
 pub mod source;
-#[cfg(test)]
+// These exercise the demand-backed heap through `VmapSource`, which maps into
+// the published kernel address space. RV64 keeps an M-mode identity map and
+// never publishes one, so the suite is not applicable there.
+#[cfg(all(test, not(target_arch = "riscv64")))]
 mod tests;
 
 use allocator_crate::page_heap::{

@@ -223,6 +223,12 @@ pub fn init_heap(start: *mut u8, end: *mut u8) {
     // target this is a no-op and no page-table code is compiled in.
     #[cfg(all(target_arch = "riscv64", allocator_buddy))]
     frame::init_frame_allocator();
+
+    // Test images reuse the first-fit pool as private fixture backing; seed it
+    // from buddy once the buddy heap exists. Production images never take this
+    // branch.
+    #[cfg(all(test, target_arch = "riscv64", allocator_buddy))]
+    frame::init_fixture_frame_pool();
 }
 
 /// Initialize the demand-backed heap after the permanent kernel table is published.

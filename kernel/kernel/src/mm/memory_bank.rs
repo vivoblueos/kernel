@@ -151,8 +151,10 @@ pub fn create_memory_region_from_memory_bank(
             .into_raw()
             .checked_add(region.size)
             .expect("reserved region overflow");
+        // Reserved ranges may follow unaligned linker boundaries; only the
+        // carved free segments (pushed below) have to be map-ready.
         #[cfg(paging)]
-        {
+        if !region.is_reserved {
             let page_size =
                 <crate::arch::page::PageEntry as crate::mm::paging::PageFormat>::PAGE_SIZE;
             assert!(
@@ -231,12 +233,18 @@ pub(crate) fn carve_ram_holes<'a>(
             .checked_add(region.size)
             .ok_or("reserved region overflow")?
             .min(ram_end);
+        #[cfg(paging)]
+        let (start, end) = {
+            // Linker sections start and end off page boundaries. Round the
+            // reservation outward to the page so the free spans it leaves are
+            // page aligned; covering padding is harmless, losing memory is not.
+            let start = (start & !(page_size - 1)).max(ram_start);
+            let end = (end + page_size - 1) & !(page_size - 1);
+            let end = end.min(ram_end);
+            (start, end)
+        };
         if start >= end {
             continue;
-        }
-        #[cfg(paging)]
-        if (start | end) & (page_size - 1) != 0 {
-            return Err("reservation boundaries must be page aligned");
         }
         spans
             .push((start, end))

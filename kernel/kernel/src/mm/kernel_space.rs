@@ -205,7 +205,8 @@ pub(crate) fn init_kernel_space(regions: &[MemoryRegion]) -> Result<(), &'static
     Ok(())
 }
 
-#[cfg(all(test, smp))]
+// The suite publishes and activates a kernel table; RV64 never creates one.
+#[cfg(all(test, smp, not(target_arch = "riscv64")))]
 mod tests {
     use super::*;
     use crate::allocator::page_heap::source::{PageSource, VmapSource};
