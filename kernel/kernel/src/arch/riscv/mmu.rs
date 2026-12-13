@@ -23,8 +23,8 @@
 //! # Scope
 //!
 //! Building block (M0) only: create/destroy Sv39 page tables and encode
-//! `satp`. It does **not** install them — see the blueprint
-//! (`docs/MMU设计蓝图.md`), milestones M1+.
+//! `satp`. It does **not** install them — `arch::switch_user_address_space`
+//! owns the `satp` write and the `sfence.vma` that follows it.
 //!
 //! # Why the kernel runs in M-mode and this still works
 //!
@@ -332,9 +332,17 @@ pub trait FrameAllocator {
 
 /// The registered allocator. Written once during early boot, read-only after.
 ///
-/// Deliberately a raw `static mut` like the other bootstrap state in
-/// `arch/riscv/mod.rs` (`EARLY_SCRATCH`): registration happens on one hart
-/// before anything else can run.
+/// `link_section = ".data"` is load-bearing: `set_frame_allocator` runs from
+/// `allocator::init_heap`, which `boot::init` calls *before* `init_runtime` →
+/// `init_bss` zeroes `[__bss_start, __bss_end)`. A zero-initialized static
+/// would land in `.bss` and be wiped right after registration, leaving every
+/// later `alloc_frame()` returning `None` — i.e. the whole MMU failing with
+/// `NoMemory` on a correctly configured machine. `boot.rs` pins `INIT_BSS_DONE`
+/// and friends to `.data` for exactly this reason.
+/// `link_section = ".data"` keeps it out of `.bss`, which `init_bss` wipes
+/// between registration (`init_heap`) and first use. See the same note on
+/// `BOOT_DTB_ADDR` in `arch/riscv/mod.rs`.
+#[unsafe(link_section = ".data")]
 static mut FRAME_ALLOC: Option<&'static dyn FrameAllocator> = None;
 
 /// Register the frame allocator. Call once, early, before any mapping.
@@ -369,8 +377,13 @@ pub enum MapError {
     /// An intermediate level already holds a 2 MiB/1 GiB leaf, so a 4 KiB
     /// mapping would overwrite it.
     LeafConflict,
+    /// A leaf is already present at this virtual address. Overwriting it would
+    /// orphan the old frame (nobody else holds a reference to free it) and, for
+    /// a copy-on-write page that `set_leaf_perms` just write-protected, would
+    /// silently turn the shared page writable again.
+    AlreadyMapped,
     /// `va`/`pa` not page aligned, zero length, or the range leaves the 39-bit
-    /// space.
+    /// space or wraps the physical address space.
     InvalidRange,
 }
 
@@ -421,39 +434,105 @@ pub unsafe fn map_range(
     {
         return Err(MapError::InvalidRange);
     }
+    // The physical side needs the same check: without it a bogus `pa` wraps and
+    // the tail of the range silently maps onto the wrong physical pages.
+    if pa.checked_add(pages * PAGE_SIZE).is_none() {
+        return Err(MapError::InvalidRange);
+    }
 
-    for i in 0..pages {
-        let v = va + i * PAGE_SIZE;
-        let p = pa + i * PAGE_SIZE;
-
-        // Descend L2 → L1, allocating intermediate tables as needed.
-        let mut table = root_phys;
-        for level in (1..LEVELS).rev() {
-            let index = (v >> VPN_SHIFT[level]) & INDEX_MASK;
-            let entry = {
-                let t = &mut *table_at(table);
-                let e = t.entry(index);
-                if !e.is_valid() {
-                    let frame = alloc_frame().ok_or(MapError::NoMemory)?;
-                    (*table_at(frame)).zero();
-                    let next = Pte::next_table(frame);
-                    t.set_entry(index, next);
-                    next
-                } else if e.is_leaf() {
-                    return Err(MapError::LeafConflict);
-                } else {
-                    e
-                }
-            };
-            table = entry.phys();
+    let mut mapped = 0usize;
+    while mapped < pages {
+        let v = va + mapped * PAGE_SIZE;
+        let p = pa + mapped * PAGE_SIZE;
+        if let Err(err) = map_one(root_phys, v, p, perms) {
+            // Roll back rather than leaving a half-built range behind: callers
+            // treat `Err` as "nothing was mapped" and free the data frames they
+            // handed us, which would leave the table pointing at freed memory.
+            // `unmap_range` also reclaims the intermediate tables those pages
+            // created; `prune_empty_path` covers the tables the failing page
+            // created but never got a leaf for.
+            unmap_range(root_phys, va, mapped * PAGE_SIZE);
+            prune_empty_path(root_phys, v);
+            return Err(err);
         }
-
-        // Level 0 holds the leaf.
-        let index = (v >> VPN_SHIFT[0]) & INDEX_MASK;
-        let t = &mut *table_at(table);
-        t.set_entry(index, Pte::leaf(p, perms));
+        mapped += 1;
     }
     Ok(())
+}
+
+/// Map one 4 KiB page, allocating intermediate tables as needed.
+///
+/// # Safety
+/// As [`map_range`].
+unsafe fn map_one(root_phys: usize, v: usize, p: usize, perms: Perms) -> MapResult {
+    // Descend L2 → L1, allocating intermediate tables as needed.
+    let mut table = root_phys;
+    for level in (1..LEVELS).rev() {
+        let index = (v >> VPN_SHIFT[level]) & INDEX_MASK;
+        let entry = {
+            let t = &mut *table_at(table);
+            let e = t.entry(index);
+            if !e.is_valid() {
+                let frame = alloc_frame().ok_or(MapError::NoMemory)?;
+                (*table_at(frame)).zero();
+                let next = Pte::next_table(frame);
+                t.set_entry(index, next);
+                next
+            } else if e.is_leaf() {
+                return Err(MapError::LeafConflict);
+            } else {
+                e
+            }
+        };
+        table = entry.phys();
+    }
+
+    // Level 0 holds the leaf.
+    let index = (v >> VPN_SHIFT[0]) & INDEX_MASK;
+    let t = &mut *table_at(table);
+    if t.entry(index).is_valid() {
+        return Err(MapError::AlreadyMapped);
+    }
+    t.set_entry(index, Pte::leaf(p, perms));
+    Ok(())
+}
+
+/// Free intermediate tables along `v` that no longer hold any entry.
+///
+/// Used by the [`map_range`] rollback for the page whose mapping failed: the
+/// tables allocated on the way down exist but have no leaf under them, and
+/// [`unmap_range`] never visits that page because its level-0 entry is invalid.
+///
+/// # Safety
+/// `root_phys` must be a live root table.
+unsafe fn prune_empty_path(root_phys: usize, v: usize) {
+    let mut path = [0usize; LEVELS];
+    let mut table = root_phys;
+    for level in (0..LEVELS).rev() {
+        path[level] = table;
+        let index = (v >> VPN_SHIFT[level]) & INDEX_MASK;
+        let entry = (*table_at(table)).entry(index);
+        if !entry.is_valid() || entry.is_leaf() || level == 0 {
+            break;
+        }
+        table = entry.phys();
+    }
+    for level in 1..LEVELS {
+        let parent = path[level];
+        if parent == 0 {
+            continue;
+        }
+        let child_index = (v >> VPN_SHIFT[level - 1]) & INDEX_MASK;
+        let child_entry = (*table_at(parent)).entry(child_index);
+        if !child_entry.is_valid() || child_entry.is_leaf() {
+            continue;
+        }
+        let child = child_entry.phys();
+        if (*table_at(child)).is_empty() {
+            (*table_at(parent)).set_entry(child_index, Pte(0));
+            free_frame(child);
+        }
+    }
 }
 
 /// Unmap `[va, va + size)`, freeing page-table frames that become empty.
@@ -467,7 +546,19 @@ pub unsafe fn unmap_range(root_phys: usize, va: usize, size: usize) -> MapResult
     if size == 0 || !is_page_aligned(va) {
         return Err(MapError::InvalidRange);
     }
+    // Mirror `map_range`: without these, a huge `size` makes `va + i * PAGE_SIZE`
+    // wrap and the loop clears mappings at the bottom of the address space
+    // instead of failing.
+    if size > VA_LIMIT {
+        return Err(MapError::InvalidRange);
+    }
     let pages = size.div_ceil(PAGE_SIZE);
+    if va
+        .checked_add(pages * PAGE_SIZE)
+        .is_none_or(|end| end > VA_LIMIT)
+    {
+        return Err(MapError::InvalidRange);
+    }
 
     for i in 0..pages {
         let v = va + i * PAGE_SIZE;
@@ -494,8 +585,10 @@ pub unsafe fn unmap_range(root_phys: usize, va: usize, size: usize) -> MapResult
             }
             if entry.is_leaf() {
                 // A megapage/gigapage leaf covers this whole page; drop it.
+                // Fall through to the reclaim pass instead of bailing out: the
+                // tables above may have just gone empty, and skipping the pass
+                // is what leaves empty tables resident.
                 (*table_at(table)).set_entry(index, Pte(0));
-                ok = false;
                 break;
             }
             table = entry.phys();
@@ -758,7 +851,10 @@ pub unsafe fn copy_to_user(root_phys: usize, dst_va: usize, src: &[u8]) -> UserR
 pub unsafe fn user_strnlen(root_phys: usize, va: usize, max: usize) -> UserResult<usize> {
     let mut offset = 0;
     while offset < max {
-        let (pa, n) = resolve(root_phys, va + offset, max - offset, Perms::READ)?;
+        // `checked_add` like the two copy helpers: a plain `va + offset` can
+        // wrap and let a user probe mappings at the bottom of the address space.
+        let this = va.checked_add(offset).ok_or(UserFault::Overflow)?;
+        let (pa, n) = resolve(root_phys, this, max - offset, Perms::READ)?;
         let slice = core::slice::from_raw_parts(pa as *const u8, n);
         if let Some(hit) = slice.iter().position(|&b| b == 0) {
             return Ok(offset + hit);
@@ -1008,6 +1104,89 @@ mod tests {
         let huge = 2 * 1024 * 1024 * 1024;
         let res = unsafe { map_range(root, VA_BASE, TARGET_BASE, huge, Perms::RW_USER) };
         assert_eq!(res, Err(MapError::NoMemory));
+    }
+
+    /// A failed `map_range` must leave nothing behind. The caller treats `Err`
+    /// as "no pages were mapped" and frees the data frames it supplied; a PTE
+    /// left pointing at one of them would be a use-after-free that U-mode could
+    /// read and write.
+    #[test]
+    fn map_failure_rolls_back_already_mapped_pages() {
+        let _g = begin();
+        // Leave exactly three frames: root, plus the L1/L0 pair for the first
+        // page. The second page crosses a 2 MiB boundary and needs a new L0,
+        // which cannot be allocated — that is the failure this test exercises.
+        for _ in 0..(ARENA_FRAMES - 3) {
+            TEST_FRAMES.alloc_frame().expect("pre-consume arena");
+        }
+        let root = new_root().expect("root frame");
+        // Straddle a 2 MiB boundary so the second page needs its own L0 table,
+        // which is the allocation that cannot be satisfied.
+        let va = 2 * 1024 * 1024 - PAGE_SIZE;
+        let res = unsafe { map_range(root, va, TARGET_BASE, 2 * PAGE_SIZE, Perms::RW_USER) };
+        assert_eq!(res, Err(MapError::NoMemory));
+
+        // The page that did get mapped before the failure must be gone again.
+        assert!(unsafe { translate(root, va) }.is_none());
+        assert!(unsafe { translate(root, va + PAGE_SIZE) }.is_none());
+    }
+
+    /// Overwriting a live leaf would orphan its frame (nobody holds a reference
+    /// to free it) and, for a COW page `set_leaf_perms` just write-protected,
+    /// silently turn the shared page writable again.
+    #[test]
+    fn re_mapping_a_live_page_is_rejected() {
+        let _g = begin();
+        let root = new_root().unwrap();
+        unsafe { map_range(root, VA_BASE, TARGET_BASE, PAGE_SIZE, Perms::RW_USER).unwrap() };
+        unsafe {
+            assert!(set_leaf_perms(root, VA_BASE, Perms::RO_USER));
+            assert_eq!(
+                map_range(
+                    root,
+                    VA_BASE,
+                    TARGET_BASE + PAGE_SIZE,
+                    PAGE_SIZE,
+                    Perms::RW_USER
+                ),
+                Err(MapError::AlreadyMapped)
+            );
+        }
+        let (pa, perms) = unsafe { translate(root, VA_BASE) }.unwrap();
+        assert_eq!(pa, TARGET_BASE, "the original mapping must survive");
+        assert_eq!(perms, Perms::RO_USER, "and keep its write protection");
+    }
+
+    #[test]
+    fn unmap_rejects_ranges_that_leave_the_address_space() {
+        let _g = begin();
+        let root = new_root().unwrap();
+        unsafe {
+            assert_eq!(unmap_range(root, VA_BASE, 0), Err(MapError::InvalidRange));
+            // Without the same bound as `map_range`, `va + i * PAGE_SIZE`
+            // wraps and the loop clears mappings at the bottom of the space.
+            assert_eq!(
+                unmap_range(root, VA_LIMIT - PAGE_SIZE, 2 * PAGE_SIZE),
+                Err(MapError::InvalidRange)
+            );
+            assert_eq!(
+                unmap_range(root, VA_BASE, VA_LIMIT * 2),
+                Err(MapError::InvalidRange)
+            );
+        }
+    }
+
+    #[test]
+    fn physical_range_overflow_is_rejected() {
+        let _g = begin();
+        let root = new_root().unwrap();
+        let pa = usize::MAX & !(PAGE_SIZE - 1);
+        unsafe {
+            assert_eq!(
+                map_range(root, VA_BASE, pa, 2 * PAGE_SIZE, Perms::RW_USER),
+                Err(MapError::InvalidRange)
+            );
+        }
     }
 
     #[test]
