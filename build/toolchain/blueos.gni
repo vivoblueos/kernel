@@ -418,6 +418,13 @@ template("run_qemu_check") {
       rebase_path(checker),
     ]
 
+    # Serialize QEMU checks. Every guest boots as many vCPUs as the board
+    # requests (32 on the QEMU virt boards) and each runs under TCG, so two
+    # concurrent checks compete for the host cores and can starve a guest past
+    # its checker total timeout. The checks finish quickly one after another
+    # and the result is deterministic.
+    pool = "//:console($default_toolchain)"
+
     # We always re-run the check.
     outputs = [ "${target_gen_dir}/${qemu_action_name}/dummy" ]
   }

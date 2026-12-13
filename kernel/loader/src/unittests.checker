@@ -1,4 +1,6 @@
-// TOTAL-TIMEOUT: 120
-// NEWLINE-TIMEOUT: 30
+// TOTAL-TIMEOUT: 300
+// NEWLINE-TIMEOUT: 120
 // ASSERT-SUCC: Loader unittest ended
 // ASSERT-FAIL: Backtrace in Panic.*
+// Shared QEMU CI hosts compile `check_all` in parallel with this check, so the
+// guest may not get host CPU for tens of seconds at a time.

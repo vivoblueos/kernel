@@ -1,3 +1,5 @@
-// TOTAL-TIMEOUT: 20
+// TOTAL-TIMEOUT: 180
 // ASSERT-SUCC: Librs integration test ended
 // ASSERT-FAIL: Backtrace in Panic.*
+// Shared QEMU CI hosts compile `check_all` in parallel with this check, so the
+// guest may wait for host CPU before it prints its first line.

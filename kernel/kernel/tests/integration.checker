@@ -1,4 +1,6 @@
-// TOTAL-TIMEOUT: 60
+// TOTAL-TIMEOUT: 180
 // ASSERT-SUCC: Kernel integration test end.
 // ASSERT-FAIL: Backtrace in Panic.*
-// Allow for network polling and slower FATFS I/O on shared QEMU CI hosts.
+// Allow for network polling and slower FATFS I/O on shared QEMU CI hosts. Those
+// hosts also compile the rest of `check_all` in parallel, so the guest can be
+// starved of host CPU for over a minute before its first line.

@@ -1,3 +1,6 @@
-// TOTAL-TIMEOUT: 60
+// TOTAL-TIMEOUT: 180
 // ASSERT-SUCC: Done kernel unittests
 // ASSERT-FAIL: Oops:
+// Shared QEMU CI hosts also compile the rest of `check_all` in parallel; the
+// guest can be starved of host CPU for well over a minute before it prints its
+// first line, so the cap only guards against a hung guest, not slow hardware.
