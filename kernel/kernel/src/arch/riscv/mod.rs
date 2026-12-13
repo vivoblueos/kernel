@@ -13,6 +13,15 @@
 // limitations under the License.
 
 pub(crate) mod irq;
+// Sv39 page tables need 64-bit registers. The 32-bit RISC-V boards compile
+// this module too, so the paging half is gated on the target architecture
+// rather than a Kconfig option. `mmu.rs` itself depends only on `core` and is
+// therefore also includable in host unit tests.
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod mmu;
+// PMP opens the low 4 GiB to U-mode. The function body is itself gated on
+// target_pointer_width = 64, so this declaration is safe on every board.
+mod pmp;
 mod trap;
 
 use crate::{

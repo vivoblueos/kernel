@@ -41,6 +41,11 @@ pub use page_heap::PageHeap as Heap;
 
 #[cfg(allocator_buddy)]
 mod buddy;
+// Physical frames for the RISC-V64 Sv39 page tables, sourced from the same
+// buddy pool. Meaningful only on RV64 with the buddy backing store present;
+// every other target compiles this module out.
+#[cfg(all(target_arch = "riscv64", allocator_buddy))]
+pub(crate) mod frame;
 #[cfg(any(allocator = "tlsf", allocator = "slab", allocator = "slab_dynamic"))]
 mod tlsf;
 #[cfg(allocator = "tlsf")]
@@ -212,6 +217,12 @@ pub fn init_heap(start: *mut u8, end: *mut u8) {
     unsafe {
         HEAP.init(start_addr, size);
     }
+
+    // Sv39 page-table frames come from the same buddy pool, so the hand-off
+    // happens after the pool exists. Gated to RV64 + buddy; on every other
+    // target this is a no-op and no page-table code is compiled in.
+    #[cfg(all(target_arch = "riscv64", allocator_buddy))]
+    frame::init_frame_allocator();
 }
 
 /// Initialize the demand-backed heap after the permanent kernel table is published.
