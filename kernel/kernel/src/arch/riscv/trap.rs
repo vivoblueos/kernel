@@ -21,7 +21,7 @@ use crate::{
     debug,
     irq::{enter_irq, leave_irq},
     rv_restore_context, rv_restore_context_epilogue, rv_save_context, rv_save_context_prologue,
-    scheduler,
+    rv_user_entry_swap, rv_user_exit_swap, scheduler,
     scheduler::ContextSwitchHookHolder,
     support::sideeffect,
     syscalls::{dispatch_syscall, Context as ScContext},
@@ -38,6 +38,18 @@ pub(crate) const INTERRUPT_MASK: usize = 1usize << (usize::BITS - 1);
 pub(crate) const TIMER_INT: usize = INTERRUPT_MASK | 0x7;
 pub(crate) const EXTERN_INT: usize = INTERRUPT_MASK | 0xB;
 pub(crate) const ECALL: usize = 0xB;
+/// `ecall` raised by **U-mode** user code (cause 8).
+///
+/// Causes 8/9/11 are the U/S/M flavours of the same instruction. The kernel runs
+/// in M-mode, but the syscalls that matter come from user processes, so matching
+/// only cause 11 would drop every user syscall into the catch-all arm.
+pub(crate) const ECALL_FROM_U: usize = 8;
+/// Instruction page fault (cause 12).
+pub(crate) const INST_PAGE_FAULT: usize = 12;
+/// Load page fault (cause 13).
+pub(crate) const LOAD_PAGE_FAULT: usize = 13;
+/// Store/AMO page fault (cause 15).
+pub(crate) const STORE_PAGE_FAULT: usize = 15;
 pub(crate) const MSI: usize = INTERRUPT_MASK | 0x3;
 
 type ContextSwitcher = extern "C" fn(hook: &mut ContextSwitchHookHolder, old_sp: usize) -> usize;
@@ -59,6 +71,11 @@ extern "C" fn switch_stack_with_hook(
 pub(crate) unsafe extern "C" fn trap_entry() {
     core::arch::naked_asm!(
         concat!(
+            // Get onto a kernel stack before touching memory when the trap came
+            // from U-mode: `rv_save_context_prologue!` stores at the *current*
+            // `sp`, which is safe for an M-mode trap (a thread stack) but fatal
+            // for a U-mode one, where it would be the user stack.
+            rv_user_entry_swap!(),
             rv_save_context_prologue!(),
             rv_save_context!(),
             "
@@ -81,6 +98,10 @@ pub(crate) unsafe extern "C" fn trap_entry() {
             ",
             rv_restore_context!(),
             rv_restore_context_epilogue!(),
+            // Undo the entry swap: `mscratch` was just refilled from the frame
+            // (user `sp`, or zero for a kernel thread), so this restores `sp`
+            // and re-arms the next trap in one step.
+            rv_user_exit_swap!(),
             "
             mret
             "
@@ -120,6 +141,7 @@ pub(crate) unsafe extern "C" fn trap_entry() {
         s10 = const offset_of!(Context, s10),
         s11 = const offset_of!(Context, s11),
         mepc = const offset_of!(Context, mepc),
+        mscratch = const offset_of!(Context, mscratch),
     )
 }
 
@@ -190,6 +212,21 @@ extern "C" fn handle_ecall(ctx: &mut Context, cont: usize) -> usize {
     let sp = ctx as *const _ as usize;
     ctx.mepc += 4;
     if ctx.a7 == NR_SWITCH {
+        // `NR_SWITCH` is the scheduler's private ecall, not a syscall: `a0` is
+        // read as a *kernel* pointer to a `ContextSwitchHookHolder` and
+        // dereferenced. It is only ever raised from M-mode. A user process can
+        // set `a7` to anything, so honouring it would turn `a0` into an
+        // arbitrary kernel read/write primitive picked by user code — refuse it.
+        #[cfg(target_arch = "riscv64")]
+        if arch::previous_privilege() == super::MSTATUS_MPP_U {
+            crate::kearly_println!(
+                "[C#{}:0x{:x}] user process attempted the kernel-private NR_SWITCH ecall — EPERM",
+                arch::current_cpu_id(),
+                Thread::id(scheduler::current_thread_ref())
+            );
+            ctx.a0 = (-(libc::EPERM as isize)) as usize;
+            return sp;
+        }
         return handle_ecall_switch(ctx, cont);
     }
     {
@@ -264,7 +301,26 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
             crate::time::handle_clock_interrupt();
             might_switch_context(ctx, cont)
         }
-        ECALL => handle_ecall(ctx, cont),
+        // Cause 11 (M-mode) and cause 8 (U-mode) are both `ecall`; a user
+        // process raising a syscall arrives as the latter.
+        ECALL | ECALL_FROM_U => handle_ecall(ctx, cont),
+        // A user access with no valid translation or the wrong permissions.
+        // Demand paging and copy-on-write are not wired into this architecture
+        // yet, so a fault here is a genuine one: report it and end the offending
+        // process instead of wedging the whole machine in the catch-all arm.
+        #[cfg(target_arch = "riscv64")]
+        INST_PAGE_FAULT | LOAD_PAGE_FAULT | STORE_PAGE_FAULT
+            if arch::previous_privilege() == super::MSTATUS_MPP_U =>
+        {
+            crate::kearly_println!(
+                "[C#{}:0x{:x}] user fault at 0x{:x} (mcause 0x{:x}) — killing process",
+                arch::current_cpu_id(),
+                Thread::id(scheduler::current_thread_ref()),
+                mtval,
+                mcause & 0x3f
+            );
+            scheduler::retire_me();
+        }
         // For waking up from wfi.
         MSI => {
             clear_ipi(arch::current_cpu_id());

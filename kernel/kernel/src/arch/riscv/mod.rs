@@ -169,6 +169,70 @@ macro_rules! rv_restore_context_epilogue {
     };
 }
 
+/// Trap entry: land on the kernel stack when the trap came from U-mode.
+///
+/// RISC-V has no hardware stack switch, and `sp` still points at the user stack
+/// when the trap lands. The kernel publishes the current thread's kernel stack
+/// top in `mscratch` while user code runs, and zero while it runs itself, so a
+/// single `csrrw` swaps the two — and the value it loads into `sp` decides
+/// whether to keep the swap. Branching on `sp` costs nothing: between the two
+/// swaps `sp` is never dereferenced.
+///
+/// Empty on 32-bit targets, which have no user mode and no `mscratch` protocol;
+/// their trap sequence stays byte-for-byte unchanged.
+#[cfg(target_pointer_width = "64")]
+#[macro_export]
+macro_rules! rv_user_entry_swap {
+    () => {
+        "
+        csrrw sp, mscratch, sp
+        beqz sp, 90f
+        j 91f
+        90:
+        csrrw sp, mscratch, sp
+        91:
+        "
+    };
+}
+
+#[cfg(target_pointer_width = "32")]
+#[macro_export]
+macro_rules! rv_user_entry_swap {
+    () => {
+        ""
+    };
+}
+
+/// Trap return: put the user stack back in `sp` and the kernel stack back in
+/// `mscratch`.
+///
+/// Runs after the context was popped and `mscratch` was refilled from the
+/// frame, so the same swap that undid the entry re-arms the next trap. `mret`
+/// only changes privilege and jumps, so `sp` must already be the user stack
+/// here and no register is left to stage it.
+#[cfg(target_pointer_width = "64")]
+#[macro_export]
+macro_rules! rv_user_exit_swap {
+    () => {
+        "
+        csrrw sp, mscratch, sp
+        beqz sp, 92f
+        j 93f
+        92:
+        csrrw sp, mscratch, sp
+        93:
+        "
+    };
+}
+
+#[cfg(target_pointer_width = "32")]
+#[macro_export]
+macro_rules! rv_user_exit_swap {
+    () => {
+        ""
+    };
+}
+
 macro_rules! clear_mstatus_mie {
     () => {
         "
@@ -190,6 +254,8 @@ macro_rules! set_mstatus_mie {
 macro_rules! rv_restore_context {
     () => {
         "
+        ld t0, {mscratch}(sp)
+        csrw mscratch, t0
         ld t0, {mepc}(sp)
         csrw  mepc, t0
         ld gp, {gp}(sp)
@@ -230,6 +296,8 @@ macro_rules! rv_restore_context {
 macro_rules! rv_restore_context {
     () => {
         "
+        lw t0, {mscratch}(sp)
+        csrw mscratch, t0
         lw t0, {mepc}(sp)
         csrw  mepc, t0
         lw gp, {gp}(sp)
@@ -301,6 +369,8 @@ macro_rules! rv_save_context {
         sd s11, {s11}(sp)
         csrr t0, mepc
         sd t0, {mepc}(sp)
+        csrr t0, mscratch
+        sd t0, {mscratch}(sp)
         "
     };
 }
@@ -341,6 +411,8 @@ macro_rules! rv_save_context {
         sw s11, {s11}(sp)
         csrr t0, mepc
         sw t0, {mepc}(sp)
+        csrr t0, mscratch
+        sw t0, {mscratch}(sp)
         "
     };
 }
@@ -415,6 +487,52 @@ pub extern "C" fn current_sp() -> usize {
     x
 }
 
+/// The privilege level the interrupted context was running at.
+///
+/// `mstatus.MPP` holds the privilege `mret` will return to. `0b00` is U-mode,
+/// which is the only distinction the trap handler needs: it separates a user
+/// syscall or fault from an internal kernel one.
+#[inline]
+pub(crate) fn previous_privilege() -> usize {
+    let mstatus: usize;
+    unsafe { core::arch::asm!("csrr {}, mstatus", out(reg) mstatus, options(nostack, nomem)) };
+    mstatus & MSTATUS_MPP_MASK
+}
+
+/// Install the incoming thread's user page table.
+///
+/// Cross-arch entry point: the scheduler and the boot/exec paths call
+/// `arch::switch_user_address_space` uniformly. The kernel runs in M-mode,
+/// which is never translated, so `satp` is only ever observed by U-mode — this
+/// is what makes the incoming thread's address space live before `mret`.
+///
+/// `prev`/`next` are the outgoing/incoming thread's roots (`None` for a
+/// kernel/idle thread, which parks the CPU in bare mode).
+#[cfg(target_arch = "riscv64")]
+#[inline]
+pub(crate) fn switch_user_address_space(
+    prev: Option<crate::mm::PhysicalAddress>,
+    next: Option<crate::mm::PhysicalAddress>,
+) {
+    let _ = prev;
+    let satp = match next {
+        Some(root) => mmu::satp_sv39(root.into_raw()),
+        // Bare mode: no translation, which is all M-mode needs and what a
+        // kernel thread's "no address space" maps to.
+        None => 0,
+    };
+    unsafe {
+        core::arch::asm!(
+            // Order the table install before any translated fetch, and flush
+            // stale TLB entries for the outgoing space.
+            "csrw satp, {satp}",
+            "sfence.vma zero, zero",
+            satp = in(reg) satp,
+            options(nostack),
+        );
+    }
+}
+
 pub(crate) extern "C" fn ecall_switch_context_with_hook(hook: *mut ContextSwitchHookHolder) {
     unsafe {
         core::arch::asm!(
@@ -475,8 +593,20 @@ pub(crate) struct Context {
     pub s9: usize,
     pub s10: usize,
     pub s11: usize,
-    // So that it's 16-byte aligned.
-    pub padding: usize,
+    /// The trap-time value of `mscratch`.
+    ///
+    /// The kernel keeps `mscratch` pointing at the top of the current thread's
+    /// kernel stack while user code runs, and at zero while the kernel itself
+    /// runs. The trap entry swaps `sp` with it, so after the swap this CSR holds
+    /// the interrupted **user** `sp` — which is what has to go back into `sp`
+    /// before `mret`. Saving it in the frame is what makes that recoverable
+    /// across a context switch.
+    ///
+    /// It occupies the slot that used to be pure alignment padding, so
+    /// `size_of::<Context>()` is unchanged on both 32-bit (128 B) and 64-bit
+    /// (256 B) targets and every `addi sp, sp, -{stack_size}` in the trap path
+    /// keeps the stack 16-byte aligned.
+    pub mscratch: usize,
 }
 
 #[repr(C, align(16))]
@@ -529,9 +659,55 @@ impl Context {
         self
     }
 
+    /// First entry of a user thread: resume at `pc` in U-mode on `sp`.
+    ///
+    /// `mepc` is where `mret` lands; `mscratch` carries the user stack pointer,
+    /// which the shared trap-return path swaps into `sp` just before `mret`.
+    /// Every other register stays at the zeroed frame the thread builder handed
+    /// us, which is exactly what a program's `_start` expects.
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn init_user(&mut self, pc: usize, sp: usize) -> &mut Self {
+        self.init();
+        self.mepc = pc;
+        self.mscratch = sp;
+        self
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn replace_current_user_image(&mut self, entry: usize, stack: usize) {
+        // `execve` does not return: it repoints this saved frame instead, so the
+        // `mret` that ends the syscall lands at the new program's entry on its
+        // own stack. A fresh image starts with a clean register file — `gp`
+        // included, since a user program derives its own from its link-time
+        // symbols.
+        *self = Self {
+            mepc: entry,
+            mscratch: stack,
+            ..Self::default()
+        };
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
     pub(crate) fn replace_current_user_image(&mut self, _entry: usize, _stack: usize) {
-        // RISC-V currently has no user-mode execution support.
-        unimplemented!("user image replacement is not supported on RISC-V")
+        // 32-bit boards have no MMU and no user-mode execution support.
+        unimplemented!("user image replacement is not supported on 32-bit RISC-V")
+    }
+
+    /// Locate the live U-mode syscall-return frame on the current thread's
+    /// kernel stack.
+    ///
+    /// `trap_entry` builds the frame at the top of the kernel stack (the trap
+    /// entry swapped `sp` there), so the same layout can be recovered from the
+    /// thread's stack bounds without threading a pointer through the scheduler.
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn current_el0_svc_frame() -> *mut Context {
+        let current = crate::scheduler::current_thread();
+        let top = current.stack_base() + current.stack_size();
+        let align = core::mem::align_of::<Context>();
+        let size = core::mem::size_of::<Context>();
+        let base = top - (size + align);
+        let padding = (align - base % align) % align;
+        (base + padding) as *mut Context
     }
 }
 
@@ -580,6 +756,17 @@ pub(crate) extern "C" fn bootstrap() {
 /// no stand-alone symbol and each caller gets the original instruction sequence.
 #[inline(always)]
 fn bootstrap_csr_setup() {
+    // PMP must be programmed on every hart before U-mode can touch anything:
+    // RISC-V checks PMP *before* translation, and a U-mode access matching no
+    // entry fails outright no matter how correct the page table is. This is the
+    // only code guaranteed to run on every hart before the scheduler exists.
+    //
+    // SAFETY: early boot, before any thread can enter U-mode.
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        pmp::open_user_window()
+    };
+
     #[cfg(has_mie)]
     unsafe {
         core::arch::asm!(
@@ -626,11 +813,11 @@ pub(crate) extern "C" fn current_cpu_id() -> usize {
     id
 }
 
-/// Cross-arch `arch::switch_user_address_space` stub. RISC-V currently runs
-/// M-mode only (no S-mode trap, no `satp`), so there are no user address
-/// spaces to switch. The function exists for ABI uniformity so the scheduler
-/// needs no `#[cfg(target_arch = "...")]`; it is a no-op and both args are
-/// always `None` until S-mode/U-mode support lands.
+/// Cross-arch `arch::switch_user_address_space` stub for 32-bit RISC-V. Those
+/// boards run M-mode only (no MMU, no user processes), so there is nothing to
+/// switch. The function exists for ABI uniformity so the scheduler needs no
+/// `#[cfg]`; both args are always `None`.
+#[cfg(not(target_arch = "riscv64"))]
 #[inline]
 pub(crate) fn switch_user_address_space(
     _prev: Option<PhysicalAddress>,
