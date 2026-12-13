@@ -91,6 +91,19 @@ impl PageFormat for PageEntry {
         entry & PTE_V != 0
     }
 
+    /// Sv39 names no descriptor kind, so the permission bits decide: an entry
+    /// with `R`, `W` or `X` set maps memory (4 KiB leaf, or a megapage/gigapage
+    /// leaf planted by `arch::riscv::mmu`), and one with all three clear points
+    /// at the next level.
+    ///
+    /// This matters for more than tidiness: the shared walker frees intermediate
+    /// tables by recursing into every non-leaf entry. Without this predicate a
+    /// 2 MiB data page at level 1 would be walked as a page table, and every
+    /// non-zero word inside the user's data would be freed as a child table.
+    fn is_leaf(entry: usize) -> bool {
+        entry & PTE_V != 0 && entry & (PTE_R | PTE_W | PTE_X) != 0
+    }
+
     fn get_translate(base: usize, att: MemAttribute, _is_block: bool) -> usize {
         let flags = att.flags;
         // No access requested: leave the slot empty rather than emitting a
@@ -196,6 +209,7 @@ mod tests {
         assert_ne!(e & PTE_G, 0, "GLOBAL must set the G bit");
         assert_eq!(pte_phys(e), base);
         assert_eq!(PageEntry::table_address(e), Some(base));
+        assert!(PageEntry::is_leaf(e), "a permissioned entry maps memory");
     }
 
     #[test]
@@ -212,7 +226,19 @@ mod tests {
         let d = PageEntry::table_descriptor(base);
         assert!(PageEntry::is_valid(d));
         assert_eq!(d & (PTE_R | PTE_W | PTE_X), 0, "R/W/X clear means table");
+        assert!(!PageEntry::is_leaf(d), "a next-level table is not a leaf");
         assert_eq!(PageEntry::table_address(d), Some(base));
+    }
+
+    #[test]
+    fn a_megapage_leaf_is_a_leaf_not_a_table() {
+        // What `arch::riscv::mmu` plants at level 1: a 2 MiB leaf whose PPN
+        // names the *data* frame.
+        let entry = (0x8040_0000usize >> 12) << PTE_PPN_SHIFT | PTE_V | PTE_R | PTE_W | PTE_X;
+        assert!(PageEntry::is_leaf(entry));
+        // The frame field still decodes, which is why the walker cannot use
+        // `table_address` alone to decide whether descending is safe.
+        assert_eq!(PageEntry::table_address(entry), Some(0x8040_0000));
     }
 
     #[test]

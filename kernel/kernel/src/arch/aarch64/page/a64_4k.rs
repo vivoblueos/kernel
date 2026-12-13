@@ -102,6 +102,15 @@ impl<const LEVELS: u8> PageFormat for PageEntry<LEVELS> {
         entry & 1 != 0
     }
 
+    /// Valid and not a next-level table.
+    ///
+    /// AArch64 names the descriptor kind in bit 1: `0b11` is a table, `0b01` is
+    /// a page (level 3) or a block (levels 1-2). Both map memory, so both are
+    /// leaves for a walker deciding whether it may descend.
+    fn is_leaf(entry: usize) -> bool {
+        entry & 0b11 == 0b01
+    }
+
     fn get_translate(base: usize, att: MemAttribute, is_block: bool) -> usize {
         let flags = att.flags;
         if !flags.intersects(MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE) {

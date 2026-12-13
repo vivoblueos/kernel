@@ -102,6 +102,20 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         addr <= mask || addr >= !mask
     }
 
+    /// The next-level table `entry` points at, or `None` when the descent must
+    /// stop: an invalid slot, or a leaf (page/block) that maps memory itself.
+    ///
+    /// `table_address` alone is not enough here. It decodes the frame field of
+    /// any valid entry because AArch64 pages and Sv39 leaves store their frame
+    /// in the same place, so on Sv39 a 2 MiB leaf looks exactly like a table
+    /// pointer and a walker that trusts it corrupts the mapping.
+    fn next_table(entry: usize) -> Option<usize> {
+        if P::is_leaf(entry) {
+            return None;
+        }
+        P::table_address(entry)
+    }
+
     fn entry_ptr(table: usize, va: usize, level: u8) -> Result<*mut usize, &'static str> {
         let index = P::get_index(va, level);
         if index >= P::PAGE_SIZE / size_of::<usize>() {
@@ -124,7 +138,9 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             if level == P::LEVELS - 1 {
                 return P::is_valid(entry).then_some(entry);
             }
-            table = P::table_address(entry)?;
+            // A megapage/gigapage leaf here maps the address but is not a 4 KiB
+            // page this mapper hands out, so the walk ends without a leaf.
+            table = Self::next_table(entry)?;
         }
         None
     }
@@ -151,7 +167,10 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 unsafe { slot.write(P::table_descriptor(next)) };
                 next
             } else {
-                P::table_address(entry).ok_or("mapping conflicts with a block descriptor")?
+                // A leaf at an intermediate level already backs this address
+                // with a larger granule; the 4 KiB leaf this call is preparing
+                // would conflict with it.
+                Self::next_table(entry).ok_or("mapping conflicts with a block descriptor")?
             };
         }
         Self::entry_ptr(table, va, P::LEVELS - 1)
@@ -192,7 +211,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         let mut table = self.root_addr;
         for level in 0..P::LEVELS - 1 {
             let slot = Self::entry_ptr(table, va, level).ok()?;
-            table = P::table_address(unsafe { slot.read() })?;
+            table = Self::next_table(unsafe { slot.read() })?;
         }
         Self::entry_ptr(table, va, P::LEVELS - 1).ok()
     }
@@ -637,7 +656,11 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             let entries =
                 kernel_phys_to_virt(PhysicalAddress::new(table)).into_raw() as *const usize;
             for index in 0..P::PAGE_SIZE / size_of::<usize>() {
-                if let Some(child) = P::table_address(unsafe { entries.add(index).read() }) {
+                // Only descend into next-level tables. A leaf at this level
+                // (an AArch64 block or an Sv39 megapage) maps data, and the
+                // frame it names is not a table: recursing into it would free
+                // whatever its contents happen to look like.
+                if let Some(child) = Self::next_table(unsafe { entries.add(index).read() }) {
                     unsafe { self.release_table(child, level + 1) };
                 }
             }

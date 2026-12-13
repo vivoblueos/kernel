@@ -128,9 +128,21 @@ pub trait PageFormat {
     fn get_index(base: usize, level: u8) -> usize;
     /// Encode a descriptor pointing to the next page-table level.
     fn table_descriptor(base: usize) -> usize;
-    /// Decode a table/page descriptor; invalid and block entries return None.
+    /// Decode the frame named by a valid entry.
+    ///
+    /// Both a leaf and a next-level table carry their frame in the same field,
+    /// so this decodes either one; invalid entries return None. Callers that
+    /// must not descend into a leaf ask [`Self::is_leaf`] first.
     fn table_address(entry: usize) -> Option<usize>;
     fn is_valid(entry: usize) -> bool;
+    /// Whether a valid entry terminates the walk and maps memory itself.
+    ///
+    /// This is the question [`table_address`](Self::table_address) cannot
+    /// answer: Sv39 has no descriptor-type bit, so a 4 KiB leaf and the root of
+    /// a lower table look identical in the frame field. AArch64 answers it with
+    /// the descriptor type and RISC-V with "any permission bit set"; a walker
+    /// that needs to tell "next table" from "data page" must ask here.
+    fn is_leaf(entry: usize) -> bool;
 }
 
 #[derive(Debug)]
