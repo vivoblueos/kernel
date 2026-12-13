@@ -565,12 +565,17 @@ pub unsafe fn unmap_range(root_phys: usize, va: usize, size: usize) -> MapResult
         // Walk down, recording the tables we pass through.
         let mut path = [0usize; LEVELS];
         let mut table = root_phys;
-        let mut levels_descended = 0usize;
         let mut ok = true;
+        // Where the bottom-up reclaim pass may start. A leaf at level `k` sits
+        // in slot `VPN[k]` of `path[k]`, so `path[k]` itself is the first table
+        // that can have gone empty — and it is only reachable from `path[k+1]`,
+        // whose slot index is `VPN[k]`, i.e. `level - 1` for `level = k + 1`.
+        // Starting at 1 for a large-page leaf would instead clear and free
+        // whatever unrelated table sits in slot `VPN[k-1]` of the same table.
+        let mut reclaim_from = 1usize;
 
         for level in (0..LEVELS).rev() {
             path[level] = table;
-            levels_descended += 1;
             let index = (v >> VPN_SHIFT[level]) & INDEX_MASK;
             let entry = (*table_at(table)).entry(index);
             if level == 0 {
@@ -584,11 +589,10 @@ pub unsafe fn unmap_range(root_phys: usize, va: usize, size: usize) -> MapResult
                 break;
             }
             if entry.is_leaf() {
-                // A megapage/gigapage leaf covers this whole page; drop it.
-                // Fall through to the reclaim pass instead of bailing out: the
-                // tables above may have just gone empty, and skipping the pass
-                // is what leaves empty tables resident.
+                // A megapage/gigapage leaf covers this whole page; drop it and
+                // let the reclaim pass prune the tables above it.
                 (*table_at(table)).set_entry(index, Pte(0));
+                reclaim_from = level + 1;
                 break;
             }
             table = entry.phys();
@@ -598,8 +602,11 @@ pub unsafe fn unmap_range(root_phys: usize, va: usize, size: usize) -> MapResult
         }
 
         // Reclaim intermediate tables that just went empty, bottom-up.
-        for level in 1..levels_descended {
+        for level in reclaim_from..LEVELS {
             let parent = path[level];
+            if parent == 0 {
+                continue;
+            }
             let child_index = (v >> VPN_SHIFT[level - 1]) & INDEX_MASK;
             let child_entry = (*table_at(parent)).entry(child_index);
             if !child_entry.is_valid() || child_entry.is_leaf() {
@@ -1186,6 +1193,51 @@ mod tests {
                 map_range(root, VA_BASE, pa, 2 * PAGE_SIZE, Perms::RW_USER),
                 Err(MapError::InvalidRange)
             );
+        }
+    }
+
+    /// Unmapping a 4 KiB page covered by a 2 MiB leaf must drop only that leaf.
+    ///
+    /// The reclaim pass walks "the table holding the leaf, seen from its
+    /// parent", which for a leaf at L1 is `root[VPN[1]]`. Indexing it as if the
+    /// leaf were at L0 (`l1[VPN[0]]`) instead would free whatever table happens
+    /// to sit in that unrelated slot — a live mapping, if one is there.
+    #[test]
+    fn unmapping_a_megapage_touches_only_its_own_entry() {
+        let _g = begin();
+        let root = new_root().unwrap();
+        let va = 0x0040_0000; // L2 index 0, L1 index 2, L0 index 0.
+        let l2_index = (va >> VPN_SHIFT[2]) & INDEX_MASK;
+        let l1_index = (va >> VPN_SHIFT[1]) & INDEX_MASK;
+        // The slot the buggy pass would have used: `VPN[0]` of `va`.
+        let buggy_l1_slot = (va >> VPN_SHIFT[0]) & INDEX_MASK;
+        assert_ne!(l1_index, buggy_l1_slot);
+
+        unsafe {
+            let l1 = TEST_FRAMES.alloc_frame().unwrap();
+            (*table_at(l1)).zero();
+            (*table_at(root)).set_entry(l2_index, Pte::next_table(l1));
+
+            // A 2 MiB leaf over `va`.
+            (*table_at(l1)).set_entry(l1_index, Pte::leaf(TARGET_BASE, Perms::RW_USER));
+
+            // An empty table parked in the slot the buggy pass would pick.
+            let bystander = TEST_FRAMES.alloc_frame().unwrap();
+            (*table_at(bystander)).zero();
+            (*table_at(l1)).set_entry(buggy_l1_slot, Pte::next_table(bystander));
+
+            unmap_range(root, va, PAGE_SIZE).unwrap();
+
+            assert!(
+                !(*table_at(l1)).entry(l1_index).is_valid(),
+                "the megapage leaf must be dropped"
+            );
+            let survivor = (*table_at(l1)).entry(buggy_l1_slot);
+            assert!(
+                survivor.is_valid(),
+                "an unrelated table in the same L1 must not be freed"
+            );
+            assert_eq!(survivor.phys(), bystander);
         }
     }
 
