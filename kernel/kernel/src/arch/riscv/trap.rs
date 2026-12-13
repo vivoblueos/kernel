@@ -44,6 +44,14 @@ pub(crate) const ECALL: usize = 0xB;
 /// in M-mode, but the syscalls that matter come from user processes, so matching
 /// only cause 11 would drop every user syscall into the catch-all arm.
 pub(crate) const ECALL_FROM_U: usize = 8;
+/// Instruction access fault (cause 1): the fetch was refused before translation.
+pub(crate) const INST_ACCESS_FAULT: usize = 1;
+/// Breakpoint (cause 3): `ebreak`, or a trigger match.
+pub(crate) const BREAKPOINT: usize = 3;
+/// Load access fault (cause 5).
+pub(crate) const LOAD_ACCESS_FAULT: usize = 5;
+/// Store/AMO access fault (cause 7).
+pub(crate) const STORE_ACCESS_FAULT: usize = 7;
 /// Instruction page fault (cause 12).
 pub(crate) const INST_PAGE_FAULT: usize = 12;
 /// Load page fault (cause 13).
@@ -51,6 +59,29 @@ pub(crate) const LOAD_PAGE_FAULT: usize = 13;
 /// Store/AMO page fault (cause 15).
 pub(crate) const STORE_PAGE_FAULT: usize = 15;
 pub(crate) const MSI: usize = INTERRUPT_MASK | 0x3;
+
+/// Human-readable name for an exception cause, for the fatal-trap report.
+///
+/// Only the causes this kernel can actually take are named; anything else is
+/// reported numerically, which is still enough to look the cause up.
+fn exception_name(cause: usize) -> &'static str {
+    match cause {
+        0 => "instruction address misaligned",
+        1 => "instruction access fault",
+        2 => "illegal instruction",
+        3 => "breakpoint",
+        4 => "load address misaligned",
+        5 => "load access fault",
+        6 => "store/AMO address misaligned",
+        7 => "store/AMO access fault",
+        8 | 11 => "environment call",
+        9 => "environment call from S-mode",
+        12 => "instruction page fault",
+        13 => "load page fault",
+        15 => "store/AMO page fault",
+        _ => "unknown exception",
+    }
+}
 
 type ContextSwitcher = extern "C" fn(hook: &mut ContextSwitchHookHolder, old_sp: usize) -> usize;
 #[unsafe(naked)]
@@ -314,18 +345,28 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         // Cause 11 (M-mode) and cause 8 (U-mode) are both `ecall`; a user
         // process raising a syscall arrives as the latter.
         ECALL | ECALL_FROM_U => handle_ecall(ctx, cont),
-        // A user access with no valid translation or the wrong permissions.
-        // Demand paging and copy-on-write are not wired into this architecture
-        // yet, so a fault here is a genuine one: report it and end the offending
-        // process instead of wedging the whole machine in the catch-all arm.
+        // A user access with no valid translation, the wrong permissions, or an
+        // instruction the page tables cannot fetch. Demand paging and copy-on-
+        // write are not wired into this architecture yet, so a fault here is a
+        // genuine one: report it and end the offending process instead of
+        // wedging the whole machine in the catch-all arm.
+        //
+        // The access faults (1/5/7) belong here too. They differ from page
+        // faults only in that the address never reached translation (a PMP
+        // denial, or an address outside the implemented width) — from U-mode
+        // that is the same class of bug, and dropping it into the fatal arm
+        // would take the kernel down for a user's mistake.
         #[cfg(target_arch = "riscv64")]
-        INST_PAGE_FAULT | LOAD_PAGE_FAULT | STORE_PAGE_FAULT
+        INST_ACCESS_FAULT | LOAD_ACCESS_FAULT | STORE_ACCESS_FAULT | BREAKPOINT
+        | INST_PAGE_FAULT | LOAD_PAGE_FAULT | STORE_PAGE_FAULT
             if arch::previous_privilege() == super::MSTATUS_MPP_U =>
         {
             crate::kearly_println!(
-                "[C#{}:0x{:x}] user fault at 0x{:x} (mcause 0x{:x}) — killing process",
+                "[C#{}:0x{:x}] user {} at pc=0x{:x} addr=0x{:x} (mcause 0x{:x}) — killing process",
                 arch::current_cpu_id(),
                 Thread::id(scheduler::current_thread_ref()),
+                exception_name(mcause & 0x3f),
+                ctx.mepc,
                 mtval,
                 mcause & 0x3f
             );
@@ -343,19 +384,31 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
             handle_intc_irq(ctx, mcause, mtval);
             might_switch_context(ctx, cont)
         }
+        // Anything not handled above is a kernel bug (or a fault taken in
+        // M-mode, where no process can be blamed). Report what the hardware
+        // says and stop, rather than spinning silently: a `loop {}` here means
+        // a QEMU run that hangs with no console output at all.
         _ => {
             let t = scheduler::current_thread_ref();
             crate::kearly_println!(
-                "[C#{}:0x{:x}] Unexpected trap: context: {:?}, mcause: 0x{:x}, mtval: 0x{:x}",
+                "[C#{}:0x{:x}] fatal trap: {} (mcause 0x{:x}, mtval 0x{:x}) at pc=0x{:x}, MPP={:x}",
                 super::current_cpu_id(),
                 Thread::id(t),
-                ctx,
+                if mcause & INTERRUPT_MASK != 0 {
+                    "interrupt"
+                } else {
+                    exception_name(mcause & 0x3f)
+                },
                 mcause,
-                mtval
+                mtval,
+                ctx.mepc,
+                arch::previous_privilege() >> 11,
             );
-            loop {
-                continue;
-            }
+            // A fault taken *in* M-mode can only be a kernel defect. Page
+            // faults from U-mode already returned above, so reaching here with
+            // one means the address space of the running process is broken in
+            // a way killing the process would only hide.
+            panic!("unhandled trap on CPU {}", super::current_cpu_id());
         }
     }
 }
