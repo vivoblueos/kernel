@@ -669,9 +669,14 @@ mod tests {
     #[test]
     fn address_space_roots_are_private_and_empty() {
         use crate::mm::{kernel_phys_to_virt, kernel_space::KernelAddressSpace};
+        // The TTBR probe is AArch64-only; RV64 paging root switching goes
+        // through `satp` and the rest of this test is arch-neutral.
+        #[cfg(target_arch = "aarch64")]
         use aarch64_cpu::registers::{TTBR0_EL1, TTBR1_EL1};
+        #[cfg(target_arch = "aarch64")]
         use tock_registers::interfaces::Readable;
 
+        #[cfg(target_arch = "aarch64")]
         let before = (TTBR0_EL1.get(), TTBR1_EL1.get());
         let first = AddressSpace::new().unwrap();
         let second = AddressSpace::new().unwrap();
@@ -687,6 +692,7 @@ mod tests {
             let bytes = unsafe { core::slice::from_raw_parts(ptr, PageEntry::PAGE_SIZE) };
             assert!(bytes.iter().all(|byte| *byte == 0));
         }
+        #[cfg(target_arch = "aarch64")]
         assert_eq!((TTBR0_EL1.get(), TTBR1_EL1.get()), before);
     }
 

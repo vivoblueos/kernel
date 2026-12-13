@@ -19,6 +19,9 @@ SECTIONS
 
   .text : {
     . = ALIGN(16);
+    /* Section bounds consumed by mm::memory_bank when reserving the boot
+     * image out of the RAM banks (paging). */
+    __text_start = .;
     *(.text._start)
     *(.text .text.*)
     . = ALIGN(0x1000);
@@ -27,6 +30,7 @@ SECTIONS
 
   .rodata : {
     . = ALIGN(16);
+    __rodata_start = .;
     *(.srodata .srodata.*) /* do not need to distinguish this from .rodata */
     . = ALIGN(16);
     *(.rodata .rodata.*)
@@ -34,6 +38,7 @@ SECTIONS
 
   .data : {
     . = ALIGN(16);
+    __data_start = .;
     PROVIDE(__global_pointer$ = . + 0x800);
     *(.sdata .sdata.*) /* do not need to distinguish this from .data */
     . = ALIGN(16);

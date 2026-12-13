@@ -404,8 +404,13 @@ mod tests {
 
     #[test]
     fn user_stack_startup_public_api_keeps_cpu_tables_inactive() {
+        // TTBR0/TTBR1 exist only on AArch64; see the RV64 note in
+        // `user_stack.rs` for why the register probe is gated.
+        #[cfg(target_arch = "aarch64")]
         use aarch64_cpu::registers::{TTBR0_EL1, TTBR1_EL1};
+        #[cfg(target_arch = "aarch64")]
         use tock_registers::interfaces::Readable;
+        #[cfg(target_arch = "aarch64")]
         let before = (TTBR0_EL1.get(), TTBR1_EL1.get());
         let space = AddressSpace::new().unwrap();
         let layout = space.init_user_stack(2 * P).unwrap();
@@ -417,6 +422,7 @@ mod tests {
         assert_eq!(start.sp() % 16, 0);
         assert_eq!(read_word(&space.state.irqsave_lock(), start.sp()), 1);
         assert_eq!(space.user_stack(), Some(layout));
+        #[cfg(target_arch = "aarch64")]
         assert_eq!((TTBR0_EL1.get(), TTBR1_EL1.get()), before);
         assert_eq!(crate::arch::page::PageEntry::PAGE_SIZE, P);
     }
