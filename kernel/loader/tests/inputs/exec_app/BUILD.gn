@@ -14,6 +14,7 @@
 
 import("//build/boards/${board}.gni")
 import("//build/templates/rust.gni")
+import("//kernel/scal/features.gni")
 
 assert(defined(loader_test_relocation),
        "loader_test_relocation must be defined for the EXEC loader test app")
@@ -83,6 +84,15 @@ build_rust("loader_test_app") {
 build_rust("boot_exec_app") {
   crate_type = "bin"
   sources = [ "src/main.rs" ]
+
+  # The kernel dispatches this image's exit depending on the syscall ABI it was
+  # built for: `swi`/`dsc` speak the BlueOS numbering (`NR::ExitThread`), while
+  # `linux_abi` only routes Linux numbers (`exit` = 93). The flag lets the
+  # payload issue the number its kernel will actually dispatch.
+  cfgs = []
+  if (syscall_mode == "linux_abi") {
+    cfgs += [ "linux_abi_payload" ]
+  }
   deps = [
     "//kernel/header:blueos_header",
     "//kernel/scal:blueos_scal_swi",

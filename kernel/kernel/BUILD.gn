@@ -108,8 +108,9 @@ if (_loader_backend_enabled) {
 
 # Embed the first user ELF (`exec_app`) directly into the kernel image via
 # `include_bytes!` so `boot::init_user_app` can validate the spawn chain without
-# the FAT/virtio/VFS pipeline. Only the aarch64 virt board does this: it is the
-# only board with paging + a user-mode entry path wired end to end. The path is
+# the FAT/virtio/VFS pipeline. Boards with paging + a user-mode entry path wired
+# end to end embed it this way: qemu_virt64_aarch64 and qemu_riscv64 today. The
+# path is
 # resolved to the linked binary (`root_out_dir/bin/boot_exec_app`, the same
 # convention `postlink_action`/`gen_fat_image` use) and surfaced to rustc two
 # ways: as an `inputs` entry (so a changed ELF recompiles `blueos`) and as the
@@ -122,7 +123,7 @@ if (_loader_backend_enabled) {
 # returns a `u32` to the loader integration test. Defined before both
 # `kernel_unittest` and `blueos` so each
 # can graft the ELF path into its rustenv under the same gate.
-_exec_app_embed_enabled = board == "qemu_virt64_aarch64"
+_exec_app_embed_enabled = board == "qemu_virt64_aarch64" || board == "qemu_riscv64"
 if (_exec_app_embed_enabled) {
   _exec_app_label = "//kernel/loader/tests/inputs/exec_app:boot_exec_app"
   _exec_app_path =

@@ -15,7 +15,7 @@
 #![no_main]
 #![no_std]
 
-#[cfg(not(loader_test_exec))]
+#[cfg(all(not(loader_test_exec), not(linux_abi_payload)))]
 use blueos_header::syscalls::NR::ExitThread;
 #[cfg(not(loader_test_exec))]
 use blueos_scal::bk_syscall;
@@ -67,10 +67,17 @@ pub extern "C" fn _start() -> u32 {
 ///
 /// Only built for `boot_exec_app`; the `loader_test_app` flavour must return
 /// to the caller instead (see `_start`).
+///
+/// Under `linux_abi` the kernel routes Linux syscall numbers only
+/// (`exit` = 93) and does not dispatch the BlueOS numbering, so the payload
+/// issues the Linux number there. Both paths end the calling thread.
 #[cfg(not(loader_test_exec))]
 fn exit_thread(result: u32) -> ! {
+    #[cfg(not(linux_abi_payload))]
     bk_syscall!(ExitThread, result as usize);
-    unreachable!("ExitThread should not return");
+    #[cfg(linux_abi_payload)]
+    bk_syscall!(93usize, result as usize);
+    unreachable!("exit should not return");
 }
 
 #[panic_handler]

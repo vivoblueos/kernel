@@ -14,6 +14,20 @@
 
 board_default_toolchain = "blueos_riscv64"
 default_linker_script = "//kernel/kernel/src/boards/${board}/link.x"
+
+# User ELF load region for `exec_app`/`exec_launcher`, the payloads of the
+# loader tests and of the first user process. Both are ET_EXEC, so the link-time
+# VA is the runtime PC. It sits in the low half of the Sv39 address space
+# (< 0x4000000000), which the kernel never occupies, so it cannot collide with
+# the kernel image wherever that is loaded. Mirrors the knob that
+# qemu_virt64_aarch64.gni defines for the same payloads.
+loader_test_relocation = {
+  region = "RAM"
+  origin = "0x40000000"
+  length = "0x100000"
+  permissions = "rwx"
+}
+
 qemu_exe = "qemu-system-riscv64"
 qemu_machine = "virt"
 

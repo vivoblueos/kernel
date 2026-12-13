@@ -169,16 +169,21 @@ extern "C" fn init() {
     init_apps();
 
     // Spawn the first user-mode process once the scheduler side is ready: ELF
-    // loading, user stack and EL0 entry. Only the aarch64 virt board has the
-    // paging + user-entry path wired end to end; the ELF bytes are embedded
-    // directly into the kernel image.
+    // loading, user stack and trap return into user mode. Both architectures
+    // that USER_MODE can be enabled on (aarch64, riscv64) have the paging +
+    // user-entry path wired end to end; the ELF bytes are embedded directly
+    // into the kernel image.
     //
     // `not(test)` keeps this out of `--test` harness builds. The standalone
     // `loader_integration_test` binary has its own `main` and never enters
     // `boot::init`, so no `loader_test_exec` exclusion is needed here — and
     // that cfg is not set on the `blueos` rlib anyway (cfgs are per-crate), so
     // such a gate would be a no-op.
-    #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+    #[cfg(all(
+        user_mode,
+        not(test),
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
     init_user_app();
 
     arch::start_schedule(scheduler::schedule);
@@ -234,8 +239,23 @@ pub(crate) fn run_init_array() {
 }
 
 /// The first user ELF image, embedded into the kernel image at compile time.
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+///
+/// AArch64 boots `exec_launcher`, which `execve`s `/fat/exec_app.elf` off the
+/// populated FAT image and therefore also exercises the VFS + execve path.
+/// RV64 boots `exec_app` directly: its default runner attaches no block device,
+/// and `exec_app` needs no filesystem at all — it ends through the
+/// `ExitThread` syscall, which is the shortest observable proof that user mode
+/// is live (the syscall must arrive as `ECALL_FROM_U`, cause 8).
+#[cfg(all(user_mode, not(test), target_arch = "aarch64"))]
 static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
+#[cfg(all(user_mode, not(test), target_arch = "riscv64"))]
+static LAUNCHER_ELF: &[u8] = include_bytes!(env!("EXEC_APP_ELF_PATH"));
+
+/// argv[0] of the embedded image, matching the static above.
+#[cfg(all(user_mode, not(test), target_arch = "aarch64"))]
+const LAUNCHER_ARGV0: &[u8] = b"exec_launcher";
+#[cfg(all(user_mode, not(test), target_arch = "riscv64"))]
+const LAUNCHER_ARGV0: &[u8] = b"exec_app";
 
 /// Spawn the first user-mode process end to end.
 ///
@@ -243,21 +263,26 @@ static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 /// embedded ELF bytes to the loader pipeline to map the image into the user
 /// address space. Per path 3, the user table is activated for the duration of
 /// the pipeline so `write_image`, `zero_image`, and `CodeCache::synchronize`
-/// translate user VAs through hardware `TTBR0`, then deactivated before the
-/// thread is forged — the first context switch re-activates it and `eret`s to
-/// EL0 at the entry.
+/// translate user VAs through hardware translation, then deactivated before the
+/// thread is forged — the first context switch re-activates it and returns to
+/// user mode at the entry.
 ///
 /// Every failure is logged and skipped (no panic): a missing image or a stack
 /// shortage must not abort the kernel bring-up that already started the
 /// scheduler-bound kernel threads in [`init_apps`].
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+#[cfg(all(
+    user_mode,
+    not(test),
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
 #[inline(never)]
 fn init_user_app() {
     use crate::{
-        arch::Aarch64CodeCache, loader::adapters::SliceElfReader, mm::AddressSpaceImageAllocator,
+        loader::adapters::{KernelCodeCache, SliceElfReader},
+        mm::AddressSpaceImageAllocator,
     };
     use alloc::sync::Arc;
-    use blueos_loader::{memory::TargetAddress, profile, LoadRequest, LoadedImage};
+    use blueos_loader::{memory::TargetAddress, LoadedImage};
 
     let root = crate::process::ProcessManager::get().root_process();
     let proc = match crate::process::ProcessManager::get().create_process(Arc::downgrade(root)) {
@@ -276,7 +301,7 @@ fn init_user_app() {
         log::warn!("init_user_app: init_user_stack failed: {}", err);
         return;
     }
-    let start = match aspace.build_user_stack(&[b"exec_launcher"], &[], &[]) {
+    let start = match aspace.build_user_stack(&[LAUNCHER_ARGV0], &[], &[]) {
         Ok(start) => start,
         Err(err) => {
             log::warn!("init_user_app: build_user_stack failed: {}", err);
@@ -293,19 +318,16 @@ fn init_user_app() {
 
     // Path 3: activate the user table for the duration of the loader pipeline
     // so write_image/zero_image and CodeCache::synchronize translate user VAs
-    // through hardware TTBR0 rather than software walks. boot runs before
+    // through hardware rather than software walks. boot runs before
     // start_schedule, so this activation is a non-concurrent transient — no
-    // scheduler, no other cores, no threads can touch TTBR0 in parallel.
+    // scheduler, no other cores, no threads can touch the translation root.
     arch::switch_user_address_space(None, Some(aspace.root_address()));
 
     let loaded: LoadedImage<_> = match blueos_loader::load_elf(
         reader,
-        LoadRequest::new(
-            profile::LoadProfile::aarch64(),
-            profile::LoadLimits::DEFAULT,
-        ),
+        crate::loader::load_request(),
         AddressSpaceImageAllocator::new(aspace.clone()),
-        &mut Aarch64CodeCache::new(),
+        &mut KernelCodeCache::new(),
     ) {
         Ok(loaded) => loaded,
         Err(err) => {
@@ -317,10 +339,10 @@ fn init_user_app() {
         }
     };
 
-    // Load done: drop back to kernel-only TTBR0 (TTBR1 is unchanged). Entry
-    // extraction, kernel-stack allocation, and spawn are all kernel-side and
-    // never touch user VAs. The scheduler re-activates this table on the first
-    // context switch into the user thread.
+    // Load done: drop back to kernel-only translation (the kernel half of the
+    // table is unchanged). Entry extraction, kernel-stack allocation, and spawn
+    // are all kernel-side and never touch user VAs. The scheduler re-activates
+    // this table on the first context switch into the user thread.
     arch::switch_user_address_space(Some(aspace.root_address()), None);
 
     let entry: TargetAddress = match loaded.entry() {

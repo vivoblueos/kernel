@@ -13,5 +13,6 @@
 // limitations under the License.
 
 pub(super) mod sys_brk;
+pub(super) mod sys_exit;
 pub(super) mod sys_mmap;
 pub(super) mod sys_munmap;

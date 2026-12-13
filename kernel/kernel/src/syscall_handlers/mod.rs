@@ -716,24 +716,29 @@ fn execve_impl(
 ) -> core::ffi::c_long {
     use core::ffi::{c_char, c_long, CStr};
 
-    // Only the aarch64 path has a native code-cache backend today. RV64 has
-    // paging and user mode but no `execve` image loader yet; returning ENOSYS
-    // keeps the call well-defined until the native backend lands.
-    #[cfg(not(all(paging, enable_vfs, target_arch = "aarch64")))]
+    // The loader backend and the native code cache are arch-neutral: the profile
+    // comes from `loader::load_request()` and the cache is `KernelCodeCache`,
+    // which does `fence.i` on RISC-V and D-/I-cache maintenance on AArch64. Any
+    // configuration with paging + VFS + USER_MODE can therefore replace its
+    // image; everything else keeps ENOSYS rather than pretending to load.
+    #[cfg(not(all(paging, enable_vfs, user_mode)))]
     {
         -(libc::ENOSYS as c_long)
     }
-    #[cfg(all(paging, enable_vfs, target_arch = "aarch64"))]
+    #[cfg(all(paging, enable_vfs, user_mode))]
     {
         use crate::{
-            arch::{self, Aarch64CodeCache},
-            loader::adapters::VfsElfReader,
+            arch,
+            loader::{
+                adapters::{KernelCodeCache, VfsElfReader},
+                load_request,
+            },
             mm::AddressSpaceImageAllocator,
             process::current_process,
             vfs,
         };
         use alloc::{sync::Arc, vec, vec::Vec};
-        use blueos_loader::{memory::TargetAddress, profile, LoadRequest};
+        use blueos_loader::memory::TargetAddress;
 
         // --- 1. Copy path / argv / envp out of user memory -----------------
         if path.is_null() {
@@ -804,12 +809,9 @@ fn execve_impl(
 
         let loaded = match blueos_loader::load_elf(
             reader,
-            LoadRequest::new(
-                profile::LoadProfile::aarch64(),
-                profile::LoadLimits::DEFAULT,
-            ),
+            load_request(),
             AddressSpaceImageAllocator::new(new_aspace.clone()),
-            &mut Aarch64CodeCache::new(),
+            &mut KernelCodeCache::new(),
         ) {
             Ok(l) => l,
             Err(err) => {
@@ -1279,6 +1281,7 @@ syscall_table! {
 
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
 syscall_table! {
+    (Exit, sys_exit),
     (Mmap, sys_mmap),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
