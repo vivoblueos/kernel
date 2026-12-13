@@ -142,6 +142,7 @@ pub(crate) unsafe extern "C" fn trap_entry() {
         s11 = const offset_of!(Context, s11),
         mepc = const offset_of!(Context, mepc),
         mscratch = const offset_of!(Context, mscratch),
+        mstatus = const offset_of!(Context, mstatus),
     )
 }
 
@@ -288,6 +289,15 @@ fn might_switch_context(from: &Context, ra: usize) -> usize {
 
 extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: usize) -> usize {
     debug_assert!(!super::local_irq_enabled());
+    // Publish the frame for handlers that do not receive it directly (`execve`
+    // repoints it to return into the new image). Only a U-mode trap needs this,
+    // and gating on it also keeps a nested kernel trap — an interrupt taken
+    // while a syscall runs with IRQs enabled — from overwriting the pointer to
+    // the frame the syscall is about to rewrite.
+    #[cfg(target_arch = "riscv64")]
+    if arch::previous_privilege() == super::MSTATUS_MPP_U {
+        super::set_current_trap_frame(ctx as *mut Context as usize);
+    }
     let sp = ctx as *const _ as usize;
     match mcause & (INTERRUPT_MASK | 0x3f) {
         #[cfg(has_plic)]

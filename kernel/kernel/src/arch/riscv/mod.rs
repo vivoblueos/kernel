@@ -32,7 +32,7 @@ use core::{
     cell::Cell,
     intrinsics::unlikely,
     mem::offset_of,
-    sync::atomic::{compiler_fence, Ordering},
+    sync::atomic::{compiler_fence, AtomicUsize, Ordering},
 };
 pub use trap::*;
 
@@ -45,17 +45,48 @@ pub(crate) const MSTATUS_MPP_MASK: usize = 0b11 << 11;
 pub(crate) const MSTATUS_MPP_U: usize = 0b00 << 11;
 pub(crate) const MSTATUS_MPP_S: usize = 0b01 << 11;
 pub(crate) const MSTATUS_MPP_M: usize = 0b11 << 11;
+/// `mstatus` for the first `mret` into U-mode.
+///
+/// `MPP = U` is what actually drops the privilege level — `mret` returns to the
+/// mode named there, and it defaults to M-mode after `bootstrap` set it. `MPIE`
+/// is set because `mret` reloads `MIE` from it; without it the new process could
+/// never be preempted by the timer.
+pub(crate) const USER_MSTATUS: usize = MSTATUS_MPP_U | MSTATUS_MPIE;
+// A typo here would silently put the "user" program back in M-mode, where the
+// page table is ignored and every CSR is writable, so check it at compile time.
+const _: () = assert!(USER_MSTATUS & MSTATUS_MPP_MASK == MSTATUS_MPP_U);
 pub(crate) const MIE_SSIE: usize = 1 << 1;
 pub(crate) const MIE_MSIE: usize = 1 << 3;
 pub(crate) const MIE_STIE: usize = 1 << 5;
 pub(crate) const MIE_MTIE: usize = 1 << 7;
 pub(crate) const MIE_SEIE: usize = 1 << 9;
 pub(crate) const MIE_MEIE: usize = 1 << 11;
-// We haven't supported supervisor mode and user mode yet.
 
 // FIXME: We don't need atomic here.
 static mut PENDING_SWITCH_CONTEXT: [Cell<bool>; NUM_CORES] =
     [const { Cell::new(false) }; NUM_CORES];
+
+/// The `Context` this hart built in `trap_entry`, one slot per hart.
+///
+/// `execve` has to repoint the *live* frame from deep inside the syscall
+/// handler, and deriving its address from the thread's stack bounds only works
+/// while the thread builder happens to leave exactly one alignment unit of
+/// slack above it — one extra field in `Context` and the arithmetic is silently
+/// off, which shows up as `execve` writing over the handler's own stack.
+/// Recording the pointer where it is actually created cannot drift.
+static CURRENT_TRAP_FRAME: [AtomicUsize; NUM_CORES] = [const { AtomicUsize::new(0) }; NUM_CORES];
+
+/// Publish the frame `trap_entry` just built on this hart.
+#[inline]
+pub(crate) fn set_current_trap_frame(frame: usize) {
+    CURRENT_TRAP_FRAME[current_cpu_id()].store(frame, Ordering::Relaxed);
+}
+
+/// The frame `trap_entry` built on this hart, or null outside a trap.
+#[inline]
+pub(crate) fn current_trap_frame() -> *mut Context {
+    CURRENT_TRAP_FRAME[current_cpu_id()].load(Ordering::Relaxed) as *mut Context
+}
 
 #[inline]
 pub(crate) extern "C" fn pend_switch_context() {
@@ -254,6 +285,8 @@ macro_rules! set_mstatus_mie {
 macro_rules! rv_restore_context {
     () => {
         "
+        ld t0, {mstatus}(sp)
+        csrw mstatus, t0
         ld t0, {mscratch}(sp)
         csrw mscratch, t0
         ld t0, {mepc}(sp)
@@ -296,6 +329,8 @@ macro_rules! rv_restore_context {
 macro_rules! rv_restore_context {
     () => {
         "
+        lw t0, {mstatus}(sp)
+        csrw mstatus, t0
         lw t0, {mscratch}(sp)
         csrw mscratch, t0
         lw t0, {mepc}(sp)
@@ -371,6 +406,14 @@ macro_rules! rv_save_context {
         sd t0, {mepc}(sp)
         csrr t0, mscratch
         sd t0, {mscratch}(sp)
+        csrr t0, mstatus
+        sd t0, {mstatus}(sp)
+        // Clear `mscratch` once the user `sp` is safely in the frame: a
+        // *synchronous* trap raised while handling this one (bad kernel
+        // pointer, misaligned access) would otherwise still see the non-zero
+        // value, mistake itself for a U-mode trap and switch onto the user
+        // stack — writing the saved kernel context into user-writable memory.
+        csrw mscratch, zero
         "
     };
 }
@@ -413,6 +456,9 @@ macro_rules! rv_save_context {
         sw t0, {mepc}(sp)
         csrr t0, mscratch
         sw t0, {mscratch}(sp)
+        csrr t0, mstatus
+        sw t0, {mstatus}(sp)
+        csrw mscratch, zero
         "
     };
 }
@@ -602,11 +648,26 @@ pub(crate) struct Context {
     /// before `mret`. Saving it in the frame is what makes that recoverable
     /// across a context switch.
     ///
-    /// It occupies the slot that used to be pure alignment padding, so
-    /// `size_of::<Context>()` is unchanged on both 32-bit (128 B) and 64-bit
-    /// (256 B) targets and every `addi sp, sp, -{stack_size}` in the trap path
-    /// keeps the stack 16-byte aligned.
+    /// It reuses the slot that used to be pure alignment padding. With
+    /// `mstatus` below the struct is 136 B on rv32 (8-aligned) and 272 B on
+    /// rv64 (16-aligned, a whole number of 16-byte units, so `repr(C, align(16))`
+    /// adds no hidden tail) and every `addi sp, sp, -{stack_size}` in the trap
+    /// path keeps the stack aligned.
     pub mscratch: usize,
+    /// `mstatus` as it was when the trap landed.
+    ///
+    /// `MPP` is the privilege `mret` returns to, and it is **global** hardware
+    /// state, not thread state: the trap overwrites it, and a context switch
+    /// between handler and return would otherwise carry the outgoing thread's
+    /// privilege into the incoming one — a kernel thread resuming in U-mode on
+    /// a user page table, or a user thread resuming in M-mode with no
+    /// translation at all. Saving it in the frame is what makes the privilege
+    /// part of the thread's context.
+    ///
+    /// The value is exactly what `mret` needs back: `MIE` cleared (hardware does
+    /// that on trap), `MPIE` holding the pre-trap `MIE`, `MPP` holding the
+    /// pre-trap privilege.
+    pub mstatus: usize,
 }
 
 #[repr(C, align(16))]
@@ -622,6 +683,9 @@ impl Context {
     #[inline]
     pub(crate) fn init(&mut self) -> &mut Self {
         self.gp = Self::__global_pointer();
+        // First entry of a kernel thread: `mret` must land back in M-mode with
+        // interrupts enabled (`mret` reloads `MIE` from `MPIE`).
+        self.mstatus = MSTATUS_MPP_M | MSTATUS_MPIE;
         self
     }
 
@@ -670,6 +734,12 @@ impl Context {
         self.init();
         self.mepc = pc;
         self.mscratch = sp;
+        // `mret` returns to `MPP` and reloads `MIE` from `MPIE`. Without this
+        // the thread would enter U-mode... never: `MPP` would still hold the
+        // M-mode value `bootstrap` left, and the "user" program would run with
+        // full machine privileges — `satp` ignored, PMP not checked, every CSR
+        // writable. The whole privilege boundary would be decoration.
+        self.mstatus = USER_MSTATUS;
         self
     }
 
@@ -683,6 +753,7 @@ impl Context {
         *self = Self {
             mepc: entry,
             mscratch: stack,
+            mstatus: USER_MSTATUS,
             ..Self::default()
         };
     }
@@ -693,21 +764,16 @@ impl Context {
         unimplemented!("user image replacement is not supported on 32-bit RISC-V")
     }
 
-    /// Locate the live U-mode syscall-return frame on the current thread's
-    /// kernel stack.
+    /// The live U-mode syscall-return frame on this hart.
     ///
-    /// `trap_entry` builds the frame at the top of the kernel stack (the trap
-    /// entry swapped `sp` there), so the same layout can be recovered from the
-    /// thread's stack bounds without threading a pointer through the scheduler.
+    /// `trap_entry` records the pointer it built; this only reads it. Deriving
+    /// the address from stack bounds instead would depend on the thread
+    /// builder's padding, which changes the moment `Context` grows a field.
     #[cfg(target_arch = "riscv64")]
     pub(crate) fn current_el0_svc_frame() -> *mut Context {
-        let current = crate::scheduler::current_thread();
-        let top = current.stack_base() + current.stack_size();
-        let align = core::mem::align_of::<Context>();
-        let size = core::mem::size_of::<Context>();
-        let base = top - (size + align);
-        let padding = (align - base % align) % align;
-        (base + padding) as *mut Context
+        let frame = current_trap_frame();
+        debug_assert!(!frame.is_null(), "no trap frame on this hart");
+        frame
     }
 }
 
