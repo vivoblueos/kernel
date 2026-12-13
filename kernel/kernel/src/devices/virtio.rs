@@ -107,7 +107,25 @@ unsafe impl Hal for VirtioHal {
     fn dma_alloc(pages: usize, _direction: BufferDirection) -> (PhysAddr, NonNull<u8>) {
         debug_assert!(pages > 0);
         let layout = Layout::from_size_align(pages * PAGE_SIZE, PAGE_SIZE).unwrap();
-        #[cfg(paging)]
+        #[cfg(all(paging, target_arch = "riscv64"))]
+        {
+            // RV64 keeps every physical frame in the buddy heap; the boot
+            // first-fit pool is never seeded there (`boot::init_frames` is
+            // compiled out together with `allocator_buddy`), so asking it for
+            // DMA memory returns `None` and the alloc-error handler kills the
+            // boot the moment a virtio device is present. Buddy orders are
+            // powers of two, which is exactly the one-run guarantee a device
+            // queue needs.
+            let physical = crate::allocator::frame::alloc_pages_phys(pages)
+                .unwrap_or_else(|| handle_alloc_error(layout));
+            let ptr = kernel_phys_to_virt(PhysicalAddress::new(physical)).into_raw() as *mut u8;
+            // SAFETY: the run is exclusively owned by the caller of `dma_alloc`
+            // and already zeroed by the allocator; `kernel_phys_to_virt` is the
+            // identity on this port, and `layout.size() <= pages * PAGE_SIZE`
+            // stays inside the run.
+            (physical, NonNull::new(ptr).unwrap())
+        }
+        #[cfg(all(paging, not(target_arch = "riscv64")))]
         {
             let physical = crate::mm::paging::first_fit::FirstFitFrameAllocator::instance()
                 .alloc_frames(pages)
@@ -135,7 +153,13 @@ unsafe impl Hal for VirtioHal {
     }
 
     unsafe fn dma_dealloc(paddr: PhysAddr, vaddr: NonNull<u8>, pages: usize) -> i32 {
-        #[cfg(paging)]
+        #[cfg(all(paging, target_arch = "riscv64"))]
+        unsafe {
+            // The block length is a power of two, so the free side recovers the
+            // order from buddy metadata instead of trusting `pages`.
+            crate::allocator::frame::free_pages_phys(paddr);
+        }
+        #[cfg(all(paging, not(target_arch = "riscv64")))]
         unsafe {
             crate::mm::paging::first_fit::FirstFitFrameAllocator::instance()
                 .free_frames(PhysicalAddress::new(paddr), pages)

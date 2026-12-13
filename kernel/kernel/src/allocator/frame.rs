@@ -129,6 +129,54 @@ pub unsafe fn free_frame_phys(phys: usize) {
     unsafe { <BuddyFrameAlloc as FrameAllocator>::free_frame(&BUDDY_FRAME_ALLOC, phys) }
 }
 
+/// The buddy order that holds `pages` 4 KiB frames.
+///
+/// Buddy hands out powers of two, so a request is rounded up: two pages become
+/// an order-1 block of four. `None` for an empty request.
+pub const fn order_for_pages(pages: usize) -> Option<usize> {
+    if pages == 0 {
+        return None;
+    }
+    Some(pages.next_power_of_two().trailing_zeros() as usize)
+}
+
+/// Allocate a zeroed, physically contiguous run of at least `pages` frames.
+///
+/// The block is `1 << order_for_pages(pages)` frames long, which is what a DMA
+/// buffer needs: the device is programmed with one physical base address. The
+/// returned address is a physical address; the caller reaches it through the
+/// identity `kernel_phys_to_virt`.
+pub fn alloc_pages_phys(pages: usize) -> Option<usize> {
+    let order = order_for_pages(pages)?;
+    let phys = BUDDY_ALLOC.alloc_pages_phys_addr(order)?;
+    // Buddy recycles blocks with their previous contents. A DMA buffer must
+    // start zeroed: a driver that trusts a zeroed queue descriptor would
+    // otherwise follow whatever the last owner left behind.
+    //
+    // Writing through a physical address is sound here because the kernel runs
+    // in M-mode, which is never translated, and `CONFIG_KERNEL_VIRT_OFFSET` is
+    // zero, so the identity mapping applies.
+    unsafe {
+        core::ptr::write_bytes(phys as *mut u8, 0, PAGE_SIZE << order);
+    }
+    Some(phys)
+}
+
+/// Release a run obtained from [`alloc_pages_phys`].
+///
+/// # Safety
+///
+/// `phys` must come from [`alloc_pages_phys`], must not be reachable from live
+/// page tables or a device, and must be released exactly once. The order is
+/// recovered from buddy metadata, so a caller need not remember it.
+pub unsafe fn free_pages_phys(phys: usize) {
+    unsafe {
+        // `None` means buddy does not own this address, which the safety
+        // contract above already excludes; there is no recovery to attempt.
+        let _ = BUDDY_ALLOC.free_pages_phys_addr_unknown_order(phys);
+    }
+}
+
 /// Adapter that lets the shared `mm::paging` mapper draw frames from the buddy
 /// allocator.
 ///
@@ -187,5 +235,25 @@ unsafe impl crate::mm::paging::FrameAllocator for &'static BuddyPagingAlloc {
     fn usage(&self) -> crate::mm::paging::FrameUsage {
         let info = BUDDY_ALLOC.memory_info();
         crate::mm::paging::FrameUsage::new(info.used_pages, info.total_pages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_for_pages;
+    // The kernel's test image runs its own harness (`test_runner` in lib.rs),
+    // so `#[test]` must be this attribute: the builtin one pulls libtest and
+    // std into a `#![no_std]` crate and collides with its `panic_handler`.
+    use blueos_test_macro::test;
+
+    #[test]
+    fn order_rounds_up_to_the_next_power_of_two() {
+        assert_eq!(order_for_pages(0), None);
+        assert_eq!(order_for_pages(1), Some(0));
+        assert_eq!(order_for_pages(2), Some(1));
+        assert_eq!(order_for_pages(3), Some(2), "3 pages need a 4-page block");
+        assert_eq!(order_for_pages(4), Some(2));
+        assert_eq!(order_for_pages(5), Some(3));
+        assert_eq!(order_for_pages(512), Some(9));
     }
 }
