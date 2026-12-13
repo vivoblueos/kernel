@@ -534,28 +534,44 @@ impl Context {
 /// from `a1` benefits all RV64 platforms, not just QEMU. RV32 does not enable
 /// virtio, so this whole facility is gated out there and `bootstrap` stays
 /// byte-for-byte unchanged on RV32.
+/// An `AtomicUsize` rather than `static mut`: every hart stores the same DTB
+/// address during boot, and `static mut` would be a data race under Rust's
+/// memory model on an SMP (`-smp 32`) machine. Relaxed ordering is enough —
+/// publication happens-before `init()` runs, and the value is written once.
 #[cfg(target_arch = "riscv64")]
-static mut BOOT_DTB_ADDR: usize = 0;
+static BOOT_DTB_ADDR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// Return the boot-time device-tree blob address captured from `a1`.
 #[cfg(target_arch = "riscv64")]
 pub(crate) fn boot_dtb_addr() -> *const u8 {
-    unsafe { BOOT_DTB_ADDR as *const u8 }
+    BOOT_DTB_ADDR.load(core::sync::atomic::Ordering::Relaxed) as *const u8
 }
 
+/// RV64 entry: the boot protocol passes `a0 = hart id`, `a1 = DTB address`.
+/// Taking them as `extern "C"` parameters makes the compiler load `a1` as the
+/// second argument — no inline asm hard-references a caller-saved register,
+/// which the compiler is free to clobber in the prologue. `arch_bootstrap!`
+/// reaches `call bootstrap` having touched only gp/sp/t0/t1, so a0/a1 are
+/// exactly what firmware left. Each hart stores the same value atomically.
+#[cfg(target_arch = "riscv64")]
+pub(crate) extern "C" fn bootstrap(_hart_id: usize, dtb: usize) {
+    BOOT_DTB_ADDR.store(dtb, core::sync::atomic::Ordering::Relaxed);
+    bootstrap_csr_setup();
+}
+
+/// RV32 entry: unchanged from the original — no DTB capture, no parameters,
+/// so the generated code is byte-for-byte identical on 32-bit targets.
+#[cfg(not(target_arch = "riscv64"))]
 pub(crate) extern "C" fn bootstrap() {
-    // RV64 only: capture the DTB pointer in a1 before the asm below can
-    // reassign it. `arch_bootstrap!` reaches here touching only gp/sp/t0/t1.
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!(
-            "la {t}, {slot}",
-            "sd a1, 0({t})",
-            t = out(reg) _,
-            slot = sym BOOT_DTB_ADDR,
-            options(nostack),
-        );
-    }
+    bootstrap_csr_setup();
+}
+
+/// Shared CSR setup, inlined into each `bootstrap` above. Kept as a separate
+/// `#[inline(always)]` fn only to avoid duplicating the asm blocks; it emits
+/// no stand-alone symbol and each caller gets the original instruction sequence.
+#[inline(always)]
+fn bootstrap_csr_setup() {
     #[cfg(has_mie)]
     unsafe {
         core::arch::asm!(

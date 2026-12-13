@@ -120,14 +120,19 @@ extern "C" fn init() {
         // SAFETY: The FDT pointer came from the bootloader/firmware and is
         // valid for the kernel's lifetime; this is the only place we use it.
         // Some RV64 test images (e.g. loader_unittest) use an entry path that
-        // does not go through `bootstrap`, so a1 is not captured there;
-        // tolerate a missing/invalid FDT by skipping virtio instead of
-        // panicking. Other architectures keep the original strict behavior.
+        // does not go through `bootstrap`, so a1 is not captured there and the
+        // slot stays null. Check null *before* dereferencing: `Fdt::from_ptr`
+        // reads the header at the pointer to verify its magic, and depending
+        // on "reading address 0 returns zeros" to fail gracefully is a
+        // platform accident, not a contract. Other architectures keep the
+        // original strict behavior.
         #[cfg(target_arch = "riscv64")]
-        if let Ok(fdt) = unsafe { Fdt::from_ptr(fdt_addr) } {
+        if fdt_addr.is_null() {
+            log::warn!("No DTB address from a1; skipping virtio init");
+        } else if let Ok(fdt) = unsafe { Fdt::from_ptr(fdt_addr) } {
             virtio::init_virtio(&fdt);
         } else {
-            log::warn!("No valid FDT from a1; skipping virtio init");
+            log::warn!("Invalid FDT from a1; skipping virtio init");
         }
         #[cfg(not(target_arch = "riscv64"))]
         {
