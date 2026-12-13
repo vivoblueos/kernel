@@ -28,6 +28,21 @@ import asyncio
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
 
+# Lines emitted by the runner (`dd`) or by QEMU itself rather than by the
+# guest. They do not prove that the kernel reached userspace, so counting them
+# as progress would suppress the no-guest-output retry when an otherwise
+# silent boot merely printed a QEMU warning first.
+_HOST_OUTPUT_PATTERNS = (
+    re.compile(r'^\d+\+\d+ records (in|out)$'),
+    re.compile(r'^\d+ bytes \([^)]*\) copied,'),
+    re.compile(r'^qemu(?:-[a-z0-9_-]+)?:'),
+)
+
+
+def is_host_output(line):
+    stripped = line.strip()
+    return any(pattern.match(stripped) for pattern in _HOST_OUTPUT_PATTERNS)
+
 
 class Rule(object):
 
@@ -210,15 +225,11 @@ class Checker(object):
                     if not output_line:
                         break
                     output_line = output_line.decode(errors='replace')
-                    # `dd` prints its records-in/out and byte-count summaries
-                    # before exec'ing QEMU. Everything else is treated as guest
-                    # progress; a false positive here only suppresses a retry,
-                    # it never changes an assertion verdict.
-                    stripped = output_line.strip()
-                    launcher_output = (
-                        re.match(r'^\d+\+\d+ records (in|out)$', stripped)
-                        or re.match(r'^\d+ bytes \([^)]*\) copied,', stripped))
-                    if not launcher_output:
+                    # Ignore the launcher's `dd` summary and QEMU's own
+                    # warnings when deciding whether the guest made progress.
+                    # A false positive here only suppresses a retry; it never
+                    # changes an assertion verdict.
+                    if not is_host_output(output_line):
                         self.guest_output_lines += 1
                     sys.stdout.write(output_line)
                     sys.stdout.flush()

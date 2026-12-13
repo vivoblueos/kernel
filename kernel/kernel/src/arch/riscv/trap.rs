@@ -228,6 +228,16 @@ fn handle_ecall_switch(from: &Context, ra: usize) -> usize {
 #[inline(never)]
 extern "C" fn handle_ecall(ctx: &mut Context, cont: usize) -> usize {
     let sp = ctx as *const _ as usize;
+    // `ecall` is a 32-bit instruction even when the C extension is present:
+    // the compressed encoding space has `c.ebreak` but no `c.ecall` (see the
+    // RISC-V opcode tables, `rv_c`). Both the kernel's `NR_SWITCH` wrapper and
+    // user syscall stubs therefore trap on a 4-byte `ecall` (which may sit at
+    // a 2-byte-aligned PC among compressed instructions) and must resume at
+    // `mepc + 4`. Do not "generalize" this to +2/+4 by decoding the opcode at
+    // `mepc`: M-mode is untranslated, so a user VA is not the kernel physical
+    // address of that instruction. If a future extension adds a compressed
+    // call instruction, obtain its length from trap metadata or a translated
+    // read of the interrupted page instead of dereferencing `mepc` directly.
     ctx.mepc += 4;
     if ctx.a7 == NR_SWITCH {
         // `NR_SWITCH` is the scheduler's private ecall, not a syscall: `a0` is
