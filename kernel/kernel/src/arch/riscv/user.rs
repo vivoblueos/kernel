@@ -88,7 +88,14 @@ pub(crate) fn switch_user_address_space(
     prev: Option<PhysicalAddress>,
     next: Option<PhysicalAddress>,
 ) {
-    let _ = prev;
+    // Same root (including the common kernel-thread → kernel-thread case, both
+    // `None`) means `satp` already holds the right table. Writing it and
+    // flushing the whole TLB on every preemption buys nothing: `sfence.vma
+    // zero, zero` invalidates every entry of every ASID, and with ASIDs unused
+    // (always 0) a kernel-only workload would pay it once per tick per hart.
+    if prev == next {
+        return;
+    }
     let satp = match next {
         Some(root) => mmu::satp_sv39(root.into_raw()),
         // Bare mode: no translation, which is all M-mode needs and what a
