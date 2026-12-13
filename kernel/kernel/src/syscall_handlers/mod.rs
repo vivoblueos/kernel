@@ -867,6 +867,11 @@ fn execve_impl(
         let new_aspace_root = new_aspace.root_address();
         let _old_aspace = proc.replace_address_space(new_aspace);
 
+        #[cfg(target_arch = "riscv64")]
+        let frame = current.initial_context_ptr();
+        // AArch64 keeps its own stack-top convention; do not reuse the RV64
+        // arithmetic until its frame layout has been measured separately.
+        #[cfg(target_arch = "aarch64")]
         let frame = arch::Context::current_el0_svc_frame();
         unsafe { &mut *frame }.replace_current_user_image(pc, sp);
 

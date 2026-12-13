@@ -23,8 +23,7 @@
 //! `boot::boot_dtb_addr`, ...) resolves exactly as before.
 
 use super::{
-    bootstrap_csr_setup, current_cpu_id, mmu, pmp, Context, MSTATUS_MPIE, MSTATUS_MPP_MASK,
-    MSTATUS_MPP_U, NUM_CORES,
+    bootstrap_csr_setup, mmu, pmp, Context, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_U,
 };
 use crate::mm::PhysicalAddress;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -39,28 +38,6 @@ pub(crate) const USER_MSTATUS: usize = MSTATUS_MPP_U | MSTATUS_MPIE;
 // A typo here would silently put the "user" program back in M-mode, where the
 // page table is ignored and every CSR is writable, so check it at compile time.
 const _: () = assert!(USER_MSTATUS & MSTATUS_MPP_MASK == MSTATUS_MPP_U);
-
-/// The `Context` this hart built in `trap_entry`, one slot per hart.
-///
-/// `execve` has to repoint the *live* frame from deep inside the syscall
-/// handler, and deriving its address from the thread's stack bounds only works
-/// while the thread builder happens to leave exactly one alignment unit of
-/// slack above it — one extra field in `Context` and the arithmetic is silently
-/// off, which shows up as `execve` writing over the handler's own stack.
-/// Recording the pointer where it is actually created cannot drift.
-static CURRENT_TRAP_FRAME: [AtomicUsize; NUM_CORES] = [const { AtomicUsize::new(0) }; NUM_CORES];
-
-/// Publish the frame `trap_entry` just built on this hart.
-#[inline]
-pub(crate) fn set_current_trap_frame(frame: usize) {
-    CURRENT_TRAP_FRAME[current_cpu_id()].store(frame, Ordering::Relaxed);
-}
-
-/// The frame `trap_entry` built on this hart, or null outside a trap.
-#[inline]
-pub(crate) fn current_trap_frame() -> *mut Context {
-    CURRENT_TRAP_FRAME[current_cpu_id()].load(Ordering::Relaxed) as *mut Context
-}
 
 /// The privilege level the interrupted context was running at.
 ///
@@ -142,6 +119,12 @@ impl Context {
         self
     }
 
+    /// Replace this thread's initial saved context for `execve`.
+    ///
+    /// The caller obtains it from the current thread's stack rather than from
+    /// a per-hart slot: the syscall handler may block in VFS/loader I/O and
+    /// resume on another hart, and a nested trap must not overwrite the frame
+    /// that the eventual `mret` returns through.
     pub(crate) fn replace_current_user_image(&mut self, entry: usize, stack: usize) {
         // `execve` does not return: it repoints this saved frame instead, so the
         // `mret` that ends the syscall lands at the new program's entry on its
@@ -154,17 +137,6 @@ impl Context {
             mstatus: USER_MSTATUS,
             ..Self::default()
         };
-    }
-
-    /// The live U-mode syscall-return frame on this hart.
-    ///
-    /// `trap_entry` records the pointer it built; this only reads it. Deriving
-    /// the address from stack bounds instead would depend on the thread
-    /// builder's padding, which changes the moment `Context` grows a field.
-    pub(crate) fn current_el0_svc_frame() -> *mut Context {
-        let frame = current_trap_frame();
-        debug_assert!(!frame.is_null(), "no trap frame on this hart");
-        frame
     }
 }
 

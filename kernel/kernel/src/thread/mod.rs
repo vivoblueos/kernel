@@ -789,36 +789,69 @@ impl Thread {
         saved_sp - core::mem::size_of::<Context>()
     }
 
-    /// High address
-    /// ------------------------------ <--- stack.top() (below any reserved payload)
-    /// | optional align gap (0..A)  |
-    /// ------------------------------
-    /// | Context for current thread |
-    /// ------------------------------ <--- saved_sp (initial SP)
-    /// |       stack region         |     (stack grows down)
-    /// |           ...              |
-    /// ------------------------------ <--- guard upper bound (if enabled)
-    /// | stack guard region         |     (optional, usually no-access)
-    /// ------------------------------ <--- stack.base()
-    /// Low address
-    /// FIXME: If an exception happens when SP is very close to (or already inside)
-    /// the guard, hardware exception stacking (cortex-m) may touch this no-access region
-    /// and trigger MemManage (for example DACCVIOL/MSTKERR); if fault handling
-    /// cannot proceed, the fault may escalate to HardFault.
+    /// Region reserved for the thread's initial saved [`arch::Context`].
+    ///
+    /// Keep the reservation and the alignment adjustment in one place: both
+    /// [`Thread::init`] and `execve` must derive the same address, otherwise
+    /// replacing the live syscall frame can overwrite the handler's own stack.
+    pub(crate) fn initial_context_region(&self) -> Region {
+        let size = core::mem::size_of::<arch::Context>();
+        let top = self.stack.top() as usize;
+        // RV64 stacks and `Context` are both 16-byte aligned, so the initial
+        // frame ends exactly at the stack top; no extra alignment slot is
+        // needed and `top - size_of::<Context>()` is its precise address.
+        #[cfg(target_arch = "riscv64")]
+        let reservation = size;
+        // Other architectures retain their historical reservation and stack
+        // convention until their own trap-return layout is measured.
+        #[cfg(not(target_arch = "riscv64"))]
+        let reservation = size + core::mem::align_of::<arch::Context>();
+        let base = top
+            .checked_sub(reservation)
+            .expect("thread stack is too small for its initial context");
+        Region {
+            base,
+            size: reservation,
+        }
+    }
+
+    /// Address of the initial saved context created by [`Thread::init`].
+    ///
+    /// Unlike a per-hart pointer, this remains correct after the syscall
+    /// handler blocks and the thread migrates to another hart. A nested trap
+    /// uses a lower address on the same kernel stack and therefore never
+    /// changes the initial frame.
+    pub(crate) fn initial_context_ptr(&self) -> *mut arch::Context {
+        let region = self.initial_context_region();
+        #[cfg(target_arch = "riscv64")]
+        {
+            debug_assert_eq!(region.base % core::mem::align_of::<arch::Context>(), 0);
+            region.base as *mut arch::Context
+        }
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            let align = core::mem::align_of::<arch::Context>();
+            let padding = (align - region.base % align) % align;
+            let ptr = region.base + padding;
+            debug_assert_eq!(ptr % align, 0);
+            debug_assert!(ptr + core::mem::size_of::<arch::Context>() <= region.base + region.size);
+            ptr as *mut arch::Context
+        }
+    }
+
     pub(crate) fn init(&mut self, stack: Stack, entry: Entry) -> &mut Self {
         unsafe { self.set_state(IDLE) };
         self.stack = stack;
-        // TODO: Stack sanity check.
-        let maybe_sp = self.stack.top() as usize
-            - (core::mem::size_of::<arch::Context>() + core::mem::align_of::<arch::Context>());
+        let region = self.initial_context_region();
         self.acquired_mutexes.irqsave_write().init();
 
-        let region = Region {
-            base: maybe_sp,
-            size: core::mem::size_of::<arch::Context>() + core::mem::align_of::<arch::Context>(),
-        };
         let mut builder = RegionalObjectBuilder::new(region);
         let ctx = unsafe { builder.zeroed_after_start::<arch::Context>().unwrap() };
+        debug_assert_eq!(
+            ctx as *mut arch::Context,
+            self.initial_context_ptr(),
+            "initial context location drifted from its stack reservation"
+        );
 
         // TODO: We should provide the thread a more rusty environment
         // to run the function safely.

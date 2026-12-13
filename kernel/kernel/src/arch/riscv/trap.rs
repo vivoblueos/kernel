@@ -44,20 +44,6 @@ pub(crate) const ECALL: usize = 0xB;
 /// in M-mode, but the syscalls that matter come from user processes, so matching
 /// only cause 11 would drop every user syscall into the catch-all arm.
 pub(crate) const ECALL_FROM_U: usize = 8;
-/// Instruction access fault (cause 1): the fetch was refused before translation.
-pub(crate) const INST_ACCESS_FAULT: usize = 1;
-/// Breakpoint (cause 3): `ebreak`, or a trigger match.
-pub(crate) const BREAKPOINT: usize = 3;
-/// Load access fault (cause 5).
-pub(crate) const LOAD_ACCESS_FAULT: usize = 5;
-/// Store/AMO access fault (cause 7).
-pub(crate) const STORE_ACCESS_FAULT: usize = 7;
-/// Instruction page fault (cause 12).
-pub(crate) const INST_PAGE_FAULT: usize = 12;
-/// Load page fault (cause 13).
-pub(crate) const LOAD_PAGE_FAULT: usize = 13;
-/// Store/AMO page fault (cause 15).
-pub(crate) const STORE_PAGE_FAULT: usize = 15;
 pub(crate) const MSI: usize = INTERRUPT_MASK | 0x3;
 
 /// Human-readable name for an exception cause, for the fatal-trap report.
@@ -320,15 +306,6 @@ fn might_switch_context(from: &Context, ra: usize) -> usize {
 
 extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: usize) -> usize {
     debug_assert!(!super::local_irq_enabled());
-    // Publish the frame for handlers that do not receive it directly (`execve`
-    // repoints it to return into the new image). Only a U-mode trap needs this,
-    // and gating on it also keeps a nested kernel trap — an interrupt taken
-    // while a syscall runs with IRQs enabled — from overwriting the pointer to
-    // the frame the syscall is about to rewrite.
-    #[cfg(target_arch = "riscv64")]
-    if arch::previous_privilege() == super::MSTATUS_MPP_U {
-        super::set_current_trap_frame(ctx as *mut Context as usize);
-    }
     let sp = ctx as *const _ as usize;
     match mcause & (INTERRUPT_MASK | 0x3f) {
         #[cfg(has_plic)]
@@ -345,22 +322,20 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         // Cause 11 (M-mode) and cause 8 (U-mode) are both `ecall`; a user
         // process raising a syscall arrives as the latter.
         ECALL | ECALL_FROM_U => handle_ecall(ctx, cont),
-        // A user access with no valid translation, the wrong permissions, or an
-        // instruction the page tables cannot fetch. Demand paging and copy-on-
-        // write are not wired into this architecture yet, so a fault here is a
-        // genuine one: report it and end the offending process instead of
-        // wedging the whole machine in the catch-all arm.
+        // Every remaining synchronous exception from U-mode is fatal to the
+        // *process*, never to the kernel. This is deliberately a whitelist of
+        // kernel-fatal cases rather than a blacklist of "known user faults":
+        // an illegal instruction (2), a misaligned fetch/load/store (0/4/6),
+        // an S-mode ecall (9), or a future cause number must all reach the
+        // same retire path. Otherwise one unprivileged `csrr` of a kernel-only
+        // CSR or a misaligned AMO would panic the whole machine.
         //
-        // The access faults (1/5/7) belong here too. They differ from page
-        // faults only in that the address never reached translation (a PMP
-        // denial, or an address outside the implemented width) — from U-mode
-        // that is the same class of bug, and dropping it into the fatal arm
-        // would take the kernel down for a user's mistake.
+        // Interrupts have the high bit set and are handled above (or fall
+        // through to the fatal arm below); `ecall` has its own arm before this
+        // one. Demand paging and copy-on-write are not wired up yet, so a user
+        // page fault is likewise a genuine process failure at present.
         #[cfg(target_arch = "riscv64")]
-        INST_ACCESS_FAULT | LOAD_ACCESS_FAULT | STORE_ACCESS_FAULT | BREAKPOINT
-        | INST_PAGE_FAULT | LOAD_PAGE_FAULT | STORE_PAGE_FAULT
-            if arch::previous_privilege() == super::MSTATUS_MPP_U =>
-        {
+        _ if mcause & INTERRUPT_MASK == 0 && arch::previous_privilege() == super::MSTATUS_MPP_U => {
             crate::kearly_println!(
                 "[C#{}:0x{:x}] user {} at pc=0x{:x} addr=0x{:x} (mcause 0x{:x}) — killing process",
                 arch::current_cpu_id(),
@@ -390,6 +365,13 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         // a QEMU run that hangs with no console output at all.
         _ => {
             let t = scheduler::current_thread_ref();
+            let mstatus: usize;
+            // Read MPP directly on both RV32 and RV64; the U-mode helper is
+            // compiled only for RV64.
+            unsafe {
+                core::arch::asm!("csrr {}, mstatus", out(reg) mstatus,
+                                 options(nostack, nomem))
+            };
             crate::kearly_println!(
                 "[C#{}:0x{:x}] fatal trap: {} (mcause 0x{:x}, mtval 0x{:x}) at pc=0x{:x}, MPP={:x}",
                 super::current_cpu_id(),
@@ -402,12 +384,11 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
                 mcause,
                 mtval,
                 ctx.mepc,
-                arch::previous_privilege() >> 11,
+                (mstatus & super::MSTATUS_MPP_MASK) >> 11,
             );
-            // A fault taken *in* M-mode can only be a kernel defect. Page
-            // faults from U-mode already returned above, so reaching here with
-            // one means the address space of the running process is broken in
-            // a way killing the process would only hide.
+            // A fault that reaches here is either taken in M-mode (a kernel
+            // defect) or an interrupt without a handler. Unknown U-mode
+            // synchronous exceptions were retired by the arm above.
             panic!("unhandled trap on CPU {}", super::current_cpu_id());
         }
     }

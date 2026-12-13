@@ -1,0 +1,11 @@
+// TOTAL-TIMEOUT: 300
+// NEWLINE-TIMEOUT: 120
+// ASSERT-SUCC: thread .* user retired
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: user .* — killing process
+// COUNT: init_user_app: spawned user process == 1
+//
+// Wait for the retirement line before checking the spawn count: ASSERT-SUCC
+// stops reading immediately, so asserting on the earlier spawn line would race
+// the exit. `kernel_image` stays in the idle loop after the payload exits, and
+// the checker terminates QEMU once both events have been observed.

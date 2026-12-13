@@ -29,6 +29,9 @@ group("check_kernel") {
   if (syscall_mode != "linux_abi") {
     deps += [ ":run_integration_test" ]
   }
+  if (board == "qemu_riscv64") {
+    deps += [ ":run_user_boot_check" ]
+  }
 }
 
 group("check_kernel_by_clippy") {
@@ -275,6 +278,17 @@ if (defined(qemu_exe) && qemu_exe != "") {
     qemu_args = qemu_extra_args
     block_img = "kernel_block.img"
     block_args = qemu_block_args
+  }
+}
+
+# The unit/integration test binaries are built with `--test`, which excludes
+# `init_user_app`. Boot the actual kernel image as a separate check so the
+# user-process cold-start path cannot silently stop running while the rest of
+# the suite stays green.
+if (board == "qemu_riscv64") {
+  run_qemu_check("run_user_boot_check") {
+    runner = ":kernel_runner"
+    checker = "tests/user_boot.checker"
   }
 }
 

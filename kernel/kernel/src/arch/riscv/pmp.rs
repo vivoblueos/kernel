@@ -45,8 +45,13 @@
 //! This is deliberately coarse. U-mode's *virtual* reach is already fenced in
 //! by the per-process page table, which maps only the image's own segments;
 //! PMP is the physical backstop that makes the access legal in the first place.
-//! Tightening it to the real RAM window belongs to the board layer, which is the
-//! only place that knows where RAM ends.
+//!
+//! **Not an isolation boundary yet.** The user stack and kernel allocations
+//! come from the same buddy/slab pools, so a single NAPOT window cannot restrict
+//! U-mode to process-owned physical pages. The current policy proves that user
+//! execution works; it does not protect kernel memory from a malicious user
+//! program. Tightening it to the actual RAM window (and eventually to per-process
+//! pages or an IOMMU) belongs to the board/mm layer, which knows the memory map.
 
 /// Byte 0 of `pmpcfg0`: entry 0's flags, `R | W | X | A = NAPOT (3)`, `L = 0`.
 ///

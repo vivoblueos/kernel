@@ -98,6 +98,10 @@ class Checker(object):
         self.timeout = 1 << 30
         self.total_timeout = 1 << 30
         self.timed_out = False
+        # Guest output observed after the launcher's own `dd`/setup lines.
+        # Used to distinguish a starved emulator that never reached the guest
+        # from a guest that made progress and then hung inside a test.
+        self.guest_output_lines = 0
         self.rules = []
         self.succ_lines = []
         self.fail_lines = []
@@ -206,6 +210,16 @@ class Checker(object):
                     if not output_line:
                         break
                     output_line = output_line.decode(errors='replace')
+                    # `dd` prints its records-in/out and byte-count summaries
+                    # before exec'ing QEMU. Everything else is treated as guest
+                    # progress; a false positive here only suppresses a retry,
+                    # it never changes an assertion verdict.
+                    stripped = output_line.strip()
+                    launcher_output = (
+                        re.match(r'^\d+\+\d+ records (in|out)$', stripped)
+                        or re.match(r'^\d+ bytes \([^)]*\) copied,', stripped))
+                    if not launcher_output:
+                        self.guest_output_lines += 1
                     sys.stdout.write(output_line)
                     sys.stdout.flush()
                     try:
@@ -301,10 +315,12 @@ class DirectiveParser(object):
 
 
 def run_and_check(config):
-    # A checker *timeout* says the guest produced no verdict, not that it
-    # produced a wrong one: on a shared CI host the emulator can be starved of
-    # host CPU for the whole budget. Give such a run one more chance. Panics,
-    # assertion failures and count mismatches are verdicts and never retried.
+    # A checker *timeout* with no guest output means the emulator never
+    # reached the kernel (for example, it was starved of host CPU); give that
+    # one more chance. If the guest already printed progress and then went
+    # quiet, a retry would only hide a possible hang, so fail immediately.
+    # Panics, assertion failures and count mismatches are verdicts and are
+    # never retried.
     for attempt in range(2):
         checker = Checker(config.s, config.t)
         directive_parser = DirectiveParser(checker)
@@ -313,8 +329,14 @@ def run_and_check(config):
         status = checker.run_and_check()
         if status == 0 or not checker.timed_out:
             return status
-        LOGGER.warning('Retrying the check after a timeout (attempt %d)',
-                       attempt + 1)
+        if checker.guest_output_lines != 0:
+            LOGGER.error(
+                'Not retrying: the guest produced %d output line(s) before '
+                'the timeout', checker.guest_output_lines)
+            return status
+        LOGGER.warning(
+            'Retrying the check after a timeout with no guest output '
+            '(attempt %d)', attempt + 1)
     return -1
 
 
