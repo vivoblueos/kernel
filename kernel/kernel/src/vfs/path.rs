@@ -16,7 +16,7 @@
 use crate::{
     error::{code, Error},
     vfs::{
-        dcache::Dcache,
+        dcache::{Dcache, SYMLINK_MAX},
         file::{AccessMode, File, OpenFlags},
         inode_mode::{mode_t, InodeFileType, InodeMode},
         root::get_root_dir,
@@ -59,10 +59,25 @@ impl<'a> FilePath<'a> {
     }
 }
 
+/// Maximum number of symbolic links followed during one path lookup.
+const MAX_SYMLINK_DEPTH: usize = 8;
+
+/// Resolve `path` to a dcache entry, following symbolic links.
 pub fn lookup_path(path: &str) -> Option<Arc<Dcache>> {
+    lookup_path_follow(path, true).ok()
+}
+
+/// Resolve `path` to a dcache entry.
+///
+/// Symbolic links met before the final component are always followed. The
+/// final component is followed only when `follow` is true; otherwise a
+/// symbolic link is returned as-is. Fails with `ELOOP` when the link chain
+/// exceeds `MAX_SYMLINK_DEPTH`.
+pub fn lookup_path_follow(path: &str, follow: bool) -> Result<Arc<Dcache>, Error> {
+    let root = get_root_dir().clone();
     match FilePath::new(path) {
-        FilePath::Absolute(path) => lookup_in_dir(get_root_dir(), path.trim_start_matches('/')),
-        FilePath::Relative(path) => lookup_in_dir(&get_working_dir(), path),
+        FilePath::Absolute(path) => lookup_in_dir(&root, root.clone(), path, follow),
+        FilePath::Relative(path) => lookup_in_dir(&root, get_working_dir(), path, follow),
     }
 }
 
@@ -71,27 +86,26 @@ pub fn find_parent_and_name(path: &str) -> Option<(Arc<Dcache>, &str)> {
         FilePath::Relative(path) => {
             let (parent, name) = split_path(path)?;
             let dir = get_working_dir();
-            let parent = lookup_in_dir(&dir, parent)?;
+            let root = get_root_dir().clone();
+            let parent = lookup_in_dir(&root, dir, parent, true).ok()?;
             Some((parent, name))
         }
         FilePath::Absolute(path) => {
             let (parent, name) = split_path(path)?;
-            let dir = get_root_dir();
-            let parent = lookup_in_dir(dir, parent.trim_start_matches('/'))?;
+            let root = get_root_dir().clone();
+            let parent = lookup_in_dir(&root, root.clone(), parent, true).ok()?;
             Some((parent, name))
         }
     }
 }
 
 pub fn open_path(path: &str, flags: i32, mode: mode_t) -> Result<File, Error> {
-    // TODO: add support for symlink
     let open_flags = OpenFlags::from_bits_truncate(flags);
     let access_mode = AccessMode::from(flags);
-    let dcache = match lookup_path(path) {
-        Some(dcache) => {
-            if open_flags.contains(OpenFlags::O_NOFOLLOW)
-                && dcache.type_() == InodeFileType::SymLink
-            {
+    let follow = !open_flags.contains(OpenFlags::O_NOFOLLOW);
+    let dcache = match lookup_path_follow(path, follow) {
+        Ok(dcache) => {
+            if dcache.type_() == InodeFileType::SymLink {
                 return Err(code::ELOOP);
             }
             if open_flags.contains(OpenFlags::O_CREAT) && open_flags.contains(OpenFlags::O_EXCL) {
@@ -104,22 +118,24 @@ pub fn open_path(path: &str, flags: i32, mode: mode_t) -> Result<File, Error> {
             }
             dcache
         }
-        None => {
-            if open_flags.contains(OpenFlags::O_CREAT) {
-                if open_flags.contains(OpenFlags::O_DIRECTORY) || path.ends_with('/') {
-                    return Err(code::ENOTDIR);
-                }
-                let Some((parent, name)) = find_parent_and_name(path) else {
-                    return Err(code::ENOENT);
-                };
-                if !parent.mode().is_writable() {
-                    return Err(code::EACCES);
-                }
-
-                parent.new_child(name, InodeFileType::Regular, InodeMode::from(mode), || None)?
-            } else {
-                return Err(code::ENOENT);
+        Err(err) => {
+            // Only a missing final component may be created. A dangling
+            // symbolic link, a link loop or a non-directory in the middle of
+            // the path keeps its own error.
+            if !open_flags.contains(OpenFlags::O_CREAT) || err != code::ENOENT {
+                return Err(err);
             }
+            if open_flags.contains(OpenFlags::O_DIRECTORY) || path.ends_with('/') {
+                return Err(code::ENOTDIR);
+            }
+            let Some((parent, name)) = find_parent_and_name(path) else {
+                return Err(code::ENOENT);
+            };
+            if !parent.mode().is_writable() {
+                return Err(code::EACCES);
+            }
+
+            parent.new_child(name, InodeFileType::Regular, InodeMode::from(mode), || None)?
         }
     };
     // Linux applies O_TRUNC only to regular files. Device nodes and other
@@ -270,44 +286,253 @@ pub fn is_valid_path(path: &str) -> bool {
     true
 }
 
-fn lookup_in_dir(dir: &Arc<Dcache>, path: &str) -> Option<Arc<Dcache>> {
-    // TODO: add support for symlink
-    let mut current = dir.clone();
-    let mut cur_path = path;
+/// Resolve `path` starting from the directory `dir`.
+///
+/// `dir` must be a directory. An empty `path` resolves to `dir` itself.
+/// Absolute symbolic-link targets restart from `root`. Symbolic links are
+/// followed as described on [`lookup_path_follow`].
+fn lookup_in_dir(
+    root: &Arc<Dcache>,
+    dir: Arc<Dcache>,
+    path: &str,
+    follow: bool,
+) -> Result<Arc<Dcache>, Error> {
+    let mut current = dir;
+    // Path still to walk. A symbolic link replaces it with its own target
+    // followed by whatever was left, so it has to be an owned string.
+    let mut rest = String::from(path);
+    let mut cursor = 0usize;
+    let mut depth = 0usize;
 
-    while !cur_path.is_empty() {
-        match cur_path.split_once('/') {
-            Some((next_name, next_path)) => {
-                let next_path = next_path.trim_start_matches('/');
-                let next = current.lookup(next_name).ok()?;
-                if next.type_() == InodeFileType::Directory {
-                    current = next;
-                    cur_path = next_path;
-                } else {
-                    // not a directory
-                    return None;
-                }
-            }
-            None => {
-                // end of path, just find in cur dir
-                current = current.lookup(cur_path).ok()?;
-                break;
-            }
+    loop {
+        let Some((name, next)) = next_component(&rest, cursor) else {
+            return Ok(current);
         };
-    }
+        cursor = next;
+        let has_more = peek_has_component(&rest, cursor);
+        let entry = current.lookup(name)?;
+        let is_symlink = entry.type_() == InodeFileType::SymLink;
+        if !is_symlink || (!follow && !has_more) {
+            if has_more && entry.type_() != InodeFileType::Directory {
+                return Err(code::ENOTDIR);
+            }
+            current = entry;
+            continue;
+        }
 
-    Some(current)
+        // Follow the symbolic link: its target takes the place of the link.
+        depth += 1;
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(code::ELOOP);
+        }
+        let target = read_symlink(&entry)?;
+        rest = if has_more {
+            let tail = rest[cursor..].trim_start_matches('/');
+            alloc::format!("{target}/{tail}")
+        } else {
+            target
+        };
+        cursor = 0;
+        // A relative target is resolved against the directory containing
+        // the link; an absolute one restarts at the root.
+        if rest.starts_with('/') {
+            current = root.clone();
+        } else {
+            current = entry.parent().unwrap_or_else(|| root.clone());
+        }
+    }
+}
+
+/// Split off the first path component of `rest` at or after `cursor`.
+///
+/// Returns the component and the offset just past its separating `/`, or
+/// `None` when nothing is left.
+fn next_component(rest: &str, cursor: usize) -> Option<(&str, usize)> {
+    let trimmed = rest[cursor..].trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let start = rest.len() - trimmed.len();
+    match trimmed.split_once('/') {
+        Some((name, _)) => Some((name, start + name.len() + 1)),
+        None => Some((trimmed, rest.len())),
+    }
+}
+
+/// Whether another component remains in `rest` at or after `cursor`.
+fn peek_has_component(rest: &str, cursor: usize) -> bool {
+    !rest[cursor..].trim_start_matches('/').is_empty()
+}
+
+/// Read the target path of a symbolic link dcache entry.
+fn read_symlink(entry: &Arc<Dcache>) -> Result<String, Error> {
+    let len = entry.size();
+    if len > SYMLINK_MAX {
+        return Err(code::ENAMETOOLONG);
+    }
+    let mut buf = alloc::vec![0u8; len];
+    let n = entry.inode().readlink(&mut buf)?;
+    if n > buf.len() {
+        return Err(code::EIO);
+    }
+    buf.truncate(n);
+    let target = String::from_utf8(buf).map_err(|_| code::EIO)?;
+    if target.is_empty() {
+        return Err(code::ENOENT);
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::ToString;
+    use crate::vfs::{fs::FileSystem, inode::InodeOps};
+    use alloc::{format, string::ToString};
     use blueos_test_macro::test;
     #[cfg(use_defmt)]
     use defmt::println;
     #[cfg(not(use_defmt))]
     use semihosting::println;
+
+    /// Build a tmpfs directory tree with symbolic links for resolver tests.
+    fn symlink_tree() -> Arc<Dcache> {
+        use crate::vfs::tmpfs::TmpFileSystem;
+        let fs = TmpFileSystem::new();
+        let root = Dcache::new_root(fs.root_inode());
+        let dir = root
+            .new_child(
+                "dir",
+                InodeFileType::Directory,
+                InodeMode::from(0o755),
+                || None,
+            )
+            .unwrap();
+        dir.new_child(
+            "real",
+            InodeFileType::Regular,
+            InodeMode::from(0o644),
+            || None,
+        )
+        .unwrap();
+        dir.new_symlink("to_real", "real").unwrap();
+        dir.new_symlink("to_root", "/").unwrap();
+        dir.new_symlink("up", "../dir/real").unwrap();
+        root.new_symlink("abs", "/dir/real").unwrap();
+        root.new_symlink("rel", "dir/real").unwrap();
+        root.new_symlink("through", "/dir").unwrap();
+        root.new_symlink("chain", "rel").unwrap();
+        root.new_symlink("loop_a", "loop_b").unwrap();
+        root.new_symlink("loop_b", "loop_a").unwrap();
+        root.new_symlink("dangling", "missing").unwrap();
+        root
+    }
+
+    fn from_root(root: &Arc<Dcache>, path: &str, follow: bool) -> Result<Arc<Dcache>, Error> {
+        lookup_in_dir(root, root.clone(), path, follow)
+    }
+
+    /// Resolve `path` and identify the result by the path of the real entry
+    /// it shares an inode with.
+    fn resolve(root: &Arc<Dcache>, path: &str) -> Result<String, Error> {
+        let entry = from_root(root, path, true)?;
+        for probe in ["dir", "dir/real"] {
+            if let Ok(other) = from_root(root, probe, true)
+                && Arc::ptr_eq(other.inode(), entry.inode())
+            {
+                return Ok(probe.to_string());
+            }
+        }
+        if Arc::ptr_eq(root.inode(), entry.inode()) {
+            return Ok("/".to_string());
+        }
+        Ok(format!("<other {:?}>", entry.type_()))
+    }
+
+    fn inode_of(root: &Arc<Dcache>, path: &str, follow: bool) -> Arc<dyn InodeOps> {
+        from_root(root, path, follow).unwrap().inode().clone()
+    }
+
+    #[test]
+    fn symlink_final_component_is_followed() {
+        let root = symlink_tree();
+        assert_eq!(resolve(&root, "abs").unwrap(), "dir/real");
+        assert_eq!(resolve(&root, "rel").unwrap(), "dir/real");
+        assert_eq!(resolve(&root, "chain").unwrap(), "dir/real");
+        assert_eq!(resolve(&root, "dir/to_real").unwrap(), "dir/real");
+    }
+
+    #[test]
+    fn symlink_target_is_relative_to_link_directory() {
+        let root = symlink_tree();
+        // `up` lives in /dir, so `..` is resolved from /dir, not from /.
+        assert_eq!(resolve(&root, "dir/up").unwrap(), "dir/real");
+        assert_eq!(resolve(&root, "dir/to_root/dir/real").unwrap(), "dir/real");
+    }
+
+    #[test]
+    fn symlink_in_middle_of_path_is_followed() {
+        let root = symlink_tree();
+        assert_eq!(resolve(&root, "through/real").unwrap(), "dir/real");
+        assert_eq!(resolve(&root, "through/to_real").unwrap(), "dir/real");
+    }
+
+    #[test]
+    fn symlink_without_follow_returns_link_itself() {
+        let root = symlink_tree();
+        let link = from_root(&root, "abs", false).unwrap();
+        assert_eq!(link.type_(), InodeFileType::SymLink);
+        // Intermediate links are always followed, even without `follow`.
+        let real = from_root(&root, "through/real", false).unwrap();
+        assert_eq!(real.type_(), InodeFileType::Regular);
+    }
+
+    #[test]
+    fn symlink_loop_reports_eloop() {
+        let root = symlink_tree();
+        assert_eq!(resolve(&root, "loop_a"), Err(code::ELOOP));
+    }
+
+    #[test]
+    fn dangling_symlink_reports_enoent() {
+        let root = symlink_tree();
+        assert_eq!(resolve(&root, "dangling"), Err(code::ENOENT));
+        assert_eq!(resolve(&root, "dangling/x"), Err(code::ENOENT));
+    }
+
+    #[test]
+    fn non_directory_in_middle_reports_enotdir() {
+        let root = symlink_tree();
+        assert_eq!(resolve(&root, "dir/real/x"), Err(code::ENOTDIR));
+        // A link to a file cannot be traversed further.
+        assert_eq!(resolve(&root, "abs/x"), Err(code::ENOTDIR));
+    }
+
+    #[test]
+    fn plain_lookup_is_unchanged() {
+        let root = symlink_tree();
+        assert_eq!(resolve(&root, "").unwrap(), "/");
+        assert_eq!(resolve(&root, "dir").unwrap(), "dir");
+        assert_eq!(resolve(&root, "dir/real").unwrap(), "dir/real");
+        assert_eq!(resolve(&root, "./dir//real").unwrap(), "dir/real");
+        assert_eq!(resolve(&root, "missing"), Err(code::ENOENT));
+    }
+
+    #[test]
+    fn readlink_exposes_target_bytes() {
+        let root = symlink_tree();
+        let mut buf = [0u8; 64];
+        let link = inode_of(&root, "abs", false);
+        let n = link.readlink(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"/dir/real");
+        // A short buffer yields a truncated target rather than an error.
+        let n = link.readlink(&mut buf[..4]).unwrap();
+        assert_eq!(&buf[..n], b"/dir");
+        // Regular files are not symbolic links.
+        assert_eq!(
+            inode_of(&root, "dir/real", true).readlink(&mut buf),
+            Err(code::EINVAL)
+        );
+    }
 
     #[test]
     fn test_is_valid_path() {

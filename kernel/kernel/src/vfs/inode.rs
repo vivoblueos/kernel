@@ -198,6 +198,16 @@ pub trait InodeOps: Any + Sync + Send {
         warn!("create_socket is not implemented");
         Err(code::EINVAL)
     }
+    /// Create a symbolic link named `name` whose target is `target`.
+    fn create_symlink(
+        &self,
+        name: &str,
+        target: &str,
+        mode: InodeMode,
+    ) -> Result<Arc<dyn InodeOps>, Error> {
+        warn!("create_symlink is not implemented");
+        Err(code::EPERM)
+    }
     fn close(&self) -> Result<(), Error> {
         Ok(())
     }
@@ -214,6 +224,13 @@ pub trait InodeOps: Any + Sync + Send {
     fn lookup(&self, name: &str) -> Result<Arc<dyn InodeOps>, Error> {
         warn!("lookup is not implemented");
         Err(code::ENOTDIR)
+    }
+    /// Read the target path of a symbolic link.
+    ///
+    /// Returns `EINVAL` for anything that is not a symbolic link.
+    fn readlink(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        warn!("readlink is not implemented");
+        Err(code::EINVAL)
     }
     fn resize(&self, size: usize) -> Result<(), Error> {
         warn!("resize is not supported");

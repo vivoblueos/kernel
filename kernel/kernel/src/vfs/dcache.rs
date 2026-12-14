@@ -39,6 +39,9 @@ use delegate::delegate;
 use log::{debug, error, trace};
 use spin::RwLock;
 
+/// Longest symbolic-link target accepted by the VFS, in bytes.
+pub const SYMLINK_MAX: usize = 4096;
+
 /// File system lookup cache
 pub struct Dcache {
     // inode will never change after creation
@@ -123,6 +126,30 @@ impl Dcache {
         }
 
         let inode = self.inode.create_device(name, mode, dev)?;
+        let name_str = String::from(name);
+        let child = Self::new(inode, name_str.clone(), self.get_weak_ref());
+        if child.is_dcacheable() {
+            children.insert(name_str, child.clone());
+        }
+        Ok(child)
+    }
+
+    /// Create a symbolic link named `name` pointing at `target`.
+    pub fn new_symlink(&self, name: &str, target: &str) -> Result<Arc<Self>, Error> {
+        if name.len() > NAME_MAX || target.len() > SYMLINK_MAX {
+            return Err(code::ENAMETOOLONG);
+        }
+        if self.inode.type_() != InodeFileType::Directory {
+            return Err(code::ENOTDIR);
+        }
+        let mut children = self.children.write();
+        if children.contains_key(name) {
+            return Err(code::EEXIST);
+        }
+
+        let inode = self
+            .inode
+            .create_symlink(name, target, InodeMode::from(0o777))?;
         let name_str = String::from(name);
         let child = Self::new(inode, name_str.clone(), self.get_weak_ref());
         if child.is_dcacheable() {
