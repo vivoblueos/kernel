@@ -145,7 +145,7 @@ unsafe fn check_auxv(mut entry: *const usize) -> bool {
 }
 
 fn finish() -> ! {
-    bk_syscall!(ExitThread);
+    bk_syscall!(ExitThread, 0 as c_int);
     loop {
         core::hint::spin_loop();
     }

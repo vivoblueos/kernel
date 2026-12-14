@@ -101,6 +101,9 @@ pub mod syscalls {
         ApplicationFinishExit,
         ReallocMem,
         Execve,
+        GetPid,
+        GetPpid,
+        Wait4,
         LastNR,
     }
 }

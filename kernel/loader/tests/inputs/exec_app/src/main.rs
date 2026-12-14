@@ -16,7 +16,7 @@
 #![no_std]
 
 #[cfg(all(not(loader_test_exec), not(linux_abi_payload)))]
-use blueos_header::syscalls::NR::ExitThread;
+use blueos_header::syscalls::NR::{ExitThread, GetPid, Wait4};
 #[cfg(not(loader_test_exec))]
 use blueos_scal::bk_syscall;
 use core::ptr::{addr_of, addr_of_mut};
@@ -64,12 +64,13 @@ pub extern "C" fn _start() -> u32 {
     }
 }
 
-/// Minimal fork proof for the RV64 boot payload.
+/// Fork + waitpid proof for the RV64 boot payload.
 ///
-/// The child must return from `Fork` with `a0 = 0`; the parent must observe a
-/// positive PID. Each side exits with a distinct status, which the kernel logs
-/// on `ExitThread`. No libc, allocation, waitpid or user-pointer copying is
-/// involved, so this isolates frame cloning and child scheduling.
+/// The child returns from `Fork` with `a0 = 0`, then exits with a distinct
+/// status (0x464f52 = "FOR"). The parent observes a positive PID, blocks in
+/// `Wait4` until the child commits zombie, then exits with its own status
+/// (0x465041 = "FPA"). The checker asserts both lines arrived — which now
+/// *requires* the parent's wait to wake on the child's zombie transition.
 #[cfg(all(target_arch = "riscv64", not(loader_test_exec), not(linux_abi_payload)))]
 fn fork_smoke() {
     use blueos_header::syscalls::NR::Fork;
@@ -79,14 +80,23 @@ fn fork_smoke() {
         exit_thread(0x46_0000u32.wrapping_add((-pid) as u32));
     }
     if pid == 0 {
-        exit_thread(0x46_4f52); // "FOR": child resumed with a0 = 0
+        // Child: announce we resumed with a0 = 0, then exit.
+        let _ = bk_syscall!(GetPid);
+        exit_thread(0x46_4f52); // "FOR"
     }
-    let mut yields = 0;
-    while yields < 8 {
-        bk_syscall!(blueos_header::syscalls::NR::SchedYield);
-        yields += 1;
+    // Parent: wait for the child to commit zombie, then reap.
+    let mut status: u32 = 0;
+    let waited = bk_syscall!(
+        Wait4,
+        pid as usize,
+        core::ptr::addr_of_mut!(status) as usize,
+        0usize,
+        0usize
+    ) as isize;
+    if waited < 0 || waited != pid as isize {
+        exit_thread(0x57_0000u32.wrapping_add(((-waited) as u32) & 0xFFFF));
     }
-    exit_thread(0x46_5041); // "FPA": parent observed the child PID
+    exit_thread(0x46_5041); // "FPA"
 }
 
 /// Terminate the thread with the `NR::ExitThread` syscall, issued from EL0

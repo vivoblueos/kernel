@@ -277,7 +277,8 @@ fn cleanup_retired_thread(old: &mut ThreadNode) {
     if let Some(process) = old.process() {
         process.remove_thread(old);
         if process.has_no_threads() {
-            crate::process::ProcessManager::get().destroy_process(process.pid());
+            let exit_code = old.exit_code();
+            crate::process::ProcessManager::get().commit_zombie(process.pid(), exit_code);
         }
     }
     if ThreadNode::strong_count(old) != 1 {

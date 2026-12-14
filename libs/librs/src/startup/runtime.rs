@@ -252,6 +252,6 @@ unsafe extern "C" fn call_fini() {
 }
 
 fn retire() -> ! {
-    bk_syscall!(ExitThread);
+    bk_syscall!(ExitThread, 0 as c_int);
     unreachable!("ExitThread returned")
 }

@@ -351,6 +351,9 @@ pub struct Thread {
     // Error code injected by a sync object's reset()/delete() so a blocked
     // waiter bails out instead of touching freed memory. 0 = normal wake.
     wait_error: AtomicI32,
+    // Exit status written by `ExitThread(status)` before the thread retires,
+    // consumed by the process zombie path when this thread is the last one.
+    exit_code: AtomicU32,
     #[cfg(round_robin)]
     rr: RoundRobin,
 }
@@ -453,6 +456,19 @@ impl Thread {
     #[inline]
     pub fn take_wait_error(&self) -> i32 {
         self.wait_error.swap(0, Ordering::AcqRel)
+    }
+
+    // Exit status carried into the retire path and eventually harvested by
+    // the process's become_zombie_with_code() when this thread is the last
+    // one. Written by the `ExitThread(status)` syscall handler.
+    #[inline]
+    pub fn set_exit_code(&self, code: u32) {
+        self.exit_code.store(code, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn exit_code(&self) -> u32 {
+        self.exit_code.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -657,6 +673,7 @@ impl Thread {
             #[cfg(enable_process)]
             process_node: ThreadListNode::new(),
             wait_error: AtomicI32::new(0),
+            exit_code: AtomicU32::new(0),
             #[cfg(round_robin)]
             rr: RoundRobin::new(),
         }

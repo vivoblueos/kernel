@@ -307,7 +307,7 @@ unsafe extern "C" fn legacy_fini() {
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     // A failing probe still retires, allowing the parent to inspect its log.
-    bk_syscall!(ExitThread);
+    bk_syscall!(ExitThread, 0 as c_int);
     loop {
         core::hint::spin_loop();
     }

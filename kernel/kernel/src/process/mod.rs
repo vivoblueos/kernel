@@ -17,7 +17,10 @@ use crate::vfs::fd_manager::FdManager;
 use crate::{
     error::Error,
     mm::address_space::AddressSpace,
-    scheduler,
+    scheduler::{
+        self,
+        wait_queue::{WaitEntry, WaitQueue},
+    },
     sync::SpinLock,
     thread::{Thread, ThreadList, ThreadNode},
 };
@@ -25,7 +28,10 @@ use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::{
+    ops::DerefMut,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use spin::Once;
 
 #[repr(transparent)]
@@ -123,28 +129,62 @@ impl ProcessManager {
         Ok(inserted)
     }
 
-    pub fn destroy_process(&self, pid: Pid) -> Option<Arc<Process>> {
+    /// Commit `Zombie` state + exit_code after a process's last thread
+    /// retires. Wakes any waiters blocked in `wait4`/`waitpid` on us.
+    ///
+    /// If the process is orphaned (parent Weak no longer resolves) and has
+    /// no remaining threads, finalize immediately — the init reaper will do
+    /// it anyway; we save a round-trip. Otherwise we keep the zombie alive
+    /// so a matching waitpid can still harvest it, and drop-through to
+    /// `reparent_orphans_to_root` when reaped.
+    pub fn commit_zombie(&self, pid: Pid, exit_code: u32) -> Option<Arc<Process>> {
         if pid == ROOT_PID {
             return None;
         }
         let proc = self.table.get(pid)?;
-        let st = proc.state();
-        match st {
-            ProcessState::Alive => {
-                proc.become_zombie();
-                if proc.has_no_threads() {
-                    return self.finalize_destroy(&proc);
-                }
-                None
-            }
-            ProcessState::Zombie => {
-                if proc.has_no_threads() {
-                    return self.finalize_destroy(&proc);
-                }
-                None
-            }
-            ProcessState::Dead => None,
+        let was_alive = proc.state() == ProcessState::Alive;
+        if was_alive {
+            proc.become_zombie_with_code(exit_code);
+            proc.wake_all_waiters();
         }
+        if proc.has_no_threads() {
+            // Reaper rule for when a Zombie can be finalized without a waitpid:
+            // - Orphan: parent Weak no longer resolves → nobody will waitpid us.
+            // - Root parent: the current process has no waitpid semantics in
+            //   the mainline; its children must be harvested immediately.
+            // - Otherwise: keep as Zombie, wake waiters, and wait for the
+            //   matching wait4() to call reap_zombie().
+            let parent_is_root = proc
+                .parent()
+                .as_ref()
+                .map_or(false, |p| p.pid() == ROOT_PID);
+            if proc.parent().is_none() || parent_is_root {
+                return self.finalize_destroy(&proc);
+            }
+        }
+        None
+    }
+
+    /// Reap a zombie process: finalize_destroy (remove from table + parent
+    /// children, reparent orphans, become Dead). Returns `Some(..)` only
+    /// when the state was `Zombie`. `Alive`/`Dead`/absent returns `None`.
+    ///
+    /// Used by the `wait4` syscall when the parent decides to actually
+    /// harvest the zombie. The zombie stays in the table until this point.
+    pub fn reap_zombie(&self, pid: Pid) -> Option<Arc<Process>> {
+        let proc = self.table.get(pid)?;
+        if proc.state() != ProcessState::Zombie {
+            return None;
+        }
+        self.finalize_destroy(&proc)
+    }
+
+    /// External destroy request (tests, or a non-wait-pid teardown). Same
+    /// shape as `commit_zombie` but with exit_code = 0 (forced kill, no
+    /// status available). Preserves the contract that callers expect this
+    /// to remove an Alive process promptly when no threads survive.
+    pub fn destroy_process(&self, pid: Pid) -> Option<Arc<Process>> {
+        self.commit_zombie(pid, 0)
     }
 
     pub(crate) fn finalize_destroy(&self, proc: &Arc<Process>) -> Option<Arc<Process>> {
@@ -231,6 +271,9 @@ struct ProcessTopology {
     children: BTreeMap<Pid, Weak<Process>>,
     // Lifecycle state. Read under `irqsave_read()`,
     state: ProcessState,
+    // Exit status saved on the `Alive -> Zombie` transition. `None` means the
+    // process has not committed zombie yet (still Alive, or already Dead).
+    exit_code: Option<u32>,
 }
 
 pub struct Process {
@@ -241,6 +284,11 @@ pub struct Process {
     topology: SpinLock<ProcessTopology>,
     // The threads owned by this process.
     threads: SpinLock<ThreadList>,
+    // Threads blocked in `wait4`/`waitpid` on this process. Each entry holds
+    // a `WaitEntry` whose `.thread` is the parent (or reaper) thread waiting
+    // for us to commit zombie. Woken once on `Alive -> Zombie` so they can
+    // re-check and proceed to reap or suspend again.
+    waiters: SpinLock<WaitQueue>,
     // This process's independent address space.
     address_space: Arc<AddressSpace>,
     // This process's open-file table.
@@ -271,8 +319,10 @@ impl Process {
                 parent,
                 children: BTreeMap::new(),
                 state: ProcessState::Alive,
+                exit_code: None,
             }),
             threads: SpinLock::new(ThreadList::new()),
+            waiters: SpinLock::new(WaitQueue::new()),
             address_space: Arc::new(AddressSpace::new()?),
 
             #[cfg(enable_vfs)]
@@ -286,6 +336,7 @@ impl Process {
             p.fd_manager.irqsave_lock().init_stdio()?;
         }
         p.threads.irqsave_lock().init();
+        p.waiters.irqsave_lock().init();
         Ok(arc)
     }
 
@@ -299,8 +350,10 @@ impl Process {
                 parent: Arc::downgrade(parent),
                 children: BTreeMap::new(),
                 state: ProcessState::Alive,
+                exit_code: None,
             }),
             threads: SpinLock::new(ThreadList::new()),
+            waiters: SpinLock::new(WaitQueue::new()),
             address_space: child_as,
             #[cfg(enable_vfs)]
             fd_manager: SpinLock::new(parent.fd_manager.irqsave_lock().clone()),
@@ -308,6 +361,7 @@ impl Process {
         // SAFETY: `arc` is the sole strong ref and is not yet observable.
         let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
         p.threads.irqsave_lock().init();
+        p.waiters.irqsave_lock().init();
         Ok(arc)
     }
 
@@ -329,20 +383,58 @@ impl Process {
         self.topology.irqsave_read().state
     }
 
-    /// Transition `Alive -> Zombie`. Returns the *previous* state so a caller
-    /// can detect a duplicate/racing destroy request.
-    fn become_zombie(&self) -> ProcessState {
+    /// Exit code captured on the `Alive -> Zombie` transition. `None` for
+    /// processes still alive or already dead.
+    pub fn exit_code(&self) -> Option<u32> {
+        self.topology.irqsave_read().exit_code
+    }
+
+    /// True once the process has committed zombie and is waiting to be
+    /// reaped by a parent (or the init reaper).
+    pub fn is_zombie(&self) -> bool {
+        self.state() == ProcessState::Zombie
+    }
+
+    /// Transition `Alive -> Zombie` and record the exit status. Returns the
+    /// *previous* state so a caller can detect a duplicate/racing destroy
+    /// request (in which case the previously-written exit_code is preserved).
+    pub fn become_zombie_with_code(&self, code: u32) -> ProcessState {
         let mut topo = self.topology.irqsave_write();
         let prev = topo.state;
         if prev == ProcessState::Alive {
             topo.state = ProcessState::Zombie;
+            topo.exit_code = Some(code);
         }
         prev
+    }
+
+    /// Wake every thread parked in `wait4`/`waitpid` on this process. Called
+    /// by `become_zombie_with_code` so parents can re-check.
+    pub fn wake_all_waiters(&self) {
+        let mut w = self.waiters.irqsave_lock();
+        scheduler::wait_queue::wake_up_all(w.deref_mut());
+    }
+
+    /// Enqueue a waiting thread's WaitEntry into this process's waiter queue.
+    /// The caller retains ownership of the WaitEntry; it must outlive the
+    /// thread's blocked duration and detach when the thread resumes (or when
+    /// the thread retires, see `Thread::release_pending_blocker`).
+    pub fn enqueue_waiter(&self, entry: &mut WaitEntry) {
+        use scheduler::{wait_queue, InsertMode};
+        let mut w = self.waiters.irqsave_lock();
+        wait_queue::insert(w.deref_mut(), entry, InsertMode::InsertToEnd);
     }
 
     fn become_dead(&self) {
         let mut topo = self.topology.irqsave_write();
         topo.state = ProcessState::Dead;
+        // `exit_code` only has meaning while in the `Zombie` state. We
+        // clear it here so any code that reaches `exit_code()` after
+        // becoming dead still gets `None`, matching the Alive contract
+        // (only Zombie is Some). In practice `Dead` processes are always
+        // removed from the table first, so nobody calls us — but being
+        // explicit keeps the API consistent.
+        topo.exit_code = None;
     }
 
     /// Look up a child of this process by pid.
@@ -395,6 +487,12 @@ impl Process {
     /// This process's independent address space.
     pub fn address_space(&self) -> &Arc<AddressSpace> {
         &self.address_space
+    }
+
+    /// The wait queue of parent threads blocked in wait4/waitpid on us.
+    /// Used by the wait4 syscall path to park and resume.
+    pub fn waiters(&self) -> &SpinLock<WaitQueue> {
+        &self.waiters
     }
 
     pub fn replace_address_space(&self, new: Arc<AddressSpace>) -> Arc<AddressSpace> {

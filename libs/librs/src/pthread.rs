@@ -472,7 +472,7 @@ pub extern "C" fn pthread_exit(retval: *mut c_void) -> ! {
     drop(tcb);
     // After removing my tcb, other POSIX threads are unable to find me.
     remove_tcb(tid);
-    bk_syscall!(ExitThread);
+    bk_syscall!(ExitThread, 0 as c_int);
     unreachable!("We have called system call to exit this thread, so should not reach here");
 }
 
