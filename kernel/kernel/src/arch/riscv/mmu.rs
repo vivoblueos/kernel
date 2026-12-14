@@ -694,6 +694,36 @@ pub unsafe fn set_leaf_perms(root_phys: usize, va: usize, perms: Perms) -> bool 
     false
 }
 
+/// Replace the leaf that maps `va` with a new frame and permissions.
+///
+/// Used by the COW fault handler when a shared page must be copy-on-write:
+/// the old frame's PTE is swapped out for a freshly allocated copy, and
+/// permissions are flipped back to RW so the faulting store completes
+/// on the retry.
+///
+/// # Safety
+/// `root_phys` must be a live root table that actually maps `va`.
+pub unsafe fn replace_leaf(root_phys: usize, va: usize, new_phys: usize, perms: Perms) -> bool {
+    let mut table = root_phys;
+    for level in (0..LEVELS).rev() {
+        let index = (va >> VPN_SHIFT[level]) & INDEX_MASK;
+        let entry = (*table_at(table)).entry(index);
+        if !entry.is_valid() {
+            return false;
+        }
+        if entry.is_leaf() {
+            // Build new PTE with new PPN, new permissions, PTE_V, PTE_U, and
+            // carry over the accessed/dirty bits the hardware already set.
+            let ad = entry.raw() & (PTE_A | PTE_D);
+            let new_entry = Pte::leaf(new_phys, perms).raw() | ad;
+            (*table_at(table)).set_entry(index, Pte(new_entry));
+            return true;
+        }
+        table = entry.phys();
+    }
+    false
+}
+
 /// Permissions currently carried by the leaf mapping `va`, if any.
 ///
 /// # Safety
@@ -712,6 +742,19 @@ pub fn flush_tlb() {
     unsafe {
         core::arch::asm!("sfence.vma zero, zero", options(nostack));
     }
+}
+
+/// Read the current `satp` register value.  Useful for fault handlers that
+/// need to discover which user page table root maps the faulting VA.
+///
+/// # Safety
+/// M-mode can read `satp` at any time; the value is a valid encoding under
+/// `satp_sv39` when the hart is running a user-space thread.
+#[inline]
+pub unsafe fn read_satp() -> u64 {
+    let v: u64;
+    core::arch::asm!("csrr {}, satp", out(reg) v, options(nostack, nomem));
+    v
 }
 
 /// Publish page-table writes to every hart, as the cross-arch kernel-space

@@ -148,7 +148,7 @@ impl BuddyTranslation {
 }
 
 /// Kernel synchronization and physical-address wrapper for the raw buddy.
-pub(in crate::allocator) struct BuddyHeap {
+pub(crate) struct BuddyHeap {
     allocator: SpinLock<BuddyAllocator>,
     translation: UnsafeCell<BuddyTranslation>,
 }
@@ -165,6 +165,16 @@ impl BuddyHeap {
         // SAFETY: `init` publishes this snapshot before concurrent access to
         // the heap begins, and the snapshot is immutable after publication.
         unsafe { &*self.translation.get() }
+    }
+
+    /// Physical base of the buddy heap, or 0 if not initialized yet.
+    pub(crate) fn phys_base(&self) -> usize {
+        self.translation().phys_base
+    }
+
+    /// Total PFNs managed by the buddy heap, or 0 if not initialized yet.
+    pub(crate) fn total_pages(&self) -> usize {
+        self.translation().total_pages
     }
 
     /// Initialize the global physical page allocator.
@@ -203,7 +213,7 @@ impl BuddyHeap {
         }
     }
 
-    pub(in crate::allocator) fn alloc_pages_phys_addr(&self, order: usize) -> Option<usize> {
+    pub(crate) fn alloc_pages_phys_addr(&self, order: usize) -> Option<usize> {
         let frame = self.allocator.irqsave_lock().alloc_pages(order)?;
         self.translation().pfn_to_phys(frame.pfn())
     }
@@ -234,7 +244,7 @@ impl BuddyHeap {
     ///
     /// `phys_addr` must be the address of a live block from this heap, `order`
     /// must match its allocation order, and the block must be released once.
-    pub(in crate::allocator) unsafe fn free_pages_phys_addr(&self, phys_addr: usize, order: usize) {
+    pub(crate) unsafe fn free_pages_phys_addr(&self, phys_addr: usize, order: usize) {
         let pfn = self
             .phys_to_pfn(phys_addr)
             .expect("invalid physical address passed to buddy free");

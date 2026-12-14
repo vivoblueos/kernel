@@ -343,6 +343,21 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         // Cause 11 (M-mode) and cause 8 (U-mode) are both `ecall`; a user
         // process raising a syscall arrives as the latter.
         ECALL | ECALL_FROM_U => handle_ecall(ctx, cont),
+        // --- Copy-on-write store fault (mcause 15) on a present RO page.
+        // Fork stripped W from every RW page in both parent and child tables;
+        // the first writer hits a store access fault (R=1 W=0 present-page),
+        // which `try_handle_user_store_fault` repairs by copying the frame and
+        // flipping W back.  If it says "no" (not a COW page, not present, COW
+        // not initialised), fall through to the fatal arm below.
+        #[cfg(target_arch = "riscv64")]
+        _ if (mcause & 0x3f) == 15
+            && arch::previous_privilege() == super::MSTATUS_MPP_U
+            && crate::mm::cow::try_handle_user_store_fault(mtval) =>
+        {
+            // Fault fixed; `mepc` still points at the faulting instruction
+            // and we'll return from `handle_trap` normally so the hart retries.
+            sp
+        }
         // Every remaining synchronous exception from U-mode is fatal to the
         // *process*, never to the kernel. This is deliberately a whitelist of
         // kernel-fatal cases rather than a blacklist of "known user faults":
@@ -353,10 +368,40 @@ extern "C" fn handle_trap(ctx: &mut Context, mcause: usize, mtval: usize, cont: 
         //
         // Interrupts have the high bit set and are handled above (or fall
         // through to the fatal arm below); `ecall` has its own arm before this
-        // one. Demand paging and copy-on-write are not wired up yet, so a user
-        // page fault is likewise a genuine process failure at present.
+        // one.  A few page faults are reparable — demand paging (mcause 12/13
+        // with an anonymous VMA) is handled first; everything else is fatal.
         #[cfg(target_arch = "riscv64")]
         _ if mcause & INTERRUPT_MASK == 0 && arch::previous_privilege() == super::MSTATUS_MPP_U => {
+            // --- Demand paging: absent-page fault inside an anonymous VMA.
+            // mcause 12 = load page fault (absent), 13 = store page fault
+            // (absent).  Both arrive here with mtval = faulting VA.
+            // Only anonymous VMAs (no backing file) are reparable this way;
+            // file-backed mappings continue to fall through to the fatal arm.
+            let cause = mcause & 0x3f;
+            if cause == 12 || cause == 13 {
+                let fault_va = mtval;
+                let thread = scheduler::current_thread_ref();
+                use crate::mm::MemFlags;
+                if let Some(proc) = thread.process()
+                    && let Some(vma) = proc.address_space().find_containing(fault_va)
+                    && vma.flags().contains(MemFlags::ANONYMOUS)
+                {
+                    if proc.address_space().demand_zero_page(fault_va, vma.flags()) {
+                        // Repaired — `mepc` still points at the faulting
+                        // instruction and the hart retries on return.
+                        return sp;
+                    }
+                    // OOM — fall through and kill.
+                    crate::kearly_println!(
+                        "[C#{}:0x{:x}] demand paging OOM at pc=0x{:x} va=0x{:x}",
+                        arch::current_cpu_id(),
+                        Thread::id(scheduler::current_thread_ref()),
+                        ctx.mepc,
+                        fault_va,
+                    );
+                    scheduler::retire_me();
+                }
+            }
             crate::kearly_println!(
                 "[C#{}:0x{:x}] user {} at pc=0x{:x} addr=0x{:x} (mcause 0x{:x}) — killing process",
                 arch::current_cpu_id(),

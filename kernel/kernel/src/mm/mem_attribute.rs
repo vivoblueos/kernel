@@ -43,6 +43,11 @@ bitflags! {
         /// may be retained across address-space switches. This is not a request
         /// for a shared process mapping; process-specific mappings must omit it.
         const GLOBAL = 1 << 4;
+        /// The mapping's physical backing is zero-initialised and allocated on
+        /// first access.  A present-page store fault clears W; a present-page
+        /// read or write fault with this flag causes a zero-filled frame to be
+        /// installed.  File-backed mappings omit this flag.
+        const ANONYMOUS = 1 << 5;
     }
 }
 

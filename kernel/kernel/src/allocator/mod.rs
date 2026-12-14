@@ -224,6 +224,12 @@ pub fn init_heap(start: *mut u8, end: *mut u8) {
     #[cfg(all(target_arch = "riscv64", allocator_buddy))]
     frame::init_frame_allocator();
 
+    // Copy-on-write refcount init: must happen before the first fork.
+    #[cfg(all(target_arch = "riscv64", allocator_buddy, paging))]
+    {
+        crate::mm::cow::init_cow_refcounts(BUDDY_ALLOC.phys_base(), BUDDY_ALLOC.total_pages());
+    }
+
     // Test images reuse the first-fit pool as private fixture backing; seed it
     // from buddy once the buddy heap exists. Production images never take this
     // branch.

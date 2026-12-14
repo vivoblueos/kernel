@@ -67,9 +67,9 @@ macro_rules! static_arc {
             use super::*;
             use $crate::types::{Arc, ArcInner};
             static CTRL_BLOCK: ArcInner<$ty> = ArcInner::new($val);
-            pub(super) static PTR: Arc<$ty> = unsafe { Arc::from_static_inner_ref(&CTRL_BLOCK) };
+            pub(crate) static PTR: Arc<$ty> = unsafe { Arc::from_static_inner_ref(&CTRL_BLOCK) };
         }
-        use $name::PTR as $name;
+        pub(crate) use $name::PTR as $name;
     };
 }
 

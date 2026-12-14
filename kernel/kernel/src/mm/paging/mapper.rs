@@ -19,6 +19,8 @@
 //! tables requires a separate TLB protocol.
 
 use super::{FrameAllocator, PageFormat};
+#[cfg(all(paging, target_arch = "riscv64"))]
+use crate::mm::cow;
 use crate::mm::{
     kernel_phys_to_virt, CachePolicy, MemAttribute, MemFlags, MemType, PhysicalAddress,
     VirtualAddress,
@@ -358,24 +360,61 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         let result = (|| {
             unsafe { self.prepare_range(virt, len) }?;
             for (va, src_phys, attributes) in pending {
-                let frame = self
-                    .allocator
-                    .alloc_frame()
-                    .ok_or("out of backing frames")?;
-                // Copy the source page into the new frame through the kernel
-                // direct map. Both aliases are writable kernel VAs.
-                let src = kernel_phys_to_virt(src_phys).into_raw() as *const u8;
-                let dst = kernel_phys_to_virt(frame).into_raw() as *mut u8;
-                unsafe { core::ptr::copy_nonoverlapping(src, dst, P::PAGE_SIZE) };
-                if let Err(e) = unsafe {
-                    self.map_range(VirtualAddress::new(va), frame, P::PAGE_SIZE, attributes)
-                } {
+                // Copy-on-write: for RV64 fork, every page that has a writable
+                // source is write-protected in the child (and the parent is
+                // similarly re-protected in `AddressSpace::duplicate_from`
+                // before this function is called). Pages that already lack
+                // WRITE keep their exact attributes — code pages stay RX, etc.
+                #[cfg(all(paging, target_arch = "riscv64"))]
+                let cow_attr = MemAttribute {
+                    flags: attributes.flags - MemFlags::WRITE,
+                    memory_type: attributes.memory_type,
+                };
+                // Non-RV64 paths keep the original deep-copy semantics exactly.
+                #[cfg(not(all(paging, target_arch = "riscv64")))]
+                let cow_attr = attributes;
+
+                // All architectures except RV64 still alloc+copy here. RV64
+                // shares the source PFN directly — no new frame, no memcpy.
+                #[cfg(all(paging, target_arch = "riscv64"))]
+                {
                     unsafe {
-                        self.allocator
-                            .free_frame(frame)
-                            .expect("return unpublished frame");
+                        self.map_range(VirtualAddress::new(va), src_phys, P::PAGE_SIZE, cow_attr)?;
                     }
-                    return Err(e);
+                    // `share_frame` counts the child's new reference and reports
+                    // whether the frame was already tracked. An untracked frame
+                    // reads as refcount 0, which `cow` defines as "exclusive, one
+                    // implicit referrer" — so on the first share the parent's
+                    // reference has to be counted as well, otherwise two sharers
+                    // share one count and whichever side releases first hands the
+                    // frame back to buddy while the other keeps a live PTE into
+                    // it. That UAF only surfaces later, as corruption in an
+                    // unrelated allocation (e.g. a TinyArc whose rc already reads
+                    // 0). Once the frame is tracked every sharer is counted
+                    // individually, so later forks only add the child.
+                    if !cow::share_frame(src_phys.into_raw()) {
+                        cow::share_frame(src_phys.into_raw());
+                    }
+                }
+                #[cfg(not(all(paging, target_arch = "riscv64")))]
+                {
+                    let frame = self
+                        .allocator
+                        .alloc_frame()
+                        .ok_or("out of backing frames")?;
+                    let src = kernel_phys_to_virt(src_phys).into_raw() as *const u8;
+                    let dst = kernel_phys_to_virt(frame).into_raw() as *mut u8;
+                    unsafe { core::ptr::copy_nonoverlapping(src, dst, P::PAGE_SIZE) };
+                    if let Err(e) = unsafe {
+                        self.map_range(VirtualAddress::new(va), frame, P::PAGE_SIZE, cow_attr)
+                    } {
+                        unsafe {
+                            self.allocator
+                                .free_frame(frame)
+                                .expect("return unpublished frame");
+                        }
+                        return Err(e);
+                    }
                 }
             }
             Ok(())
@@ -425,11 +464,28 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 let entry = unsafe { slot.read() };
                 if entry & 0b11 == 0b10 {
                     let frame = P::table_address(entry | 1).expect("retired page descriptor");
+                    // Copy-on-write: decrement the frame refcount.  If it's
+                    // still shared, skip the buddy free — some sibling address
+                    // space still has a PTE pointing at this PFN.
+                    let should_free = {
+                        #[cfg(all(paging, target_arch = "riscv64"))]
+                        {
+                            cow::drop_frame_ref(frame)
+                        }
+                        #[cfg(not(all(paging, target_arch = "riscv64")))]
+                        {
+                            true
+                        }
+                    };
                     unsafe {
                         slot.write(0);
-                        self.allocator
-                            .free_frame(PhysicalAddress::new(frame))
-                            .expect("release owned backing");
+                    }
+                    if should_free {
+                        unsafe {
+                            self.allocator
+                                .free_frame(PhysicalAddress::new(frame))
+                                .expect("release owned backing");
+                        }
                     }
                 }
             }

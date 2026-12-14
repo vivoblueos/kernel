@@ -14,6 +14,9 @@
 
 pub mod address_space;
 
+#[cfg(all(paging, target_arch = "riscv64"))]
+pub mod cow;
+
 mod mem_attribute;
 pub use mem_attribute::{CachePolicy, MemAttribute, MemFlags, MemType};
 

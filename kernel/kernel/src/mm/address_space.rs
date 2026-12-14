@@ -25,6 +25,12 @@ pub use stack_startup::UserStackStart;
 
 #[cfg(all(paging, target_arch = "riscv64"))]
 use crate::allocator::frame::BuddyPagingAlloc;
+#[cfg(all(paging, target_arch = "riscv64"))]
+use crate::allocator::BUDDY_ALLOC;
+#[cfg(all(paging, target_arch = "riscv64"))]
+use crate::arch::riscv::mmu::{flush_tlb, set_leaf_perms, translate, Perms};
+#[cfg(all(paging, target_arch = "riscv64"))]
+use crate::mm::cow;
 #[cfg(paging)]
 use crate::mm::{CachePolicy, MemType};
 #[cfg(paging)]
@@ -506,6 +512,132 @@ impl AddressSpace {
             .filter(|vma| vma.contains(addr))
     }
 
+    /// Demand-allocate and map a zero-filled frame for a single anonymous page.
+    ///
+    /// Called from the page-fault handler when a user access falls inside an
+    /// anonymous VMA that has no backing physical page yet.  Allocates one
+    /// order-0 frame, zeros it, registers it with the COW refcount table
+    /// (refcount = 1), and installs a RW leaf for the containing VMA's flags.
+    ///
+    /// Returns `true` on success; `false` means OOM or another recoverable
+    /// failure and the fault handler must fall through to the fatal arm.
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    pub(crate) fn demand_zero_page(&self, fault_va: usize, vma_flags: MemFlags) -> bool {
+        let phys = match BUDDY_ALLOC.alloc_pages_phys_addr(0) {
+            Some(p) => p,
+            None => return false,
+        };
+
+        // Zero-fill the frame through the kernel direct map (phys == virt in
+        // M-mode).
+        unsafe {
+            let dst =
+                crate::mm::kernel_phys_to_virt(PhysicalAddress::new(phys)).into_raw() as *mut u8;
+            core::ptr::write_bytes(dst, 0, PageEntry::PAGE_SIZE);
+        }
+
+        // Register with the COW refcount table.  Refcount starts at 1 — this
+        // page is initially private to this address space.
+        cow::share_frame(phys);
+
+        // Build attributes from the VMA flags we're installing.  USER is
+        // implicit for every user mapping here.
+        let attrs = MemAttribute {
+            flags: vma_flags | MemFlags::USER,
+            memory_type: MemType::Normal(CachePolicy::WriteBack),
+        };
+
+        let page_va = fault_va & !(PageEntry::PAGE_SIZE - 1);
+        let phys_addr = PhysicalAddress::new(phys);
+        let virt = VirtualAddress::new(page_va);
+
+        let result = {
+            let mut state = self.state.irqsave_lock();
+            // SAFETY: we hold `state` exclusively and the address space is
+            // inactive from the perspective of other CPUs.  The destination is
+            // freshly-reserved (the VMA already covers it) and we're only
+            // adding one leaf.
+            unsafe {
+                state
+                    .mapper
+                    .map_range(virt, phys_addr, PageEntry::PAGE_SIZE, attrs)
+            }
+        };
+
+        if result.is_err() {
+            // mapper.map_range failed — return the frame to the buddy pool.
+            unsafe {
+                cow::drop_frame_ref(phys);
+                BUDDY_ALLOC.free_pages_phys_addr(phys, 0);
+            }
+            return false;
+        }
+
+        flush_tlb();
+        true
+    }
+
+    /// Release every present page in `[start, start+len)`, including its VMA.
+    ///
+    /// Walks the PTEs under the range and drops each frame's COW refcount
+    /// before returning the physical storage to the buddy pool.  Shared pages
+    /// (refcount > 1) decrement the refcount and skip the free so a sibling
+    /// address space can keep using the frame.
+    #[cfg(all(paging, target_arch = "riscv64"))]
+    pub(crate) fn release_range(&self, start: usize, len: usize) -> Result<(), error::Error> {
+        if (start | len) & (PageEntry::PAGE_SIZE - 1) != 0 {
+            return Err(error::code::EINVAL);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
+        let mut state = self.state.irqsave_lock();
+
+        // Clip every VMA that intersects `[start, end)`.  A VMA that begins
+        // inside the range gets split off as a right fragment; one that ends
+        // inside becomes a left fragment; fully-covered ones are dropped.
+        //
+        // Iterate over a snapshot so we can mutate the tree while walking.
+        let vmacheck: Vec<_> = state.vmas.range(..end).map(|(&k, &v)| (k, v)).collect();
+        for (key, vma) in vmacheck {
+            if vma.end() <= start || vma.start() >= end {
+                continue;
+            }
+            // If the VMA starts before our range, trim it to end at `start`.
+            if vma.start() < start {
+                state.vmas.get_mut(&key).unwrap().set_end(start)?;
+            }
+            // If the VMA ends after our range, trim it to start at `end`.
+            if vma.end() > end {
+                state
+                    .vmas
+                    .insert(end, Vma::new(end, vma.end(), vma.flags())?);
+            }
+            // If the VMA is now fully inside our range (start <= vma.start()
+            // and end >= vma.end()), remove it.
+            let trimmed = state.vmas.get(&key).copied();
+            if let Some(v) = trimmed
+                && start <= v.start()
+                && end >= v.end()
+            {
+                state.vmas.remove(&key);
+            }
+        }
+
+        // Now drop the PTEs for the whole range.  `release_owned_range` walks
+        // each page, clears the valid bit, and — on RV64 — drops the COW
+        // refcount before returning the frame to buddy (or skipping free if
+        // still shared).
+        unsafe {
+            state
+                .mapper
+                .release_owned_range(VirtualAddress::new(start), len, flush_tlb);
+        }
+        flush_tlb();
+        Ok(())
+    }
+
     /// Invoke `f` for every VMA in ascending start-address order.
     ///
     /// The tree lock is held for the duration of the call, so `f` must not
@@ -591,6 +723,41 @@ impl AddressSpace {
                     return Err(error::code::ENOMEM);
                 }
             }
+        }
+
+        // Copy-on-write parent reprotect (RV64 only): now that the child holds
+        // a shared PFN with refcount > 1, clear WRITE from every writable
+        // parent PTE so the first parent-side write also faults and triggers
+        // the same copy-as-child path above.  Read-only pages (RX code, etc.)
+        // are left untouched — they are never COW targets.
+        //
+        // Must happen AFTER clone so `duplicate_owned_range` still sees the
+        // parent's live RW PTE state when computing the child's COW attributes.
+        #[cfg(all(paging, target_arch = "riscv64"))]
+        {
+            let parent_root = parent_mapper.root_address().into_raw();
+            let parent_root_copy = parent_root;
+            // Explicitly drop the parent_state borrow so the per-PTE loop can
+            // independently hold it via the already-captured root phys.
+            drop(parent_state);
+            for vma in parent.state.irqsave_lock().vmas.values() {
+                let start = vma.start();
+                let end = vma.end();
+                let len = end - start;
+                if (start | len) & (PageEntry::PAGE_SIZE - 1) != 0 || len == 0 {
+                    continue;
+                }
+                for va in (start..end).step_by(PageEntry::PAGE_SIZE) {
+                    if let Some((_, perms)) = unsafe { translate(parent_root_copy, va) }
+                        && perms.contains(Perms::WRITE)
+                    {
+                        unsafe {
+                            set_leaf_perms(parent_root_copy, va, perms.without(Perms::WRITE));
+                        }
+                    }
+                }
+            }
+            flush_tlb();
         }
 
         // Inherit the user-stack layout so the child resumes on a copied stack.
