@@ -12,9 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::devices::console::get_console;
+use crate::{
+    devices::console::get_console,
+    sync::SpinLock,
+};
 use blueos_infra::no_let_underscore::IgnoreResult;
 use core::{fmt, str};
+
+/// Serialises whole-line console writes across SMP cores. Without this, two
+/// `kprintln!` from different hart's trap paths interleave mid-line and the
+/// resulting mangled stream breaks host-side log regexes — see PR #16 where
+/// fork's two child/parent "user thread exiting" lines collapsed into one,
+/// the status codes got rearranged, and the QEMU checker never fired
+/// SUCCEED-ON-COUNTS.
+///
+/// `EarlyConsole` (boot-before-console) stays unsynchronised; it runs before
+/// other cores exist.
+static CONSOLE_WRITE_LOCK: SpinLock<()> = SpinLock::new(());
 
 #[macro_export]
 macro_rules! kprintln {
@@ -50,6 +64,9 @@ macro_rules! kearly_println {
 pub struct Console;
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        // Acquire the whole-line lock before the first byte so two callers
+        // from different harts cannot interleave mid-format-string.
+        let _guard = CONSOLE_WRITE_LOCK.irqsave_lock();
         get_console().write(0, s.as_bytes(), true).ignore_result();
         Ok(())
     }
