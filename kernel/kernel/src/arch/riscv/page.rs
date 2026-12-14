@@ -167,6 +167,26 @@ impl PageFormat for PageEntry {
         addr < (1usize << VA_WINDOW_BITS)
     }
 
+    fn entry_flags(entry: usize) -> MemFlags {
+        let mut flags = MemFlags::empty();
+        if entry & PTE_R != 0 {
+            flags |= MemFlags::READ;
+        }
+        if entry & PTE_W != 0 {
+            flags |= MemFlags::WRITE;
+        }
+        if entry & PTE_X != 0 {
+            flags |= MemFlags::EXECUTE;
+        }
+        if entry & PTE_U != 0 {
+            flags |= MemFlags::USER;
+        }
+        if entry & PTE_G != 0 {
+            flags |= MemFlags::GLOBAL;
+        }
+        flags
+    }
+
     fn get_index(base: usize, level: u8) -> usize {
         assert!(level < LEVELS, "Invalid page table level");
         // Level 0 is the root, so the top 9 bits of the 39-bit address.

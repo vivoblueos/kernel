@@ -649,15 +649,23 @@ define_syscall_handler!(application_finish_exit() -> c_long {
 fn fork_impl() -> core::ffi::c_long {
     use core::ffi::c_long;
 
-    // The child context is copied field-by-field through the aarch64 frame
-    // layout (`x0`/`elr`/`sp_el0`). RV64 needs its own translation of that
-    // copy before fork can be enabled there; ENOSYS is the honest answer until
-    // then.
-    #[cfg(not(all(paging, enable_vfs, target_arch = "aarch64")))]
+    // `Process::fork` and `AddressSpace::duplicate_from` provide the child
+    // process, a copied fd table and private page backing. The remaining
+    // arch-specific piece is the register state: the child must resume at the
+    // syscall return PC with the parent's registers and `a0 = 0`.
+    #[cfg(not(all(
+        paging,
+        enable_vfs,
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    )))]
     {
         -(libc::ENOSYS as c_long)
     }
-    #[cfg(all(paging, enable_vfs, target_arch = "aarch64"))]
+    #[cfg(all(
+        paging,
+        enable_vfs,
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
     {
         use crate::{arch::Context as ArchContext, process::ProcessManager};
 
@@ -669,27 +677,53 @@ fn fork_impl() -> core::ffi::c_long {
             return -(libc::EPERM as c_long);
         }
 
-        let parent_ctx: &ArchContext = unsafe { &*(current.saved_sp() as *const ArchContext) };
+        // The parent's syscall-return frame is the outermost U-mode trap frame.
+        // Do not read `current.saved_sp()` here: a running thread clears it on
+        // entry to the CPU and only republishes it when switched out.
+        //
+        // RV64's U-entry swap lands exactly at `stack.top() - size_of::<Context>()`;
+        // nested interrupts use lower addresses. AArch64 keeps its separate
+        // stack-top convention in `current_el0_svc_frame()`.
+        #[cfg(target_arch = "riscv64")]
+        let parent_ctx = current.initial_context_ptr();
+        #[cfg(target_arch = "aarch64")]
+        let parent_ctx = crate::arch::Context::current_el0_svc_frame();
 
-        // Create the child process
+        // Create the child process. This also clones the fd table and the
+        // address space before the child becomes runnable.
         let child = match ProcessManager::get().fork_process(&parent) {
             Ok(c) => c,
             Err(_) => return -(libc::ENOMEM as c_long),
         };
         let child_pid = child.pid().0 as c_long;
 
+        // SAFETY: `parent_ctx` points at the live, aligned outer trap frame of
+        // the current user thread and this syscall cannot return until the copy
+        // is complete. We only read it.
         let mut child_ctx: ArchContext = unsafe { core::ptr::read(parent_ctx) };
-        child_ctx.x0 = 0;
+        #[cfg(target_arch = "riscv64")]
+        {
+            child_ctx.a0 = 0;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            child_ctx.x0 = 0;
+        }
 
-        let child_thread = Builder::new(Entry::User {
-            pc: parent_ctx.elr,
-            sp: parent_ctx.sp_el0,
-        })
-        .build();
+        // Build with a provisional entry so the thread allocates its kernel
+        // stack and initial frame, then overwrite that frame with the cloned
+        // state before publishing the child to the scheduler.
+        #[cfg(target_arch = "riscv64")]
+        let (pc, sp) = (child_ctx.mepc, child_ctx.mscratch);
+        #[cfg(target_arch = "aarch64")]
+        let (pc, sp) = (child_ctx.elr, child_ctx.sp_el0);
 
+        let child_thread = Builder::new(Entry::User { pc, sp }).build();
         {
             let mut w = child_thread.lock();
-            let dst = w.saved_sp() as *mut ArchContext;
+            let dst = w.initial_context_ptr();
+            // SAFETY: the new thread has not been published or queued yet, so
+            // its initial frame is exclusively owned by this builder guard.
             unsafe { core::ptr::write(dst, child_ctx) };
         }
 
@@ -699,10 +733,12 @@ fn fork_impl() -> core::ffi::c_long {
             return -(libc::EAGAIN as c_long);
         }
 
-        debug_assert_eq!(
-            scheduler::queue_ready_thread(thread::IDLE, child_thread),
-            Ok(())
-        );
+        if scheduler::queue_ready_thread(thread::IDLE, child_thread.clone()).is_err() {
+            let mut t = child_thread.clone();
+            thread::GlobalQueueVisitor::remove(&mut t);
+            child.remove_thread(&mut t);
+            return -(libc::EAGAIN as c_long);
+        }
 
         child_pid
     }

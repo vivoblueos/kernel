@@ -31,6 +31,9 @@ static mut ZEROED: u32 = 0;
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> u32 {
     unsafe {
+        #[cfg(all(target_arch = "riscv64", not(loader_test_exec), not(linux_abi_payload)))]
+        fork_smoke();
+
         let initialized = addr_of!(INITIALIZED).read_volatile();
         let zeroed = addr_of!(ZEROED).read_volatile();
         let result = if initialized != INITIAL_VALUE || zeroed != 0 {
@@ -59,6 +62,31 @@ pub extern "C" fn _start() -> u32 {
             exit_thread(result)
         }
     }
+}
+
+/// Minimal fork proof for the RV64 boot payload.
+///
+/// The child must return from `Fork` with `a0 = 0`; the parent must observe a
+/// positive PID. Each side exits with a distinct status, which the kernel logs
+/// on `ExitThread`. No libc, allocation, waitpid or user-pointer copying is
+/// involved, so this isolates frame cloning and child scheduling.
+#[cfg(all(target_arch = "riscv64", not(loader_test_exec), not(linux_abi_payload)))]
+fn fork_smoke() {
+    use blueos_header::syscalls::NR::Fork;
+
+    let pid = bk_syscall!(Fork) as isize;
+    if pid < 0 {
+        exit_thread(0x46_0000u32.wrapping_add((-pid) as u32));
+    }
+    if pid == 0 {
+        exit_thread(0x46_4f52); // "FOR": child resumed with a0 = 0
+    }
+    let mut yields = 0;
+    while yields < 8 {
+        bk_syscall!(blueos_header::syscalls::NR::SchedYield);
+        yields += 1;
+    }
+    exit_thread(0x46_5041); // "FPA": parent observed the child PID
 }
 
 /// Terminate the thread with the `NR::ExitThread` syscall, issued from EL0

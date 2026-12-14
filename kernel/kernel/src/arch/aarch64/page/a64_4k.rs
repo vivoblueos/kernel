@@ -171,6 +171,36 @@ impl<const LEVELS: u8> PageFormat for PageEntry<LEVELS> {
         }
         value
     }
+    fn entry_flags(entry: usize) -> MemFlags {
+        let leaf = InMemoryRegister::<usize, LEAF_PAGE::Register>::new(entry);
+        let mut flags = MemFlags::READ;
+        match leaf.read_as_enum(LEAF_PAGE::AP) {
+            Some(LEAF_PAGE::AP::Value::EL0_RW) | Some(LEAF_PAGE::AP::Value::EL0_RO) => {
+                flags |= MemFlags::USER;
+            }
+            _ => {}
+        }
+        if matches!(
+            leaf.read_as_enum(LEAF_PAGE::AP),
+            Some(LEAF_PAGE::AP::Value::EL0_RW) | Some(LEAF_PAGE::AP::Value::EL1_RW)
+        ) {
+            flags |= MemFlags::WRITE;
+        }
+        let user = flags.contains(MemFlags::USER);
+        let xn = if user {
+            leaf.is_set(LEAF_PAGE::UXN)
+        } else {
+            leaf.is_set(LEAF_PAGE::PXN)
+        };
+        if !xn {
+            flags |= MemFlags::EXECUTE;
+        }
+        if !leaf.is_set(LEAF_PAGE::NG) {
+            flags |= MemFlags::GLOBAL;
+        }
+        flags
+    }
+
     fn get_index(base: usize, level: u8) -> usize {
         assert!(level < LEVELS, "Invalid page table level");
         let shift = 12 + 9 * (LEVELS - 1 - level);

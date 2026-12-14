@@ -121,6 +121,11 @@ class Checker(object):
         self.succ_lines = []
         self.fail_lines = []
         self.counters = []
+        # When true, stop successfully only after every COUNT directive has
+        # reached its expected value. Unlike ASSERT-SUCC this does not stop at
+        # the first matching line, which matters when a test waits for several
+        # independently scheduled threads to print their completion lines.
+        self.succeed_on_counts = False
         self.test_dir = os.path.abspath(test_dir)
         # A Rust panic is always terminal for a QEMU check. Detect the standard
         # panic preamble independently of per-test directives so a halted guest
@@ -153,6 +158,10 @@ class Checker(object):
 
     def add_count(self, pattern, expected):
         self.counters.append([pattern, expected, 0])
+        return self
+
+    def set_succeed_on_counts(self, enabled):
+        self.succeed_on_counts = enabled
         return self
 
     def add_rule(self, pattern, action, priority):
@@ -235,6 +244,11 @@ class Checker(object):
                     sys.stdout.flush()
                     try:
                         self.check(output_line)
+                        if self.succeed_on_counts and self.counters and all(
+                                seen >= expected
+                                for _, expected, seen in self.counters):
+                            succ = self.counts_satisfied()
+                            break
                     except GuestPanicException:
                         await self.drain_panic_output(process.stdout)
                         LOGGER.error(
@@ -248,7 +262,8 @@ class Checker(object):
                         # The terminal success line arrived: every COUNT
                         # directive must have seen exactly its expected number
                         # of matching lines over the whole run.
-                        succ = self.counts_satisfied()
+                        succ = not self.succeed_on_counts and self.counts_satisfied(
+                        )
                         break
         except asyncio.TimeoutError:
             LOGGER.error('Check Timeout')
@@ -280,6 +295,7 @@ CHECK_SUCC = re.compile(r'^//\s*CHECK-SUCC:\s*(.*)$')
 ASSERT_FAIL = re.compile(r'^//\s*ASSERT-FAIL:\s*(.*)$')
 ASSERT_SUCC = re.compile(r'^//\s*ASSERT-SUCC:\s*(.*)$')
 COUNT = re.compile(r'^//\s*COUNT:\s*(.*?)\s*==\s*(\d+)\s*$')
+SUCCEED_ON_COUNTS = re.compile(r'^//\s*SUCCEED-ON-COUNTS\s*$')
 NEWLINE_TIMEOUT = re.compile(r'^//\s*NEWLINE-TIMEOUT:\s*(\d+)$')
 TOTAL_TIMEOUT = re.compile(r'^//\s*TOTAL-TIMEOUT:\s*(\d+)$')
 
@@ -312,6 +328,9 @@ class DirectiveParser(object):
                 if m:
                     self.checker.add_count(re.compile(m.group(1)),
                                            int(m.group(2)))
+                    continue
+                if SUCCEED_ON_COUNTS.match(line):
+                    self.checker.set_succeed_on_counts(True)
                     continue
                 m = NEWLINE_TIMEOUT.match(line)
                 if m:

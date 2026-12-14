@@ -565,13 +565,17 @@ impl AddressSpace {
                     return Err(error::code::EEXIST);
                 }
                 state.vmas.insert(start, *vma);
-                if vma.flags().is_empty() {
+                // NONE-only reservations (for example stack guard pages) have
+                // no accessible leaf to copy. They are metadata-only in the
+                // child too; `prepare_range` must not allocate tables for them.
+                if !vma
+                    .flags()
+                    .intersects(MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE)
+                {
                     continue;
                 }
-                let attributes = MemAttribute {
-                    flags: vma.flags(),
-                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                };
+                // The mapper derives each page's permissions from the source
+                // PTE; VMA flags are only the reservation's initial value.
                 // SAFETY: this space is inactive and exclusively owned by the
                 // caller; the destination range was just reserved and is empty.
                 let mapped = unsafe {
@@ -579,7 +583,6 @@ impl AddressSpace {
                         parent_mapper,
                         VirtualAddress::new(start),
                         len,
-                        attributes,
                         || {},
                     )
                 };
@@ -680,6 +683,52 @@ mod tests {
         assert_eq!(aspace.user_end(), usize::MAX);
         assert!(aspace.find_containing(0).is_none());
         assert!(aspace.find_containing(0x1000).is_none());
+    }
+
+    #[cfg(paging)]
+    #[test]
+    fn fork_duplicate_preserves_live_segment_permissions() {
+        const BASE: usize = 0x1000_0000;
+        let parent = AddressSpace::new().unwrap();
+        parent
+            .load_image_range(
+                BASE,
+                PageEntry::PAGE_SIZE,
+                MemFlags::READ | MemFlags::WRITE | MemFlags::USER,
+            )
+            .unwrap();
+        // The loader reprotects text after inserting the reservation; the VMA
+        // intentionally keeps its initial RW flags.
+        parent
+            .protect_image(
+                BASE,
+                PageEntry::PAGE_SIZE,
+                MemFlags::READ | MemFlags::EXECUTE | MemFlags::USER,
+            )
+            .unwrap();
+
+        let child = AddressSpace::new().unwrap();
+        child.duplicate_from(&parent).unwrap();
+        let parent_root = parent.root_address().into_raw();
+        let child_root = child.root_address().into_raw();
+        #[cfg(target_arch = "riscv64")]
+        {
+            let (_, parent_perms) =
+                unsafe { crate::arch::mmu::translate(parent_root, BASE) }.unwrap();
+            let (_, child_perms) =
+                unsafe { crate::arch::mmu::translate(child_root, BASE) }.unwrap();
+            assert!(parent_perms.contains(crate::arch::mmu::Perms::EXEC));
+            assert_eq!(child_perms, parent_perms);
+        }
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            let state = child.state.irqsave_lock();
+            let entry = state.mapper.leaf_descriptor(BASE).unwrap();
+            assert_eq!(
+                <PageEntry as PageFormat>::entry_flags(entry),
+                MemFlags::READ | MemFlags::EXECUTE | MemFlags::USER
+            );
+        }
     }
 
     // Compares against the published kernel root, which RV64 never creates.

@@ -20,8 +20,10 @@
 
 use super::{FrameAllocator, PageFormat};
 use crate::mm::{
-    kernel_phys_to_virt, MemAttribute, MemFlags, MemType, PhysicalAddress, VirtualAddress,
+    kernel_phys_to_virt, CachePolicy, MemAttribute, MemFlags, MemType, PhysicalAddress,
+    VirtualAddress,
 };
+use alloc::vec::Vec;
 use core::{marker::PhantomData, mem::size_of};
 
 /// Initialization of newly allocated mapping backing, before publication.
@@ -314,10 +316,8 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         src_mapper: &PageMapper<F, P>,
         virt: VirtualAddress,
         len: usize,
-        attributes: MemAttribute,
         mut synchronize: impl FnMut(),
     ) -> Result<(), &'static str> {
-        Self::validate_attributes(attributes)?;
         let start = virt.into_raw();
         let end = start.checked_add(len).ok_or("owned mapping overflow")?;
         if len == 0 || (start | len) & (P::PAGE_SIZE - 1) != 0 {
@@ -329,20 +329,35 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         {
             return Err("mapping range exceeds address space");
         }
+        let mut pending = Vec::new();
         for va in (start..end).step_by(P::PAGE_SIZE) {
             if self.leaf_entry(va).is_some() {
                 return Err("owned range already mapped");
             }
-            if src_mapper.leaf_entry(va).is_none() {
-                return Err("source range is not fully populated");
+            let src_entry = src_mapper
+                .leaf_entry(va)
+                .ok_or("source range is not fully populated")?;
+            // The VMA records the reservation's initial flags only. Loader
+            // segments are reprotected afterwards, so derive each destination
+            // page's permissions from the live source PTE; using the VMA flags
+            // here would silently turn an RX code page into RW and crash the
+            // child's first instruction fetch.
+            let flags = P::entry_flags(src_entry);
+            if !flags.intersects(MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE) {
+                return Err("source page has no accessible mapping");
             }
+            let attributes = MemAttribute {
+                flags,
+                memory_type: MemType::Normal(CachePolicy::WriteBack),
+            };
+            let src_phys = src_mapper
+                .translate(va)
+                .ok_or("source page disappeared during clone")?;
+            pending.push((va, src_phys, attributes));
         }
         let result = (|| {
             unsafe { self.prepare_range(virt, len) }?;
-            for va in (start..end).step_by(P::PAGE_SIZE) {
-                let src_phys = src_mapper
-                    .translate(va)
-                    .ok_or("source page disappeared during clone")?;
+            for (va, src_phys, attributes) in pending {
                 let frame = self
                     .allocator
                     .alloc_frame()

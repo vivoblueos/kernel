@@ -19,8 +19,8 @@ pub mod mapper;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_arch = "aarch64")]
-use crate::mm::{memory_bank::MemoryBank, CachePolicy, MemFlags, MemType};
-use crate::mm::{MemAttribute, PhysicalAddress};
+use crate::mm::{memory_bank::MemoryBank, CachePolicy, MemType};
+use crate::mm::{MemAttribute, MemFlags, PhysicalAddress};
 
 // Used before BSS initialization; retain publication when CPU0 clears BSS so
 // secondary CPUs can still enter through the shared bootstrap table.
@@ -133,6 +133,13 @@ pub trait PageFormat {
     const VA_WINDOW_BITS: u8 = Self::VIRT_ADDR_BITS;
 
     fn get_translate(base: usize, att: MemAttribute, is_block: bool) -> usize;
+    /// Decode the permission/scope bits of an existing leaf.
+    ///
+    /// Fork must reproduce the *live* mapping permissions: loader segments are
+    /// reprotected after their VMA is inserted, and VMA metadata is only a
+    /// range reservation, not a per-page permission record. Hardware status
+    /// bits such as accessed/dirty are intentionally not part of [`MemFlags`].
+    fn entry_flags(entry: usize) -> MemFlags;
     fn get_index(base: usize, level: u8) -> usize;
     /// Encode a descriptor pointing to the next page-table level.
     fn table_descriptor(base: usize) -> usize;

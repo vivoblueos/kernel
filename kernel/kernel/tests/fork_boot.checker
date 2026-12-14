@@ -1,0 +1,15 @@
+// TOTAL-TIMEOUT: 300
+// NEWLINE-TIMEOUT: 120
+// SUCCEED-ON-COUNTS
+// ASSERT-FAIL: Oops:
+// ASSERT-FAIL: user .* — killing process
+// ASSERT-FAIL: user thread exiting with status 0x460000
+// COUNT: init_user_app: spawned user process == 1
+// COUNT: user thread exiting with status 0x464f52 == 1
+// COUNT: user thread exiting with status 0x465041 == 1
+//
+// The RV64 BlueOS-ABI boot payload forks once. 0x464f52 ("FOR") is the child
+// returning from fork with a0 = 0; 0x465041 ("FPA") is the parent after it
+// observes a positive child PID. SUCCEED-ON-COUNTS keeps reading until both
+// lines have arrived, unlike ASSERT-SUCC which would stop at the first exit.
+// A negative fork result exits with 0x460000 | -errno instead.

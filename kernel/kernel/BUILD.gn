@@ -288,7 +288,11 @@ if (defined(qemu_exe) && qemu_exe != "") {
 if (board == "qemu_riscv64") {
   run_qemu_check("run_user_boot_check") {
     runner = ":kernel_runner"
-    checker = "tests/user_boot.checker"
+    if (syscall_mode == "linux_abi") {
+      checker = "tests/user_boot.checker"
+    } else {
+      checker = "tests/fork_boot.checker"
+    }
   }
 }
 
