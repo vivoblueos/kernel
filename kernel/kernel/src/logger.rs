@@ -49,6 +49,13 @@ impl log::Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        // Hold this lock across the whole `kprintln!` call so the timestamp/
+        // cpu/tid prefix and the record body land on the same line; otherwise
+        // two trap paths on different harts interleave mid-line (see PR #16
+        // fork_smoke where both parent and child ExitThread logs collapsed
+        // into one). The inner `Console::write_str` lock still catches any
+        // caller that bypasses the logger.
+        let _guard = LOGGER_MUTEX.irqsave_lock();
         let timestamp = time::now().as_millis();
         let tid = scheduler::current_thread_id();
         let cpu = arch::current_cpu_id();
