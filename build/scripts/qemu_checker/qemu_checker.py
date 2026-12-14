@@ -344,14 +344,21 @@ class DirectiveParser(object):
         return True
 
 
+# A launch that printed no guest output at all never reached the kernel, so it
+# carries no verdict about the code under test. Shared CI hosts are the usual
+# cause: the build competes for the same cores, and 4 TCG vCPUs starved of host
+# CPU hang the SMP boot path before the first line (see
+# build/boards/qemu_riscv64.gni). Measured runs need up to three launches before
+# one is scheduled cleanly, so budget four.
+MAX_LAUNCH_ATTEMPTS = 4
+
+
 def run_and_check(config):
-    # A checker *timeout* with no guest output means the emulator never
-    # reached the kernel (for example, it was starved of host CPU); give that
-    # one more chance. If the guest already printed progress and then went
-    # quiet, a retry would only hide a possible hang, so fail immediately.
-    # Panics, assertion failures and count mismatches are verdicts and are
-    # never retried.
-    for attempt in range(2):
+    # Only a silent launch is retried. If the guest already printed progress
+    # and then went quiet, a retry would only hide a possible hang, so fail
+    # immediately. Panics, assertion failures and count mismatches are verdicts
+    # and are never retried.
+    for attempt in range(MAX_LAUNCH_ATTEMPTS):
         checker = Checker(config.s, config.t)
         directive_parser = DirectiveParser(checker)
         if not directive_parser.parse(config.check_file):
