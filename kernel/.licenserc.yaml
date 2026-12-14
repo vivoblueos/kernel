@@ -62,6 +62,7 @@ header:  # `header` section is configurations for source codes license header.
       - "**/*.bak"
       - "**/.config"
       - "**/Kconfig"
+      - "**/app.conf"
       - "**/LICENSE_*"
       - "**/common_checker.test"  # qemu checker
       - "**/*.checker"

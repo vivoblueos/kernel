@@ -1,0 +1,48 @@
+# Copyright (c) 2025 vivo Mobile Communication Co., Ltd.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import("//build/boards/${board}.gni")
+import("//build/templates/reload_autoconf_and_build.gni")
+import("//build/toolchain/blueos.gni")
+
+reload_autoconf_and_build("linux_app") {
+  app_conf = [ "app.conf" ]
+  crate_name = "linux_app"
+  crate_type = "bin"
+  sources = [ "../../src/kernel_image.rs" ]
+  deps = [ "//kernel/kernel:blueos" ]
+  linker_script = default_linker_script
+  rustflags = [ "-Clink-arg=-Wl,-u,_start" ]
+  configs = [
+    "//build/boards/${board}:kernel_config",
+    "//kernel/kconfig:kconfigs",
+  ]
+}
+
+fetch_remote_file("linux_app_rootfs") {
+  url = "https://github.com/vivoblueos/toolchain/releases/download/v0.9.0/rootfs-2026_12_07_10_00.ext4"
+  sha256 = "ea8e3003dcf16d0536271b46ed3faac236bb2283087466cd2fb4652784a7abf6"
+}
+
+_rootfs_outputs = get_target_outputs(":linux_app_rootfs")
+
+gen_qemu_runner("linux_app_runner") {
+  img = ":linux_app"
+  qemu = qemu_exe
+  machine = qemu_machine
+  block_args = qemu_block_args
+  prebuilt_block_img = ":linux_app_rootfs"
+  prebuilt_block_img_path = _rootfs_outputs[0]
+  qemu_args = qemu_extra_args
+}

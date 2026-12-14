@@ -16,12 +16,13 @@ use alloc::{boxed::Box, sync::Arc};
 use blueos::{
     config::DEFAULT_STACK_SIZE,
     loader::{
-        Application, ApplicationExit, ApplicationState, StartupArguments, StartupError,
+        Application, ApplicationExit, ApplicationState, ElfAuxv, StartupArguments, StartupError,
         StartupStorage,
     },
     thread::{Cleanup, DeferredCleanup, Stack},
 };
 use blueos_header::startup::{auxv, STACK_ALIGNMENT};
+use blueos_loader::{ImageMapping, LoadedImage};
 use blueos_test_macro::test;
 use core::{
     ffi::{c_char, CStr},
@@ -36,14 +37,27 @@ unsafe extern "C" {
     static STD_TEST_ELF_PATH: *const c_char;
 }
 
+fn elf_auxv(
+    image: &LoadedImage<impl ImageMapping>,
+    page_size: Option<usize>,
+) -> Result<ElfAuxv, StartupError> {
+    ElfAuxv::new(
+        image.entry().ok_or(StartupError::MissingEntry)?,
+        image.program_headers(),
+        None,
+        page_size,
+    )
+}
+
 fn prepare(
     stack_size: usize,
-    page_size: usize,
+    page_size: Option<usize>,
 ) -> Result<StartupStorage<blueos::loader::adapters::FlatImageAllocation>, StartupError> {
     // SAFETY: the linker provides this live host fixture path.
     let path = unsafe { CStr::from_ptr(STARTUP_TEST_ELF_PATH) };
     let reader = super::runner::FileReader::open(path).unwrap();
     let image = blueos::loader::load_image(reader).unwrap();
+    let entries = elf_auxv(&image, page_size)?;
     let random = core::array::from_fn(|index| index as u8);
     StartupStorage::new(
         image,
@@ -51,7 +65,7 @@ fn prepare(
         StartupArguments {
             argv: &[c"startup-probe", c"pending", c""],
             envp: &[c"MODE=test"],
-            page_size,
+            auxv: entries.entries(),
             execfn: Some(c"/startup-probe"),
             random: Some(&random),
         },
@@ -60,7 +74,7 @@ fn prepare(
 
 #[test]
 fn test_startup_standard_stack_round_trip() {
-    let storage = prepare(DEFAULT_STACK_SIZE, 4096).unwrap();
+    let storage = prepare(DEFAULT_STACK_SIZE, None).unwrap();
     let sp = storage.initial_sp();
     let storage = Box::new(storage);
     assert_eq!(storage.initial_sp(), sp);
@@ -110,7 +124,7 @@ fn test_startup_standard_stack_round_trip() {
         Some(storage.image().entry().unwrap().get() as usize)
     );
     assert_eq!(decoded.aux_value(auxv::AT_BASE), Some(0));
-    assert_eq!(decoded.aux_value(auxv::AT_PAGESZ), Some(4096));
+    assert_eq!(decoded.aux_value(auxv::AT_PAGESZ), None);
     assert_eq!(decoded.auxv().last().unwrap().key, auxv::AT_NULL);
     assert_eq!(
         StartupInfo::from_words(storage.initial_words())
@@ -146,22 +160,22 @@ fn test_startup_bounded_decoder_rejects_bad_frames() {
 #[test]
 fn test_startup_rejects_insufficient_stack_and_invalid_page_size() {
     assert!(matches!(
-        prepare(64, 4096),
+        prepare(64, None),
         Err(StartupError::StackTooSmall)
     ));
     assert!(matches!(
-        prepare(DEFAULT_STACK_SIZE, 0),
+        prepare(DEFAULT_STACK_SIZE, Some(0)),
         Err(StartupError::InvalidPageSize)
     ));
     assert!(matches!(
-        prepare(DEFAULT_STACK_SIZE, 3),
+        prepare(DEFAULT_STACK_SIZE, Some(3)),
         Err(StartupError::InvalidPageSize)
     ));
 }
 
 #[test]
 fn test_startup_enters_independent_elf_in_rtos_thread() {
-    let storage = prepare(DEFAULT_STACK_SIZE, 4096).unwrap();
+    let storage = prepare(DEFAULT_STACK_SIZE, Some(4096)).unwrap();
     // argv[1] is writable application argument storage. Keep the ThreadNode
     // alive after retirement so its original stack allocation stays mapped.
     let result = storage.initial_words()[2] as *const c_char;
@@ -225,6 +239,7 @@ fn check_runtime(mode: &CStr) {
     assert_eq!(image.lifecycle().preinit().len(), 1);
     assert!(image.lifecycle().init().len() >= 2);
     assert!(image.lifecycle().fini().len() >= 2);
+    let entries = elf_auxv(&image, Some(4096)).unwrap();
     // The loader validates plans but libc executes them exactly once.
     let storage = StartupStorage::new(
         image,
@@ -232,7 +247,7 @@ fn check_runtime(mode: &CStr) {
         StartupArguments {
             argv: &[mode, c"...............................", c""],
             envp: &[c"MODE=test"],
-            page_size: 4096,
+            auxv: entries.entries(),
             execfn: None,
             random: None,
         },
@@ -310,13 +325,14 @@ fn test_static_pie_crt_runs_rust_std_main_and_thread() {
     // SAFETY: the linker defines this symbol as a live NUL-terminated host path.
     let path = unsafe { CStr::from_ptr(STD_TEST_ELF_PATH) };
     let image = blueos::loader::load_image(super::runner::FileReader::open(path).unwrap()).unwrap();
+    let entries = elf_auxv(&image, Some(4096)).unwrap();
     let storage = StartupStorage::new(
         image,
         Stack::from_size(DEFAULT_STACK_SIZE).unwrap(),
         StartupArguments {
             argv: &[c"rust-std-probe", c"..............................."],
             envp: &[c"MODE=rust-std"],
-            page_size: 4096,
+            auxv: entries.entries(),
             execfn: None,
             random: None,
         },

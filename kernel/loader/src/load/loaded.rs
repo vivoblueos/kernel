@@ -71,4 +71,41 @@ impl<A: ImageMapping> LoadedImage<A> {
     pub fn protection_level(&self) -> ProtectionLevel {
         self.allocation.protection_level()
     }
+
+    pub(crate) fn into_allocation(self) -> A {
+        self.allocation
+    }
+}
+
+/// Owns both mappings and describes the entry point for process startup.
+#[must_use = "keep the executable and its interpreter mapped while the process runs"]
+pub struct LoadedExecutable<A: ImageMapping> {
+    pub(super) _executable: A,
+    pub(super) _interpreter: Option<A>,
+    pub(super) entry: TargetAddress,
+    pub(super) executable_entry: TargetAddress,
+    pub(super) program_headers: Option<ProgramHeaderTable>,
+    pub(super) interpreter_base: Option<TargetAddress>,
+}
+
+impl<A: ImageMapping> LoadedExecutable<A> {
+    /// CPU entry point, which is in the interpreter when PT_INTERP is present.
+    pub const fn entry(&self) -> TargetAddress {
+        self.entry
+    }
+
+    /// Main program entry for AT_ENTRY.
+    pub const fn executable_entry(&self) -> TargetAddress {
+        self.executable_entry
+    }
+
+    /// Main program headers for AT_PHDR, AT_PHENT, and AT_PHNUM.
+    pub const fn program_headers(&self) -> Option<ProgramHeaderTable> {
+        self.program_headers
+    }
+
+    /// Interpreter load bias for AT_BASE.
+    pub const fn interpreter_base(&self) -> Option<TargetAddress> {
+        self.interpreter_base
+    }
 }

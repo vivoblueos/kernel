@@ -804,7 +804,7 @@ fn inspection_accepts_repeated_load_and_note_headers() {
 }
 
 #[test]
-fn inspection_rejects_interpreter_tls_and_unknown_segment_types() {
+fn inspection_accepts_interpreter_metadata_and_rejects_tls_and_unknown_segment_types() {
     for profile in PROFILES {
         for kind in [PT_INTERP, PT_TLS, PT_SHLIB, 0x1234_5678] {
             let bytes = fixture(profile, ET_DYN)
@@ -813,7 +813,12 @@ fn inspection_rejects_interpreter_tls_and_unknown_segment_types() {
                     ..ProgramHeaderFixture::load()
                 })
                 .build();
-            let error = failure(loader(&bytes, profile).admit().unwrap().inspect());
+            let result = loader(&bytes, profile).admit().unwrap().inspect();
+            if kind == PT_INTERP {
+                assert_eq!(result.unwrap().program_headers()[0].r#type(), PT_INTERP);
+                continue;
+            }
+            let error = failure(result);
             assert_error(
                 &error,
                 LoadStage::Inspect,
@@ -823,13 +828,6 @@ fn inspection_rejects_interpreter_tls_and_unknown_segment_types() {
                 matches!(error.context(), ErrorContext::ProgramHeader { index: 0, value, .. } if *value == u64::from(kind))
             );
             let expected_context = match kind {
-                PT_INTERP => matches!(
-                    error.context(),
-                    ErrorContext::ProgramHeader {
-                        field: ProgramHeaderField::UnsupportedInterpreter,
-                        ..
-                    }
-                ),
                 PT_TLS => matches!(
                     error.context(),
                     ErrorContext::ProgramHeader {

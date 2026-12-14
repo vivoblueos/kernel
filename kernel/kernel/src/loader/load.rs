@@ -12,12 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Loader entry points backed by the kernel's flat execution domain.
+//! Kernel entry points for loading ELF images into flat and paged memory.
 
 use super::adapters::{FlatImageAllocation, KernelCodeCache, MemoryMapper};
+#[cfg(user_mode)]
+use crate::{
+    arch::{self, page::PageEntry, Aarch64CodeCache},
+    mm::{
+        address_space::AddressSpace, paging::PageFormat, AddressSpaceImageAllocator,
+        AddressSpaceImageMapping, PhysicalAddress,
+    },
+    support::DisableInterruptGuard,
+};
+#[cfg(user_mode)]
+use alloc::sync::Arc;
+#[cfg(user_mode)]
+use blueos_loader::{
+    error::{ErrorContext, LoadErrorKind, LoadStage},
+    load_executable, plan_executable, LoadError, LoadedExecutable,
+};
 use blueos_loader::{
     load_elf, profile::LoadLimits, ElfReader, LoadRequest, LoadResult, LoadedImage,
 };
+#[cfg(user_mode)]
+use core::ffi::CStr;
 
 /// Native loader profile selected by the build target.
 #[cfg(target_arch = "riscv32")]
@@ -35,7 +53,7 @@ pub fn board_load_profile() -> blueos_loader::profile::LoadProfile {
     blueos_loader::profile::LoadProfile::aarch64()
 }
 
-/// Default request for a standalone executable using the native profile.
+/// Default load request using the native profile.
 pub fn load_request() -> LoadRequest {
     LoadRequest::new(board_load_profile(), LoadLimits::DEFAULT)
 }
@@ -59,4 +77,52 @@ pub fn load_image<R: ElfReader>(reader: R) -> LoadResult<LoadedImage<FlatImageAl
     let mut allocator = MemoryMapper::new();
     let mut cache = KernelCodeCache::new();
     load_elf(reader, load_request(), &mut allocator, &mut cache)
+}
+
+/// Load an executable and its optional ELF interpreter into a user address space.
+/// `previous_root` is restored after mapping the images.
+#[cfg(user_mode)]
+pub(crate) fn load_user_elf(
+    reader: impl ElfReader,
+    address_space: &Arc<AddressSpace>,
+    previous_root: Option<PhysicalAddress>,
+) -> LoadResult<LoadedExecutable<AddressSpaceImageMapping>> {
+    let plan = plan_executable(reader, load_request(), PageEntry::PAGE_SIZE as u64)?;
+    let interpreter = plan
+        .interpreter_path()
+        .map(open_interpreter)
+        .transpose()
+        .map_err(|error| error.at_stage(LoadStage::Plan))?;
+
+    let _irq = DisableInterruptGuard::new();
+    let root = address_space.root_address();
+    arch::switch_user_address_space(previous_root, Some(root));
+    let result = load_executable(
+        plan,
+        interpreter,
+        AddressSpaceImageAllocator::new(address_space.clone()),
+        &mut Aarch64CodeCache::new(),
+    );
+    arch::switch_user_address_space(Some(root), previous_root);
+    result
+}
+
+#[cfg(all(user_mode, enable_vfs))]
+fn open_interpreter(path: &CStr) -> LoadResult<super::adapters::VfsElfReader> {
+    let path = path
+        .to_str()
+        .map_err(|_| LoadError::new(LoadErrorKind::BadElf, ErrorContext::None))?;
+    let file = crate::vfs::path::open_path(path, libc::O_RDONLY, 0).map_err(|error| {
+        log::warn!("Cannot open ELF interpreter {}: {}", path, error);
+        LoadError::new(LoadErrorKind::Io, ErrorContext::None)
+    })?;
+    super::adapters::VfsElfReader::new(file)
+}
+
+#[cfg(all(user_mode, not(enable_vfs)))]
+fn open_interpreter(_path: &CStr) -> LoadResult<super::adapters::SliceElfReader<'static>> {
+    Err(LoadError::new(
+        LoadErrorKind::UnsupportedByProfile,
+        ErrorContext::None,
+    ))
 }

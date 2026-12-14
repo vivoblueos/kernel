@@ -37,7 +37,7 @@ mod fs;
 mod inode;
 mod inode_mode;
 mod mount;
-mod path;
+pub mod path;
 #[cfg(procfs)]
 mod procfs;
 #[cfg(procfs)]

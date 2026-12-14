@@ -46,7 +46,10 @@ mod relocation;
 
 pub use elf::ProgramHeaderTable;
 pub use lifecycle::LifecyclePlan;
-pub use load::{load_elf, LoadRequest, LoadedImage};
+pub use load::{
+    load_elf, load_executable, plan_executable, ExecutablePlan, LoadRequest, LoadedExecutable,
+    LoadedImage,
+};
 
 #[cfg(test)]
 extern crate rsrt;

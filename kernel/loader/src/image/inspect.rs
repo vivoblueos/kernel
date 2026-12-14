@@ -23,8 +23,11 @@ use crate::{
     reader::ElfReader,
     LoadError, LoadRequest, LoadResult,
 };
-use alloc::vec::Vec;
-use goblin::elf::program_header::{PT_DYNAMIC, PT_GNU_RELRO, PT_LOAD};
+use alloc::{ffi::CString, vec::Vec};
+use goblin::elf::program_header::{PT_DYNAMIC, PT_GNU_RELRO, PT_INTERP, PT_LOAD};
+
+// PT_INTERP holds a NUL-terminated pathname, including its final NUL in p_filesz.
+const MAX_INTERPRETER_PATH: u64 = 4096;
 
 /// Checked file metadata; image layout and backing have not been prepared yet.
 #[must_use = "retain the inspected image for the next loading stage"]
@@ -44,20 +47,55 @@ impl<R: ElfReader> InspectedImage<R> {
         &self.program_headers
     }
 
+    pub(crate) fn interpreter_path(&self) -> LoadResult<Option<CString>> {
+        let mut interpreter = None;
+        for (index, header) in self.program_headers.iter().enumerate() {
+            if header.r#type() != PT_INTERP {
+                continue;
+            }
+            let len = header.file_size();
+            let invalid = || {
+                LoadError::program_header(
+                    index as u16,
+                    ProgramHeaderField::FileRange,
+                    len,
+                    LoadErrorKind::BadElf,
+                )
+            };
+            if interpreter.is_some() || !(2..=MAX_INTERPRETER_PATH).contains(&len) {
+                return Err(invalid());
+            }
+            let mut path = Vec::new();
+            path.try_reserve_exact(len as usize)
+                .map_err(|_| LoadError::new(LoadErrorKind::OutOfMemory, ErrorContext::None))?;
+            path.resize(len as usize, 0);
+            self.reader.read_exact_at(header.file_offset(), &mut path)?;
+            interpreter = Some(CString::from_vec_with_nul(path).map_err(|_| invalid())?);
+        }
+        Ok(interpreter)
+    }
+
     /// Plan the layout and admit dynamic metadata without reserving image backing.
     pub fn plan(self) -> LoadResult<PlannedImage<R>> {
-        self.plan_inner()
+        self.plan_inner(None)
             .map_err(|error| error.at_stage(LoadStage::Plan))
     }
 
-    fn plan_inner(self) -> LoadResult<PlannedImage<R>> {
+    pub(crate) fn plan_for_interpreter(self, page_size: u64) -> LoadResult<PlannedImage<R>> {
+        self.plan_inner(Some(page_size))
+            .map_err(|error| error.at_stage(LoadStage::Plan))
+    }
+
+    fn plan_inner(self, interpreter_page_size: Option<u64>) -> LoadResult<PlannedImage<R>> {
         self.request
             .profile()
             .check_image_type(self.request.purpose(), self.header.r#type())?;
-        for (index, header) in self.program_headers.iter().enumerate() {
-            self.request
-                .profile()
-                .check_runtime_program_header(index as u16, header.r#type())?;
+        if interpreter_page_size.is_none() {
+            for (index, header) in self.program_headers.iter().enumerate() {
+                self.request
+                    .profile()
+                    .check_runtime_program_header(index as u16, header.r#type())?;
+            }
         }
         // Empty PT_LOAD entries were counted during inspection, but contribute
         // no mapping, permissions or alignment to the executable layout.
@@ -73,7 +111,8 @@ impl<R: ElfReader> InspectedImage<R> {
         segments
             .try_reserve_exact(count)
             .map_err(|_| LoadError::new(LoadErrorKind::OutOfMemory, ErrorContext::None))?;
-        let mut max_alignment = 1;
+        let page_alignment = interpreter_page_size.unwrap_or(1);
+        let mut max_alignment = page_alignment;
         for (index, header) in self.program_headers.iter().enumerate() {
             if header.r#type() != PT_LOAD || header.memory_size() == 0 {
                 continue;
@@ -91,7 +130,8 @@ impl<R: ElfReader> InspectedImage<R> {
                         LoadErrorKind::InvalidAlignment,
                     ))
                 }
-            };
+            }
+            .max(page_alignment);
             self.request.limits().check_segment_alignment(alignment)?;
             if header.file_offset() % alignment != header.vaddr().get() % alignment {
                 return Err(LoadError::program_header(
@@ -223,6 +263,7 @@ impl<R: ElfReader> InspectedImage<R> {
             ));
         }
         let dynamic = dynamic_header
+            .filter(|_| interpreter_page_size.is_none())
             .map(|header| {
                 read_dynamic(
                     &self.reader,

@@ -17,10 +17,11 @@
 
 use super::decode::DecodedImage;
 use crate::{
+    cache::publish_segments,
     elf::{DynamicInfo, ElfHeaderInfo, LoadSegmentInfo, RelocationRecord},
     error::{ErrorContext, LimitKind, LoadErrorKind, LoadStage},
     memory::{AllocationOffset, ImageMapping, TargetAddress, TargetRange},
-    LoadError, LoadRequest, LoadResult, ProgramHeaderTable,
+    CodeCache, LoadError, LoadRequest, LoadResult, ProgramHeaderTable,
 };
 use alloc::vec::Vec;
 
@@ -38,13 +39,49 @@ pub(crate) struct MappedImage<A: ImageMapping> {
     pub(super) entry: Option<TargetAddress>,
 }
 
+/// The mapping and startup addresses retained after publishing its code.
+#[must_use = "keep the published image mapped until its allocation is transferred"]
+pub(crate) struct PublishedImage<A: ImageMapping> {
+    pub(crate) allocation: A,
+    pub(crate) entry: Option<TargetAddress>,
+    pub(crate) program_headers: Option<ProgramHeaderTable>,
+    pub(crate) load_bias: i128,
+}
+
 impl<A: ImageMapping> MappedImage<A> {
     pub(crate) const fn allocation(&self) -> &A {
         &self.allocation
     }
 
+    #[cfg(test)]
     pub(crate) const fn entry(&self) -> Option<TargetAddress> {
         self.entry
+    }
+
+    /// Publish executable segments before an external runtime takes over.
+    pub(crate) fn hand_off<C: CodeCache + ?Sized>(
+        self,
+        cache: &mut C,
+    ) -> LoadResult<PublishedImage<A>> {
+        self.request
+            .profile()
+            .check_protection_level(self.allocation.protection_level())
+            .and_then(|()| {
+                publish_segments(
+                    cache,
+                    &self.segments,
+                    self.allocation.base(),
+                    self.image_range.start(),
+                )
+            })
+            .map_err(|error| error.at_stage(LoadStage::Seal))?;
+        let load_bias = self.load_bias();
+        Ok(PublishedImage {
+            allocation: self.allocation,
+            entry: self.entry,
+            program_headers: self.program_headers,
+            load_bias,
+        })
     }
 
     /// Signed displacement, including allocations below the ELF's link address.

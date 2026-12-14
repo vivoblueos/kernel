@@ -735,21 +735,26 @@ fn dynamic_rejects_unsupported_tags_and_flags_before_allocation() {
 }
 
 #[test]
-fn dynamic_rejects_native_tls_and_interpreters_even_with_extended_header_policy() {
+fn planning_accepts_interpreter_metadata_and_rejects_native_tls() {
     for kind in [PT_TLS, PT_INTERP] {
         let base = LoadProfile::riscv32();
         let profile = base.with_additional_program_headers(&[PT_TLS, PT_INTERP]);
         let mut fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
         fixture.ph(2, 0, kind as u64);
         let state = Rc::new(State::default());
-        let error = failure(plan(
+        let result = plan(
             &fixture,
             LoadPurpose::Executable,
             LoadLimits::DEFAULT,
             state.clone(),
-        ));
-        assert_eq!(error.kind(), LoadErrorKind::UnsupportedByProfile);
-        assert_eq!(error.stage(), Some(LoadStage::Plan));
+        );
+        if kind == PT_TLS {
+            let error = failure(result);
+            assert_eq!(error.kind(), LoadErrorKind::UnsupportedByProfile);
+            assert_eq!(error.stage(), Some(LoadStage::Plan));
+        } else {
+            assert!(result.is_ok());
+        }
         assert_eq!(state.prepares.get(), 0);
         assert_eq!(state.writes.get(), 0);
     }
@@ -1058,7 +1063,7 @@ fn empty_relocation_tables_do_not_require_a_backed_address() {
 }
 
 #[test]
-fn plt_relocations_require_eager_binding_and_derive_their_entry_size() {
+fn planning_retains_plt_relocations_and_standalone_loading_requires_eager_binding() {
     for profile in PROFILES {
         for kind in [DT_REL, DT_RELA] {
             for binding in [
@@ -1077,18 +1082,19 @@ fn plt_relocations_require_eager_binding_and_derive_their_entry_size() {
                 let mut fixture = Fixture::new(profile, &dynamic);
                 fixture.relocation(RELVA, kind, TARGET, 0, 2, -1);
                 let state = Rc::new(State::default());
-                let result = load(
+                let image = plan(
                     &fixture,
                     LoadPurpose::Executable,
                     LoadLimits::DEFAULT,
                     state.clone(),
-                );
+                )
+                .unwrap();
+                let binding_check = profile.check_standalone_dynamic(image.dynamic().unwrap());
                 if binding.is_some() {
-                    assert_eq!(result.unwrap().relocations().len(), 1);
+                    assert!(binding_check.is_ok());
                 } else {
-                    let error = failure(result);
+                    let error = failure(binding_check);
                     assert_eq!(error.kind(), LoadErrorKind::UnsupportedByProfile);
-                    assert_eq!(error.stage(), Some(LoadStage::Plan));
                     assert!(matches!(
                         error.context(),
                         ErrorContext::DynamicTag {
@@ -1099,6 +1105,17 @@ fn plt_relocations_require_eager_binding_and_derive_their_entry_size() {
                     assert_eq!(state.prepares.get(), 0);
                     assert_eq!(state.writes.get(), 0);
                 }
+                let decoded = image
+                    .allocate(Allocator {
+                        state,
+                        base: 0x8000,
+                    })
+                    .unwrap()
+                    .map()
+                    .unwrap()
+                    .decode()
+                    .unwrap();
+                assert_eq!(decoded.relocations().len(), 1);
             }
         }
     }

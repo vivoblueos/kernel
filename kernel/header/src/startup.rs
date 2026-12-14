@@ -18,14 +18,35 @@
 //! auxiliary key/value pairs ending in AT_NULL. Each slot is one native word.
 //! There is no BlueOS-specific version prefix or lifecycle-plan argument.
 
+use core::ffi::CStr;
+
 /// Initial SP alignment for the supported RISC-V and AArch64 ELF profiles.
 pub const STACK_ALIGNMENT: usize = 16;
+
+/// Arguments and payloads for a native ELF initial stack.
+///
+/// `CStr` inputs are NUL-terminated. Byte-slice inputs exclude the terminator.
+/// `auxv` contains resolved entries. The stack builder supplies `AT_NULL`
+/// and resolves payload addresses for `execfn` and `random` when supplied.
+pub struct StartupArguments<'a, S: ?Sized = CStr> {
+    pub argv: &'a [&'a S],
+    pub envp: &'a [&'a S],
+    pub auxv: &'a [AuxvEntry],
+    pub execfn: Option<&'a S>,
+    pub random: Option<&'a [u8; 16]>,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuxvEntry {
     pub key: usize,
     pub value: usize,
+}
+
+impl From<(usize, usize)> for AuxvEntry {
+    fn from((key, value): (usize, usize)) -> Self {
+        Self { key, value }
+    }
 }
 
 pub mod auxv {

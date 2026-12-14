@@ -26,7 +26,8 @@ use goblin::elf::{
         DT_FINI_ARRAYSZ, DT_FLAGS, DT_FLAGS_1, DT_GNU_HASH, DT_HASH, DT_INIT, DT_INIT_ARRAY,
         DT_INIT_ARRAYSZ, DT_JMPREL, DT_NEEDED, DT_PLTGOT, DT_PLTREL, DT_PLTRELSZ, DT_PREINIT_ARRAY,
         DT_PREINIT_ARRAYSZ, DT_REL, DT_RELA, DT_RELACOUNT, DT_RELAENT, DT_RELASZ, DT_RELCOUNT,
-        DT_RELENT, DT_RELSZ, DT_SONAME, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB,
+        DT_RELENT, DT_RELSZ, DT_SONAME, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, DT_VERDEF,
+        DT_VERDEFNUM, DT_VERNEED, DT_VERNEEDNUM, DT_VERSYM,
     },
     header::{ELFOSABI_GNU, ELFOSABI_NONE},
     program_header::{
@@ -47,8 +48,6 @@ const EF_RISCV_RVE: u32 = 0x0000_0008;
 /// Processor-specific program header locating RISC-V build attributes.
 const PT_RISCV_ATTRIBUTES: u32 = 0x7000_0003;
 
-// Common entries form the prefix. Keep the RISC-V entry last so the default
-// policies can share this table without duplicating the common types.
 const DEFAULT_PROGRAM_HEADERS: &[u32] = &[
     PT_NULL,
     PT_LOAD,
@@ -58,6 +57,8 @@ const DEFAULT_PROGRAM_HEADERS: &[u32] = &[
     PT_GNU_EH_FRAME,
     PT_GNU_RELRO,
     PT_GNU_STACK,
+    PT_INTERP,
+    // Keep this last. The non-RISC-V profiles use the prefix before this entry.
     PT_RISCV_ATTRIBUTES,
 ];
 
@@ -92,8 +93,8 @@ impl HeaderFlagsPolicy {
     }
 }
 
-/// Dynamic tags understood by this loader. Indices also identify singleton tags.
-pub(crate) const DYNAMIC_TAGS: [u64; 32] = [
+/// Recognized dynamic tags. Indices also identify singleton tags.
+pub(crate) const DYNAMIC_TAGS: &[u64] = &[
     DT_NEEDED,
     DT_PLTRELSZ,
     DT_PLTGOT,
@@ -126,6 +127,11 @@ pub(crate) const DYNAMIC_TAGS: [u64; 32] = [
     DT_GNU_HASH,
     DT_RELACOUNT,
     DT_RELCOUNT,
+    DT_VERSYM,
+    DT_VERDEF,
+    DT_VERDEFNUM,
+    DT_VERNEED,
+    DT_VERNEEDNUM,
 ];
 
 /// Caller-defined program-header admission policy.
@@ -414,7 +420,7 @@ impl LoadProfile {
         Ok(())
     }
 
-    /// Standalone loading cannot obtain providers for declared dependencies.
+    /// Standalone loading has no provider for dependencies or lazy PLT binding.
     pub(crate) fn check_standalone_dynamic(&self, dynamic: &DynamicInfo) -> LoadResult<()> {
         if let Some(value) = dynamic.needed().next() {
             return Err(LoadError::new(
@@ -425,18 +431,26 @@ impl LoadProfile {
                 },
             ));
         }
+        if let Some(value) = dynamic.value(DT_JMPREL)
+            && !dynamic.bind_now()
+        {
+            return Err(LoadError::new(
+                LoadErrorKind::UnsupportedByProfile,
+                ErrorContext::DynamicTag {
+                    tag: DT_JMPREL,
+                    value,
+                },
+            ));
+        }
         Ok(())
     }
 
-    /// Reject runtime semantics not provided by the selected loading profile.
+    /// Check dynamic metadata against the requested image type.
     pub(crate) fn check_dynamic_image(
         &self,
         purpose: LoadPurpose,
         dynamic: &DynamicInfo,
     ) -> LoadResult<()> {
-        if let Some(address) = dynamic.value(DT_JMPREL) {
-            self.check_plt_binding(address, dynamic.bind_now())?;
-        }
         if purpose == LoadPurpose::SharedObject && dynamic.is_pie() {
             return Err(LoadError::new(
                 LoadErrorKind::UnsupportedByProfile,
@@ -645,7 +659,6 @@ impl LoadProfile {
     /// Header admission alone cannot enable unimplemented runtime semantics.
     pub(crate) fn check_runtime_program_header(&self, index: u16, kind: u32) -> LoadResult<()> {
         let field = match kind {
-            PT_INTERP => ProgramHeaderField::UnsupportedInterpreter,
             PT_TLS => ProgramHeaderField::UnsupportedTls,
             _ => return Ok(()),
         };
@@ -659,7 +672,7 @@ impl LoadProfile {
         ))
     }
 
-    /// Accept implemented dynamic semantics and return its singleton bit.
+    /// Admit dynamic metadata and return the tag's singleton bit.
     pub(crate) fn check_dynamic_tag(&self, tag: u64, value: u64) -> LoadResult<u64> {
         let index = DYNAMIC_TAGS.iter().position(|candidate| *candidate == tag);
         let flags_supported = match tag {
@@ -674,20 +687,6 @@ impl LoadProfile {
                 ErrorContext::DynamicTag { tag, value },
             )),
         }
-    }
-
-    /// Current loading profiles require immediate binding for PLT relocations.
-    fn check_plt_binding(&self, address: u64, bind_now: bool) -> LoadResult<()> {
-        if bind_now {
-            return Ok(());
-        }
-        Err(LoadError::new(
-            LoadErrorKind::UnsupportedByProfile,
-            ErrorContext::DynamicTag {
-                tag: DT_JMPREL,
-                value: address,
-            },
-        ))
     }
 
     pub(crate) fn check_stack_flags(&self, index: u16, flags: u32) -> LoadResult<()> {

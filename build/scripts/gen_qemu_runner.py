@@ -92,8 +92,7 @@ def do_gen(config, template, suffix='', need_log=False):
                     semihosting='' if not config.semihosting else
                     '-accel tcg -semihosting-config enable=on',
                     machine=machine,
-                    qemu_args=''
-                    if not config.qemu_args != "" else config.qemu_args,
+                    qemu_args='' if not config.qemu_args else config.qemu_args,
                     net_args='' if not config.net_args else config.net_args,
                     image=os.path.abspath(config.image)))
         else:
@@ -103,8 +102,7 @@ def do_gen(config, template, suffix='', need_log=False):
                     machine=machine,
                     semihosting='' if not config.semihosting else
                     '-accel tcg -semihosting-config enable=on',
-                    qemu_args=''
-                    if config.qemu_args != "" else config.qemu_args,
+                    qemu_args='' if not config.qemu_args else config.qemu_args,
                     net_args='' if not config.net_args else config.net_args,
                     logfile=logfile,
                     syslog=syslog,

@@ -712,28 +712,26 @@ fn execve_impl(
 ) -> core::ffi::c_long {
     use core::ffi::{c_char, c_long, CStr};
 
-    #[cfg(not(all(paging, enable_vfs)))]
+    #[cfg(not(all(user_mode, enable_vfs)))]
     {
         -(libc::ENOSYS as c_long)
     }
-    #[cfg(all(paging, enable_vfs))]
+    #[cfg(all(user_mode, enable_vfs))]
     {
         use crate::{
-            arch::{self, Aarch64CodeCache},
-            loader::adapters::VfsElfReader,
-            mm::AddressSpaceImageAllocator,
+            arch,
+            loader::{adapters::VfsElfReader, load_user_elf, startup::build_elf_user_stack},
             process::current_process,
             vfs,
         };
-        use alloc::{sync::Arc, vec, vec::Vec};
-        use blueos_loader::{memory::TargetAddress, profile, LoadRequest};
+        use alloc::{string::String, sync::Arc, vec, vec::Vec};
 
         // --- 1. Copy path / argv / envp out of user memory -----------------
         if path.is_null() {
             return -(libc::EFAULT as c_long);
         }
         let path_str = match unsafe { CStr::from_ptr(path) }.to_str() {
-            Ok(s) => s,
+            Ok(s) => String::from(s),
             Err(_) => return -(libc::EINVAL as c_long),
         };
         log::info!("execve: replacing image with {}", path_str);
@@ -774,7 +772,7 @@ fn execve_impl(
         }
 
         // --- 2. Open the executable and wrap it for the loader -------------
-        let file = match vfs::open_path(path_str, libc::O_RDONLY, 0) {
+        let file = match vfs::open_path(&path_str, libc::O_RDONLY, 0) {
             Ok(f) => f,
             Err(e) => return -(e.to_errno() as c_long),
         };
@@ -793,57 +791,29 @@ fn execve_impl(
             return -(libc::ENOMEM as c_long);
         }
 
-        arch::switch_user_address_space(None, Some(new_aspace.root_address()));
-
-        let loaded = match blueos_loader::load_elf(
-            reader,
-            LoadRequest::new(
-                profile::LoadProfile::aarch64(),
-                profile::LoadLimits::DEFAULT,
-            ),
-            AddressSpaceImageAllocator::new(new_aspace.clone()),
-            &mut Aarch64CodeCache::new(),
-        ) {
+        let old_root = proc.address_space().root_address();
+        let loaded = match load_user_elf(reader, &new_aspace, Some(old_root)) {
             Ok(l) => l,
             Err(err) => {
-                arch::switch_user_address_space(Some(new_aspace.root_address()), None);
                 log::warn!("execve: loader pipeline failed: {:?}", err);
                 return -(libc::ENOEXEC as c_long);
             }
         };
 
-        // Load complete: drop back to kernel-only TTBR0 for stack-frame
-        // construction and entry extraction (all kernel-side work).
-        arch::switch_user_address_space(Some(new_aspace.root_address()), None);
-
-        let entry: TargetAddress = match loaded.entry() {
-            Some(e) => e,
-            None => {
-                log::warn!("execve: ELF has no entry point");
-                return -(libc::ENOEXEC as c_long);
-            }
-        };
-        let pc = entry.get() as usize;
+        let pc = loaded.entry().get() as usize;
 
         // --- 4. Build the ELF startup stack frame (argc/argv/envp/auxv) ----
         //
-        // Borrow the owned Vec<u8> slices as &[&[u8]] for build_user_stack.
+        // Borrow the copies made before replacing the active user table.
         let argv_refs: Vec<&[u8]> = argv_vec.iter().map(|v| v.as_slice()).collect();
         let envp_refs: Vec<&[u8]> = envp_vec.iter().map(|v| v.as_slice()).collect();
-        // auxv: AT_PAGESZ. A full libc startup also wants AT_PHDR/AT_ENTRY/
-        // AT_RANDOM etc.; those are left as a follow-up — the current
-        // init_user_app path passes an empty auxv, so this is already a
-        // strict superset.
-        // AT_PAGESZ: the page size. `MMAP_MIN_DEFAULT` is `PageEntry::PAGE_SIZE`
-        // (4096 on aarch64 4k granule), the canonical page size used throughout
-        // the address-space layer.
-        let pagesz = crate::mm::address_space::MMAP_MIN_DEFAULT;
-        // AT_PAGESZ = 6 (ELF auxiliary vector key for the page size). The
-        // vendored libc in this tree does not export the constant, so use the
-        // canonical glibc/ELF value directly.
-        const AT_PAGESZ: usize = 6;
-        let auxv: [(usize, usize); 1] = [(AT_PAGESZ, pagesz)];
-        let start = match new_aspace.build_user_stack(&argv_refs, &envp_refs, &auxv) {
+        let start = match build_elf_user_stack(
+            &new_aspace,
+            &loaded,
+            &argv_refs,
+            &envp_refs,
+            path_str.as_bytes(),
+        ) {
             Ok(s) => s,
             Err(_) => {
                 log::warn!("execve: build_user_stack failed");
@@ -867,13 +837,11 @@ fn execve_impl(
             proc.fd_manager().irqsave_lock().close_cloexec_fds();
         }
 
-        // Keep the loaded image's backing mapping alive for the life of the
-        // new image (mirrors init_user_app: LoadedImage has no
-        // take-ownership accessor, so forget it to skip the mapping's Drop).
+        // Keep the startup mappings live until address-space ownership is available.
         core::mem::forget(loaded);
 
         // --- 7. Activate the NEW address space for the eret return ---------
-        arch::switch_user_address_space(None, Some(new_aspace_root));
+        arch::switch_user_address_space(Some(old_root), Some(new_aspace_root));
 
         // `old_aspace` drops here (after the irqsave guard releases): its Arc
         // refcount falls, and with no sibling threads holding it the old page
