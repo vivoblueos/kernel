@@ -259,10 +259,11 @@ extern "C" fn handle_ecall(ctx: &mut Context, cont: usize) -> usize {
     }
     {
         compiler_fence(Ordering::SeqCst);
-        // `ExitThread` takes no declared arguments in the BlueOS ABI, but the
-        // boot payload passes its status in `a0`. Log it for user-mode fork
-        // diagnostics without changing the syscall handler signature (DSC
-        // expands `bk_syscall!` into a direct call with the declared arity).
+        // `ExitThread` now declares its status argument
+        // (`exit_thread(status: c_int)`), so the handler consumes `a0`
+        // itself; this line only exists because the boot-time checker greps
+        // the status out of the serial log, and it has to be emitted before
+        // the thread retires.
         #[cfg(target_arch = "riscv64")]
         if ctx.a7 == blueos_header::syscalls::NR::ExitThread as usize
             && arch::previous_privilege() == super::MSTATUS_MPP_U

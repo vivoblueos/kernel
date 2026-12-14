@@ -49,13 +49,20 @@ impl log::Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        // Hold this lock across the whole `kprintln!` call so the timestamp/
-        // cpu/tid prefix and the record body land on the same line; otherwise
-        // two trap paths on different harts interleave mid-line (see PR #16
-        // fork_smoke where both parent and child ExitThread logs collapsed
-        // into one). The inner `Console::write_str` lock still catches any
-        // caller that bypasses the logger.
-        let _guard = LOGGER_MUTEX.irqsave_lock();
+        // Hold this lock across the whole `kprintln!` call so the
+        // timestamp/cpu/tid prefix and the record body land on the same line;
+        // otherwise two trap paths on different harts interleave mid-line (see
+        // PR #16 fork_smoke where both parent and child ExitThread logs
+        // collapsed into one). The console layer takes the matching
+        // whole-record lock below us, so a direct `kprintln!` caller is
+        // serialised against a logger record as well.
+        //
+        // `try_` on purpose: this is a non-reentrant spinlock held for the
+        // duration of a formatting pass, and the panic path logs from inside
+        // arbitrary kernel state. Blocking there would turn "one core died"
+        // into "every core that tries to complain dies", so a contended
+        // acquire degrades to interleaved output instead.
+        let _guard = LOGGER_MUTEX.try_irqsave_lock();
         let timestamp = time::now().as_millis();
         let tid = scheduler::current_thread_id();
         let cpu = arch::current_cpu_id();

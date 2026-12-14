@@ -16,28 +16,47 @@ use crate::{devices::console::get_console, sync::SpinLock};
 use blueos_infra::no_let_underscore::IgnoreResult;
 use core::{fmt, str};
 
-/// Serialises whole-line console writes across SMP cores. Without this, two
+/// Serialises whole-record console writes across SMP cores. Without this, two
 /// `kprintln!` from different hart's trap paths interleave mid-line and the
 /// resulting mangled stream breaks host-side log regexes — see PR #16 where
 /// fork's two child/parent "user thread exiting" lines collapsed into one,
 /// the status codes got rearranged, and the QEMU checker never fired
 /// SUCCEED-ON-COUNTS.
 ///
+/// The lock must cover **one whole `format_args!` record**, not one
+/// `write_str` chunk: `write_fmt` calls `write_str` once per literal piece and
+/// once per argument, so a per-chunk lock still lets another hart slip in
+/// between two pieces of the same line. That is why the guard lives here, in
+/// the single entry point the `kprintln!` macro uses, and not in
+/// `Console::write_str`.
+///
 /// `EarlyConsole` (boot-before-console) stays unsynchronised; it runs before
 /// other cores exist.
 static CONSOLE_WRITE_LOCK: SpinLock<()> = SpinLock::new(());
 
+/// Print one whole formatted record while holding the console write lock.
+///
+/// Acquired with `try_irqsave_lock` rather than a blocking acquire: a core
+/// that panics while another core is mid-record must still be able to print,
+/// because that record may never finish. Interleaved output in that narrow
+/// window is strictly better than a lockup on the panic path.
+pub fn write_record(args: core::fmt::Arguments<'_>) {
+    let _guard = CONSOLE_WRITE_LOCK.try_irqsave_lock();
+    emit(args);
+}
+
+fn emit(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    Console {}.write_fmt(args).ok();
+}
+
 #[macro_export]
 macro_rules! kprintln {
     ($fmt:expr_2021) => ({
-        use core::fmt::Write;
-        let mut writer = $crate::console::Console {};
-        writer.write_fmt(format_args!(concat!($fmt, "\n"))).unwrap();
+        $crate::console::write_record(format_args!(concat!($fmt, "\n")));
     });
     ($fmt:expr_2021, $($arg:tt)*) => ({
-        use core::fmt::Write;
-        let mut writer = $crate::console::Console {};
-        writer.write_fmt(format_args!(concat!($fmt, "\n"), $($arg)*)).unwrap();
+        $crate::console::write_record(format_args!(concat!($fmt, "\n"), $($arg)*));
     });
 }
 
@@ -61,9 +80,11 @@ macro_rules! kearly_println {
 pub struct Console;
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        // Acquire the whole-line lock before the first byte so two callers
-        // from different harts cannot interleave mid-format-string.
-        let _guard = CONSOLE_WRITE_LOCK.irqsave_lock();
+        // Deliberately unlocked: the whole-record lock is taken once by
+        // `write_record` (i.e. by `kprintln!`). Locking here as well would
+        // self-deadlock on the non-reentrant spinlock, and locking here
+        // instead would only serialise individual `write_str` chunks — two
+        // harts could still interleave between two chunks of one line.
         get_console().write(0, s.as_bytes(), true).ignore_result();
         Ok(())
     }
