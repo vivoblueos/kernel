@@ -308,12 +308,21 @@ macro_rules! syscall_table {
     };
 }
 
+#[macro_export]
 macro_rules! map_args {
     ($args:expr_2021, $idx:expr_2021) => {};
     ($args:expr_2021, $idx:expr_2021, $arg:ident, $argty:ty $(, $tailarg:ident, $tailargty:ty)*) => {
-        let $arg = unsafe { core::mem::transmute_copy::<usize, $argty>(&$args[$idx]) };
+        let $arg = crate::syscall_handlers::transmute_usize::<$argty>(&$args[$idx]);
         map_args!($args, $idx+1 $(, $tailarg, $tailargty)*);
     };
+}
+
+/// Helper for `map_args!` — reads a `usize` slot as a caller-chosen copy type.
+/// Wraps the `transmute_copy` so the public macro doesn't splice a user
+/// metavariable directly inside an `unsafe` block (clippy::macro_metavars_in_unsafe).
+#[inline]
+pub(crate) fn transmute_usize<T: Copy>(v: &usize) -> T {
+    unsafe { core::mem::transmute_copy::<usize, T>(v) }
 }
 
 // A helper macro to implement syscall handler quickly.
@@ -894,8 +903,28 @@ fn execve_impl(
         use alloc::{sync::Arc, vec, vec::Vec};
         use blueos_loader::memory::TargetAddress;
 
+        // --- 0. Grab the current process early so we can validate user pointers ---
+        let Some(proc) = current_process() else {
+            return -(libc::EPERM as c_long);
+        };
+        let current = scheduler::current_thread_ref();
+        if current.kind() != thread::ThreadKind::User {
+            return -(libc::EPERM as c_long);
+        }
+        let aspace = proc.address_space();
+
+        // Validate that a user pointer points into a present VMA of the
+        // current process.  A bogus pointer would otherwise crash the kernel
+        // on the raw CStr::from_ptr below; we return EFAULT instead.
+        let valid_user_ptr = |p: *const c_char| -> bool {
+            if p.is_null() {
+                return false;
+            }
+            aspace.find_containing(p as usize).is_some()
+        };
+
         // --- 1. Copy path / argv / envp out of user memory -----------------
-        if path.is_null() {
+        if path.is_null() || !valid_user_ptr(path) {
             return -(libc::EFAULT as c_long);
         }
         let path_str = match unsafe { CStr::from_ptr(path) }.to_str() {
@@ -905,14 +934,20 @@ fn execve_impl(
         log::info!("execve: replacing image with {}", path_str);
 
         let collect = |mut ptrs: *const *const c_char| -> Result<Vec<Vec<u8>>, c_long> {
-            if ptrs.is_null() {
+            if ptrs.is_null() || !valid_user_ptr(ptrs as *const c_char) {
                 return Ok(Vec::new());
             }
             let mut out = Vec::new();
             loop {
+                if !valid_user_ptr(ptrs as *const c_char) {
+                    return Err(-(libc::EFAULT as c_long));
+                }
                 let p = unsafe { core::ptr::read(ptrs) };
                 if p.is_null() {
                     break;
+                }
+                if !valid_user_ptr(p) {
+                    return Err(-(libc::EFAULT as c_long));
                 }
                 match unsafe { CStr::from_ptr(p) }.to_str() {
                     Ok(s) => out.push(s.as_bytes().to_vec()),
@@ -930,14 +965,6 @@ fn execve_impl(
             Ok(v) => v,
             Err(e) => return e,
         };
-
-        let Some(proc) = current_process() else {
-            return -(libc::EPERM as c_long);
-        };
-        let current = scheduler::current_thread_ref();
-        if current.kind() != thread::ThreadKind::User {
-            return -(libc::EPERM as c_long);
-        }
 
         // --- 2. Open the executable and wrap it for the loader -------------
         let file = match vfs::open_path(path_str, libc::O_RDONLY, 0) {
@@ -1001,11 +1028,26 @@ fn execve_impl(
         // (4096 on aarch64 4k granule), the canonical page size used throughout
         // the address-space layer.
         let pagesz = crate::mm::address_space::MMAP_MIN_DEFAULT;
-        // AT_PAGESZ = 6 (ELF auxiliary vector key for the page size). The
-        // vendored libc in this tree does not export the constant, so use the
-        // canonical glibc/ELF value directly.
+        // ELF auxiliary vector key constants (canonical glibc/ELF values; the
+        // vendored libc in this tree does not export them).
+        const AT_PHDR: usize = 3;
+        const AT_PHNUM: usize = 4;
+        const AT_PHENT: usize = 5;
         const AT_PAGESZ: usize = 6;
-        let auxv: [(usize, usize); 1] = [(AT_PAGESZ, pagesz)];
+        const AT_ENTRY: usize = 9;
+
+        // auxv: AT_PAGESZ is always present; AT_PHDR/AT_PHNUM/AT_PHENT come
+        // from `LoadedImage::program_headers()` and AT_ENTRY from
+        // `LoadedImage::entry()`.  The program-header table lives in the
+        // mapped image, so its `TargetAddress` is already a user VA.
+        let mut auxv: Vec<(usize, usize)> = vec![(AT_PAGESZ, pagesz)];
+        auxv.push((AT_ENTRY, pc));
+        if let Some(phtab) = loaded.program_headers() {
+            auxv.push((AT_PHDR, phtab.address().get() as usize));
+            auxv.push((AT_PHNUM, phtab.count() as usize));
+            auxv.push((AT_PHENT, phtab.entry_size() as usize));
+        }
+
         let start = match new_aspace.build_user_stack(&argv_refs, &envp_refs, &auxv) {
             Ok(s) => s,
             Err(_) => {

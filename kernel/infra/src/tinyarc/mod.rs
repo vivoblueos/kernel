@@ -206,7 +206,12 @@ impl<T: Sized> Clone for TinyArc<T> {
         let old = unsafe { self.inner.as_ref() }
             .rc
             .fetch_add(1, Ordering::Relaxed);
-        assert!(old >= 1);
+        assert!(
+            old >= 1,
+            "TinyArc::clone on already-dropped value: inner={:p} old_rc={}",
+            self.inner,
+            old
+        );
         TinyArc { inner: self.inner }
     }
 }
@@ -217,6 +222,12 @@ impl<T: Sized> Drop for TinyArc<T> {
         let old_val = unsafe { self.inner.as_ref() }
             .rc
             .fetch_sub(1, Ordering::Release);
+        assert!(
+            old_val >= 1,
+            "TinyArc::drop old_val={} < 1 inner={:p} — double drop or UAF",
+            old_val,
+            self.inner
+        );
         if old_val != 1 {
             return;
         }
