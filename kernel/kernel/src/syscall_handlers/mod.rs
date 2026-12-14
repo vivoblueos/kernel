@@ -841,6 +841,12 @@ fn fork_impl() -> core::ffi::c_long {
         if !child.add_thread(child_thread.clone()) {
             let mut t = child_thread.clone();
             thread::GlobalQueueVisitor::remove(&mut t);
+            // The child process is already in the table under its parent's
+            // child map, but it has no thread left that could ever retire and
+            // drive `commit_zombie`, and nobody will `wait4` for a pid the
+            // caller never received. Drop it here or it leaks a table entry
+            // plus a duplicated address space for the rest of the boot.
+            drop(ProcessManager::get().destroy_process(child.pid()));
             return -(libc::EAGAIN as c_long);
         }
 
@@ -848,6 +854,7 @@ fn fork_impl() -> core::ffi::c_long {
             let mut t = child_thread.clone();
             thread::GlobalQueueVisitor::remove(&mut t);
             child.remove_thread(&mut t);
+            drop(ProcessManager::get().destroy_process(child.pid()));
             return -(libc::EAGAIN as c_long);
         }
 

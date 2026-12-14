@@ -179,12 +179,27 @@ impl ProcessManager {
         self.finalize_destroy(&proc)
     }
 
-    /// External destroy request (tests, or a non-wait-pid teardown). Same
-    /// shape as `commit_zombie` but with exit_code = 0 (forced kill, no
-    /// status available). Preserves the contract that callers expect this
-    /// to remove an Alive process promptly when no threads survive.
+    /// External, unconditional teardown request (test paths, loader aborts and
+    /// the fork-failure rollback). Unlike [`Self::commit_zombie`] this does not
+    /// follow the POSIX reaper rules: once the process owns no threads it
+    /// leaves the table immediately, whatever its parent is. A caller that
+    /// forces a teardown has no `wait4` coming back for that zombie — and no
+    /// pid to wait on, in the rollback case — so keeping it would leak the
+    /// table entry and the address space forever.
+    ///
+    /// With threads still running this only marks the process `Zombie`; the
+    /// last retiring thread finalizes it through `commit_zombie`.
     pub fn destroy_process(&self, pid: Pid) -> Option<Arc<Process>> {
-        self.commit_zombie(pid, 0)
+        if pid == ROOT_PID {
+            return None;
+        }
+        let proc = self.table.get(pid)?;
+        proc.become_zombie_with_code(0);
+        proc.wake_all_waiters();
+        if proc.has_no_threads() {
+            return self.finalize_destroy(&proc);
+        }
+        None
     }
 
     pub(crate) fn finalize_destroy(&self, proc: &Arc<Process>) -> Option<Arc<Process>> {
@@ -245,14 +260,24 @@ fn reparent_orphans_to_root(root: &Arc<Process>, proc_: &Process) {
         proc_.remove_child(child.pid());
         child.set_parent(Arc::downgrade(root));
         root.add_child(child.pid(), Arc::downgrade(&child));
+        // A child that already committed zombie was parked in the table
+        // waiting for *this* process to `wait4` it. That reaper is gone and
+        // the init process has no waitpid path, so nothing would ever
+        // finalize it: reparenting alone leaks the entry (and its address
+        // space) for the rest of the boot.
+        if child.is_zombie() && child.has_no_threads() {
+            child.wake_all_waiters();
+            drop(ProcessManager::get().finalize_destroy(&child));
+        }
     }
 }
 
 /// Lifecycle state of a process
 ///
 /// - `Alive`: created, may own threads, findable in the table and parent.
-/// - `Zombie`: teardown requested but threads still survive; still in the
-///   table and parent so the threads' `Weak<Process>` keeps resolving.
+/// - `Zombie`: every thread has retired; the exit status is saved and the
+///   entry stays in the table (and in its parent's child map) so a matching
+///   `wait4` can still harvest it.
 /// - `Dead`: reclamation complete; removed from the table and parent. Only
 ///   observable via the `Arc<Process>` returned by `destroy_process` (or held
 ///   by a caller) before it is dropped.
