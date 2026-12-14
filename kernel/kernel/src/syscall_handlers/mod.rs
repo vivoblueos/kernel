@@ -670,35 +670,49 @@ define_syscall_handler!(application_finish_exit() -> c_long {
 });
 
 /// `wait4`/`waitpid` simplification. Currently supports `pid > 0` (match a
-/// specific child) and blocks until it commits zombie; writes the low 16
-/// bits of `status_ptr` as `exit_code << 8` (`WIFEXITED`). Does **not**
-/// handle pid=0 / pid<0 (process-group / any-child), WNOHANG, WUNTRACED or
-/// siginfo — those are L3 signal-job-control concerns and currently return
-/// `EINVAL`.
+/// specific child) and busy-polls (`yield_me`) until that child commits
+/// zombie; writes the low 16 bits of `status_ptr` as `exit_code << 8`
+/// (`WIFEXITED`) — see the TODO below, the write is still deferred. Does
+/// **not** handle pid=0 / pid<0 (process-group / any-child), WNOHANG,
+/// WUNTRACED or siginfo — those are L3 signal-job-control concerns and
+/// currently return `EINVAL`.
 ///
-/// The child stays in the process table as `Zombie` after its last thread
-/// retires; this is the caller's responsibility to finalize by reaping.
+/// Only the caller's own children are accepted (`ECHILD` otherwise), and the
+/// child stays in the process table as `Zombie` after its last thread retires;
+/// finalizing it is this call's job.
 #[cfg(all(enable_process, any(target_arch = "riscv64", target_arch = "aarch64")))]
 fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, _options: c_int) -> core::ffi::c_long {
     use crate::{
-        process::{Pid, ProcessManager},
-        scheduler::{self, wait_queue, InsertMode, WaitEntry},
-        time::Tick,
+        process::{Pid, ProcessManager, ProcessState},
+        scheduler,
     };
-    use core::ops::DerefMut;
-    use libc::{c_long, ECHILD, EINVAL};
+    use libc::{c_long, ECHILD, EINVAL, EPERM};
 
     if pid <= 0 {
         return (EINVAL as i64).wrapping_neg();
     }
+    // Resolve the target through the *caller's* child map, never through the
+    // global process table. `wait4` may only observe and reap the caller's own
+    // children: a table-wide lookup let any process wait on — and therefore
+    // `reap_zombie`, i.e. destroy — an unrelated process, and also bypassed
+    // POSIX `ECHILD` for pids that were never forked by the caller.
+    let Some(caller) = crate::process::current_process() else {
+        return (EPERM as i64).wrapping_neg();
+    };
     let child_pid = Pid(pid as u32);
+    if caller.child(child_pid).is_none() {
+        return (ECHILD as i64).wrapping_neg();
+    }
 
     loop {
-        let Some(child) = ProcessManager::get().process_table().get(child_pid) else {
+        // Re-resolve every round: only the caller can reap the child, but a
+        // zombie may also be finalized by its own orphan rule, in which case
+        // it disappears from our child map while we are looping.
+        let Some(child) = caller.child(child_pid) else {
             return (ECHILD as i64).wrapping_neg();
         };
         match child.state() {
-            crate::process::ProcessState::Zombie => {
+            ProcessState::Zombie => {
                 let code = child.exit_code().unwrap_or(0);
                 // TODO(user pointer bounce): validate status_ptr against
                 // the current process's address space before writing.
@@ -717,7 +731,7 @@ fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, _options: c_int) -> core::ff
                 let _ = ProcessManager::get().reap_zombie(child_pid);
                 return pid as i64;
             }
-            crate::process::ProcessState::Alive => {
+            ProcessState::Alive => {
                 // Child is still alive. Before we park ourselves on its
                 // waiter queue, yield once to let any pre-existing child
                 // progress run to completion (exit). This avoids the
@@ -729,7 +743,7 @@ fn waitpid_impl(pid: c_int, status_ptr: *mut c_int, _options: c_int) -> core::ff
                 scheduler::yield_me();
                 continue;
             }
-            crate::process::ProcessState::Dead => {
+            ProcessState::Dead => {
                 // Should never happen: Dead is already removed from the table.
                 return (ECHILD as i64).wrapping_neg();
             }
