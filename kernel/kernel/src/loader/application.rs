@@ -180,9 +180,19 @@ impl Group {
         })
     }
 
-    pub(super) fn main_cleanup(self: &Arc<Self>) -> Result<DeferredCleanup, thread::CleanupError> {
+    pub(super) fn main_cleanup(
+        self: &Arc<Self>,
+        #[cfg(enable_process)] thread: ThreadNode,
+    ) -> Result<DeferredCleanup, thread::CleanupError> {
         let group = Arc::downgrade(self);
+        #[cfg(enable_process)]
+        let keep_alive = thread.clone();
         DeferredCleanup::new(move || {
+            // Retain one Thread strong ref until we finish the group teardown.
+            // Without this, the scheduler's last strong ref can race the
+            // deferred worker and UAF `state.members`.
+            #[cfg(enable_process)]
+            let _keep_alive = keep_alive;
             if let Some(group) = group.upgrade() {
                 let id = group.state.irqsave_lock().main_id;
                 group.finish(id);
@@ -376,12 +386,12 @@ mod tests {
     fn prepare() -> (Application, Arc<Observed>) {
         let observed = Arc::new(Observed::default());
         let group = Group::prepare(Box::new(Owner(observed.clone())));
-        let cleanup = group.main_cleanup().unwrap();
         let thread = Builder::new(Entry::Posix(
             main_entry,
             Arc::as_ptr(&observed).cast_mut().cast(),
         ))
         .build();
+        let cleanup = group.main_cleanup(thread.clone()).unwrap();
         thread.lock().set_deferred_cleanup(cleanup);
         (group.install(thread), observed)
     }

@@ -222,12 +222,12 @@ impl<A: ImageMapping> StartupStorage<A> {
         // Prepare before registering a thread, so failure drops the image and
         // stack in the caller's context without leaving a global queue entry.
         let group = Group::prepare(data);
-        let cleanup = group
-            .main_cleanup()
-            .map_err(StartupError::CleanupUnavailable)?;
         let thread = Builder::new(Entry::Posix(bootstrap::<A>, pointer))
             .set_stack(self.stack)
             .build();
+        let cleanup = group
+            .main_cleanup(thread.clone())
+            .map_err(StartupError::CleanupUnavailable)?;
         thread.lock().set_deferred_cleanup(cleanup);
         Ok(group.install(thread))
     }
