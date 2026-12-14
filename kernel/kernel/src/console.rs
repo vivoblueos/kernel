@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{
-    devices::console::get_console,
-    sync::SpinLock,
-};
+use crate::{devices::console::get_console, sync::SpinLock};
 use blueos_infra::no_let_underscore::IgnoreResult;
 use core::{fmt, str};
 
