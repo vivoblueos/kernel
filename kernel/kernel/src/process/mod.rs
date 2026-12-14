@@ -154,11 +154,13 @@ impl ProcessManager {
             //   the mainline; its children must be harvested immediately.
             // - Otherwise: keep as Zombie, wake waiters, and wait for the
             //   matching wait4() to call reap_zombie().
-            let parent_is_root = proc
-                .parent()
-                .as_ref()
-                .map_or(false, |p| p.pid() == ROOT_PID);
-            if proc.parent().is_none() || parent_is_root {
+            //
+            // Resolve the parent once: `parent()` upgrades a `Weak`, so calling
+            // it twice could observe two different answers if the parent dies
+            // in between.
+            let parent = proc.parent();
+            let parent_is_root = parent.as_ref().is_some_and(|p| p.pid() == ROOT_PID);
+            if parent.is_none() || parent_is_root {
                 return self.finalize_destroy(&proc);
             }
         }
