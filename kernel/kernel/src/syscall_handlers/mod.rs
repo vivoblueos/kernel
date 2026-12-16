@@ -837,9 +837,6 @@ fn execve_impl(
             proc.fd_manager().irqsave_lock().close_cloexec_fds();
         }
 
-        // Keep the startup mappings live until address-space ownership is available.
-        core::mem::forget(loaded);
-
         // --- 7. Activate the NEW address space for the eret return ---------
         arch::switch_user_address_space(Some(old_root), Some(new_aspace_root));
 

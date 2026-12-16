@@ -112,7 +112,11 @@ pub(crate) fn load_user_elf(
         AddressSpaceImageAllocator::new(address_space.clone(), sources),
         &mut FaultTimeCodeCache,
     )?;
-    loaded.publish(|mapping| mapping.install())?;
+    loaded.publish(|mapping| {
+        mapping.install()?;
+        mapping.retain_installed();
+        Ok(())
+    })?;
     Ok(loaded)
 }
 
