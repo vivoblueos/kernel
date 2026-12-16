@@ -24,7 +24,7 @@
 #![cfg(paging)]
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{fmt, ops::Range};
+use core::{cell::Cell, fmt, ops::Range};
 
 use blueos_loader::{
     error::{ErrorContext, LoadErrorKind},
@@ -144,6 +144,8 @@ pub struct AddressSpaceImageMapping {
     regions: Vec<ImageRegion>,
     size: usize,
     align: u64,
+    // Set once the address space owns the installed VMAs; see `retain_installed`.
+    retained: Cell<bool>,
 }
 
 fn page_end(addr: usize) -> LoadResult<usize> {
@@ -198,6 +200,7 @@ impl ImageAllocator for AddressSpaceImageAllocator {
             }],
             size,
             align: layout.align(),
+            retained: Cell::new(false),
         })
     }
 }
@@ -213,13 +216,25 @@ impl AddressSpaceImageMapping {
             .install_image(base, self.regions.clone(), self.backing.clone())
             .map_err(|_| error(LoadErrorKind::IncorrectLayout))
     }
+
+    /// Leave this installed image with its address space.
+    ///
+    /// The VMAs installed by [`Self::install`] hold the backing, so the address
+    /// space owns the image from here on. After this call, dropping the mapping
+    /// keeps those VMAs and releases the mapping's own address-space and backing
+    /// references instead of retiring the VMAs.
+    pub(crate) fn retain_installed(&self) {
+        self.retained.set(true);
+    }
 }
 
 impl Drop for AddressSpaceImageMapping {
     fn drop(&mut self) {
         // Drop must not allocate or panic. Only VMAs referring to this exact
         // backing are released, never a newer mapping at the same addresses.
-        self.aspace.release_image_backing(&self.backing);
+        if !self.retained.get() {
+            self.aspace.release_image_backing(&self.backing);
+        }
     }
 }
 

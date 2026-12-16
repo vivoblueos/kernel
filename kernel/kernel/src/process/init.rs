@@ -159,8 +159,6 @@ fn spawn_user_elf<R: blueos_loader::ElfReader + Send + Sync + 'static>(
         return false;
     }
     let interpreter_base = loaded.interpreter_base();
-    // Keep the startup mappings live until address-space ownership is available.
-    core::mem::forget(loaded);
     log::info!(
         "init_user_app: spawned user process {} at pc={:#x} sp={:#x}",
         name,
