@@ -118,10 +118,6 @@ impl FilePage {
             return Ok(true);
         }
         let frame = frame?;
-        state
-            .private_pages
-            .try_reserve(1)
-            .map_err(|_| UserFaultError::OutOfMemory)?;
         let va = VirtualAddress::new(self.base);
         if state
             .mapper
@@ -138,7 +134,6 @@ impl FilePage {
             };
             return Err(UserFaultError::OutOfMemory);
         }
-        state.private_pages.push(self.base);
         flush_tlb_all_inner_shareable();
         Ok(true)
     }
