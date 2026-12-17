@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Startup data for an eagerly backed, inactive initial user stack.
+//! Startup data for a demand-backed, inactive initial user stack.
 
-use super::{AddressSpaceState, UserStackStart};
+use super::{PageState, RegionState, UserStackStart};
 use crate::{
     error,
     loader::startup::stack::{StackError, StartupPlan},
@@ -22,21 +22,22 @@ use crate::{
 };
 use blueos_header::startup::StartupArguments;
 
-impl<F: FrameAllocator> AddressSpaceState<F> {
+impl<F: FrameAllocator> PageState<F> {
     pub(super) fn build_startup_stack(
         &mut self,
+        regions: &RegionState,
         args: &StartupArguments<'_, [u8]>,
     ) -> Result<UserStackStart, error::Error> {
-        let layout = self.user_stack.ok_or(error::code::ENOENT)?;
+        let layout = regions.user_stack.ok_or(error::code::ENOENT)?;
         let plan =
             StartupPlan::new(layout.bottom(), layout.top(), args).map_err(|error| match error {
                 StackError::InvalidArguments => error::code::EINVAL,
                 StackError::TooSmall => error::code::ENOSPC,
             })?;
-        // Check every destination page before writing. The state lock keeps
-        // the backing stable through the writes.
-        self.validate_stack_write(plan.sp(), plan.len())?;
-        plan.write(|address, bytes| self.write_user_stack(address, bytes))
+        // Back only pages touched by the startup image. Check the whole image
+        // before modifying a byte; the caller holds the page-table lock throughout.
+        self.prepare_stack_write(regions, plan.sp(), layout.top() - plan.sp())?;
+        plan.write(|address, bytes| self.write_user_stack(regions, address, bytes))
     }
 }
 
@@ -71,7 +72,7 @@ mod tests {
     };
 
     fn read_bytes<F: FrameAllocator>(
-        state: &AddressSpaceState<F>,
+        state: &PageState<F>,
         mut address: usize,
         mut len: usize,
     ) -> Vec<u8> {
@@ -89,7 +90,7 @@ mod tests {
         result
     }
 
-    fn read_word<F: FrameAllocator>(state: &AddressSpaceState<F>, address: usize) -> usize {
+    fn read_word<F: FrameAllocator>(state: &PageState<F>, address: usize) -> usize {
         usize::from_ne_bytes(read_bytes(state, address, WORD).try_into().unwrap())
     }
 
@@ -101,8 +102,16 @@ mod tests {
         }
         let fixture = Fixture::new(frames);
         let allocator = fixture.frame_allocator();
-        let mut state = AddressSpaceState::new(allocator).unwrap();
-        let layout = state.init_user_stack(TOP, 2 * P).unwrap();
+        let mut regions = RegionState::default();
+        let mut state = PageState::new(allocator).unwrap();
+        let layout = regions.init_user_stack(TOP, 2 * P).unwrap();
+        assert!(state.mapper.translate(layout.bottom()).is_none());
+        assert!(state.mapper.translate(layout.bottom() + P).is_none());
+        let before = allocator.frame_stats().unwrap();
+        let destination = layout.bottom() + P - 3;
+        state
+            .write_user_stack(&regions, destination, b"cross-page")
+            .unwrap();
         let first = state.mapper.translate(layout.bottom()).unwrap().into_raw();
         let second = state
             .mapper
@@ -110,13 +119,15 @@ mod tests {
             .unwrap()
             .into_raw();
         assert_ne!(first + P, second);
-        let before = allocator.frame_stats().unwrap();
-        let destination = layout.bottom() + P - 3;
-        state.write_user_stack(destination, b"cross-page").unwrap();
         assert_eq!(read_bytes(&state, destination - 1, 12), b"\0cross-page\0");
-        state.write_user_stack(layout.bottom(), b"B").unwrap();
-        state.write_user_stack(layout.top() - 1, b"T").unwrap();
-        state.write_user_stack(layout.top(), b"").unwrap();
+        state
+            .write_user_stack(&regions, layout.bottom(), b"B")
+            .unwrap();
+        state
+            .write_user_stack(&regions, layout.top() - 1, b"T")
+            .unwrap();
+        state.write_user_stack(&regions, layout.top(), b"").unwrap();
+        let after_writes = allocator.frame_stats().unwrap();
         let original = read_bytes(&state, layout.bottom(), layout.size());
         for (address, bytes) in [
             (layout.guard_start(), &b"x"[..]),
@@ -127,13 +138,14 @@ mod tests {
             (usize::MAX, &b"xx"[..]),
         ] {
             assert_eq!(
-                state.write_user_stack(address, bytes),
+                state.write_user_stack(&regions, address, bytes),
                 Err(error::code::EINVAL)
             );
         }
         assert_eq!(read_bytes(&state, layout.bottom(), layout.size()), original);
         assert!(state.mapper.translate(layout.guard_start()).is_none());
-        assert_eq!(allocator.frame_stats().unwrap(), before);
+        assert!(after_writes.allocated > before.allocated);
+        assert_eq!(allocator.frame_stats().unwrap(), after_writes);
         drop(state);
         assert_eq!(allocator.frame_stats().unwrap().free, 8);
     }
@@ -142,45 +154,53 @@ mod tests {
     fn user_stack_startup_requires_an_initialized_stack() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let allocator = fixture.frame_allocator();
-        let mut state = AddressSpaceState::new(allocator).unwrap();
+        let regions = RegionState::default();
+        let mut state = PageState::new(allocator).unwrap();
         let before = allocator.frame_stats().unwrap();
-        assert_eq!(state.write_user_stack(TOP, b""), Err(error::code::ENOENT));
         assert_eq!(
-            state.build_startup_stack(&EMPTY_ARGS),
+            state.write_user_stack(&regions, TOP, b""),
             Err(error::code::ENOENT)
         );
-        assert!(state.vmas.is_empty());
+        assert_eq!(
+            state.build_startup_stack(&regions, &EMPTY_ARGS),
+            Err(error::code::ENOENT)
+        );
+        assert!(regions.vmas.is_empty());
         assert_eq!(allocator.frame_stats().unwrap(), before);
     }
 
     #[test]
-    fn user_stack_startup_rejects_missing_backing_before_writing() {
+    fn user_stack_kernel_writes_back_only_the_pages_they_touch() {
         let fixture = Fixture::new([FrameState::Free; 16]);
-        let mut state = AddressSpaceState::new(fixture.frame_allocator()).unwrap();
-        let layout = state.init_user_stack(TOP, 2 * P).unwrap();
-        state.write_user_stack(TOP - P - 2, b"AB").unwrap();
+        let mut regions = RegionState::default();
+        let mut state = PageState::new(fixture.frame_allocator()).unwrap();
+        let layout = regions.init_user_stack(TOP, 2 * P).unwrap();
+        state
+            .write_user_stack(&regions, TOP - P - 2, b"AB")
+            .unwrap();
         // SAFETY: the fixture exclusively owns this never-active space. Remove
-        // one page to exercise preflight failure; drop skips the missing leaf.
+        // a resident page to check that a later kernel write can back it again.
         unsafe {
             state
                 .mapper
                 .release_owned_range(VirtualAddress::new(TOP - P), P, || {})
         };
-        assert_eq!(
-            state.write_user_stack(TOP - P - 2, b"xxxx"),
-            Err(error::code::EIO)
-        );
-        assert_eq!(read_bytes(&state, TOP - P - 2, 2), b"AB");
-        let original = read_bytes(&state, layout.bottom(), P);
+        state.stack_pages.retain(|&addr| addr != TOP - P);
+        state
+            .write_user_stack(&regions, TOP - P - 2, b"xxxx")
+            .unwrap();
+        assert_eq!(read_bytes(&state, TOP - P - 2, 4), b"xxxx");
         let long = vec![b'x'; P];
-        assert_eq!(
-            state.build_startup_stack(&StartupArguments {
-                argv: &[&long],
-                ..EMPTY_ARGS
-            }),
-            Err(error::code::EIO)
-        );
-        assert_eq!(read_bytes(&state, layout.bottom(), P), original);
+        state
+            .build_startup_stack(
+                &regions,
+                &StartupArguments {
+                    argv: &[&long],
+                    ..EMPTY_ARGS
+                },
+            )
+            .unwrap();
+        assert!(state.mapper.translate(layout.bottom()).is_some());
         drop(state);
         assert_eq!(fixture.frame_allocator().frame_stats().unwrap().free, 16);
     }
@@ -189,17 +209,21 @@ mod tests {
     fn user_stack_startup_encodes_arguments_environment_and_auxiliary_vector() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let allocator = fixture.frame_allocator();
-        let mut state = AddressSpaceState::new(allocator).unwrap();
-        let layout = state.init_user_stack(TOP, 3 * P).unwrap();
+        let mut regions = RegionState::default();
+        let mut state = PageState::new(allocator).unwrap();
+        let layout = regions.init_user_stack(TOP, 3 * P).unwrap();
         let long = vec![b'x'; P + 31];
         let before = allocator.frame_stats().unwrap();
         let start = state
-            .build_startup_stack(&StartupArguments {
-                argv: &[b"/bin/init", &long, b""],
-                envp: &[b"MODE=test", b"RAW=\xff"],
-                auxv: &[(6, P).into(), (9, 0x10000).into()],
-                ..EMPTY_ARGS
-            })
+            .build_startup_stack(
+                &regions,
+                &StartupArguments {
+                    argv: &[b"/bin/init", &long, b""],
+                    envp: &[b"MODE=test", b"RAW=\xff"],
+                    auxv: &[(6, P).into(), (9, 0x10000).into()],
+                    ..EMPTY_ARGS
+                },
+            )
             .unwrap();
         assert_eq!(start.sp() % 16, 0);
         assert!(start.sp() >= layout.bottom());
@@ -231,14 +255,20 @@ mod tests {
             .iter()
             .all(|b| *b == 0));
         assert!(state.mapper.translate(layout.guard_start()).is_none());
-        assert_eq!(allocator.frame_stats().unwrap(), before);
+        let after = allocator.frame_stats().unwrap();
+        assert!(after.allocated > before.allocated);
+        assert_eq!(state.stack_pages.len(), 2);
+        assert!(state.mapper.translate(layout.bottom()).is_none());
+        assert!(state.mapper.translate(layout.bottom() + P).is_some());
+        assert!(state.mapper.translate(layout.bottom() + 2 * P).is_some());
     }
 
     #[test]
     fn user_stack_startup_copies_execfn_and_random_bytes() {
         let fixture = Fixture::new([FrameState::Free; 16]);
-        let mut state = AddressSpaceState::new(fixture.frame_allocator()).unwrap();
-        state.init_user_stack(TOP, P).unwrap();
+        let mut regions = RegionState::default();
+        let mut state = PageState::new(fixture.frame_allocator()).unwrap();
+        regions.init_user_stack(TOP, P).unwrap();
         let random = core::array::from_fn(|index| index as u8);
         let args = StartupArguments::<[u8]> {
             argv: &[b"init"],
@@ -247,7 +277,7 @@ mod tests {
             execfn: Some(b"/bin/init"),
             random: Some(&random),
         };
-        let start = state.build_startup_stack(&args).unwrap();
+        let start = state.build_startup_stack(&regions, &args).unwrap();
         let auxv = start.auxv();
         assert_eq!(start.sp() % STACK_ALIGNMENT, 0);
         assert_eq!(read_word(&state, auxv), AT_EXECFN);
@@ -266,7 +296,7 @@ mod tests {
             ..args
         };
         assert_eq!(
-            state.build_startup_stack(&duplicate),
+            state.build_startup_stack(&regions, &duplicate),
             Err(error::code::EINVAL)
         );
         assert_eq!(read_bytes(&state, random_address, random.len()), random);
@@ -275,18 +305,24 @@ mod tests {
     #[test]
     fn user_stack_startup_empty_tables_and_rebuild_clear_padding() {
         let fixture = Fixture::new([FrameState::Free; 16]);
-        let mut state = AddressSpaceState::new(fixture.frame_allocator()).unwrap();
-        state.init_user_stack(TOP, P).unwrap();
-        state.write_user_stack(TOP - 64, &[0xa5; 64]).unwrap();
-        let start = state.build_startup_stack(&EMPTY_ARGS).unwrap();
+        let mut regions = RegionState::default();
+        let mut state = PageState::new(fixture.frame_allocator()).unwrap();
+        regions.init_user_stack(TOP, P).unwrap();
+        state
+            .write_user_stack(&regions, TOP - 64, &[0xa5; 64])
+            .unwrap();
+        let start = state.build_startup_stack(&regions, &EMPTY_ARGS).unwrap();
         assert_eq!(start.argc(), 0);
         assert_eq!(start.sp(), TOP - 48);
         assert_eq!(read_bytes(&state, start.sp(), 48), vec![0; 48]);
         let second = state
-            .build_startup_stack(&StartupArguments {
-                argv: &[b"init"],
-                ..EMPTY_ARGS
-            })
+            .build_startup_stack(
+                &regions,
+                &StartupArguments {
+                    argv: &[b"init"],
+                    ..EMPTY_ARGS
+                },
+            )
             .unwrap();
         assert_eq!(second.argc(), 1);
         assert_eq!(read_word(&state, second.sp()), 1);
@@ -298,71 +334,94 @@ mod tests {
     #[test]
     fn user_stack_startup_invalid_inputs_preserve_previous_image() {
         let fixture = Fixture::new([FrameState::Free; 16]);
-        let mut state = AddressSpaceState::new(fixture.frame_allocator()).unwrap();
-        let layout = state.init_user_stack(TOP, P).unwrap();
+        let mut regions = RegionState::default();
+        let mut state = PageState::new(fixture.frame_allocator()).unwrap();
+        let layout = regions.init_user_stack(TOP, P).unwrap();
         state
-            .build_startup_stack(&StartupArguments {
-                argv: &[b"init"],
-                envp: &[b"A=B"],
-                auxv: &[(6, P).into()],
-                ..EMPTY_ARGS
-            })
+            .build_startup_stack(
+                &regions,
+                &StartupArguments {
+                    argv: &[b"init"],
+                    envp: &[b"A=B"],
+                    auxv: &[(6, P).into()],
+                    ..EMPTY_ARGS
+                },
+            )
             .unwrap();
         let original = read_bytes(&state, layout.bottom(), P);
         assert_eq!(
-            state.build_startup_stack(&StartupArguments {
-                argv: &[b"a\0b"],
-                ..EMPTY_ARGS
-            }),
+            state.build_startup_stack(
+                &regions,
+                &StartupArguments {
+                    argv: &[b"a\0b"],
+                    ..EMPTY_ARGS
+                }
+            ),
             Err(error::code::EINVAL)
         );
         assert_eq!(
-            state.build_startup_stack(&StartupArguments {
-                envp: &[b"A=\0"],
-                ..EMPTY_ARGS
-            }),
+            state.build_startup_stack(
+                &regions,
+                &StartupArguments {
+                    envp: &[b"A=\0"],
+                    ..EMPTY_ARGS
+                }
+            ),
             Err(error::code::EINVAL)
         );
         assert_eq!(
-            state.build_startup_stack(&StartupArguments {
-                auxv: &[(0, 1).into()],
-                ..EMPTY_ARGS
-            }),
+            state.build_startup_stack(
+                &regions,
+                &StartupArguments {
+                    auxv: &[(0, 1).into()],
+                    ..EMPTY_ARGS
+                }
+            ),
             Err(error::code::EINVAL)
         );
         assert_eq!(read_bytes(&state, layout.bottom(), P), original);
-        assert_eq!(state.vmas.len(), 2);
+        assert_eq!(regions.vmas.len(), 2);
     }
 
     #[test]
     fn user_stack_startup_exact_capacity_and_overflow_preserve_guard() {
         let fixture = Fixture::new([FrameState::Free; 16]);
-        let mut state = AddressSpaceState::new(fixture.frame_allocator()).unwrap();
-        let layout = state.init_user_stack(TOP, P).unwrap();
+        let mut regions = RegionState::default();
+        let mut state = PageState::new(fixture.frame_allocator()).unwrap();
+        let layout = regions.init_user_stack(TOP, P).unwrap();
         // One argv entry uses six words, plus the string's terminating NUL.
         let mut argument = vec![b'x'; P - 6 * WORD - 1];
         let start = state
-            .build_startup_stack(&StartupArguments {
-                argv: &[&argument],
-                ..EMPTY_ARGS
-            })
+            .build_startup_stack(
+                &regions,
+                &StartupArguments {
+                    argv: &[&argument],
+                    ..EMPTY_ARGS
+                },
+            )
             .unwrap();
         assert_eq!(start.sp(), layout.bottom());
         let original = read_bytes(&state, layout.bottom(), P);
         argument.push(b'x');
         assert_eq!(
-            state.build_startup_stack(&StartupArguments {
-                argv: &[&argument],
-                ..EMPTY_ARGS
-            }),
+            state.build_startup_stack(
+                &regions,
+                &StartupArguments {
+                    argv: &[&argument],
+                    ..EMPTY_ARGS
+                }
+            ),
             Err(error::code::ENOSPC)
         );
         let oversized = vec![b'x'; P + 1];
         assert_eq!(
-            state.build_startup_stack(&StartupArguments {
-                argv: &[&oversized],
-                ..EMPTY_ARGS
-            }),
+            state.build_startup_stack(
+                &regions,
+                &StartupArguments {
+                    argv: &[&oversized],
+                    ..EMPTY_ARGS
+                }
+            ),
             Err(error::code::ENOSPC)
         );
         assert_eq!(read_bytes(&state, layout.bottom(), P), original);
@@ -387,7 +446,7 @@ mod tests {
             .unwrap();
         assert_eq!(start.argc(), 1);
         assert_eq!(start.sp() % 16, 0);
-        assert_eq!(read_word(&space.state.irqsave_lock(), start.sp()), 1);
+        assert_eq!(read_word(&space.pages.irqsave_read(), start.sp()), 1);
         assert_eq!(space.user_stack(), Some(layout));
         assert_eq!((TTBR0_EL1.get(), TTBR1_EL1.get()), before);
         assert_eq!(crate::arch::page::PageEntry::PAGE_SIZE, P);

@@ -75,6 +75,10 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         self.owns_tables = false;
     }
 
+    pub(crate) fn allocator(&self) -> &F {
+        &self.allocator
+    }
+
     pub fn root_address(&self) -> PhysicalAddress {
         PhysicalAddress::new(self.root_addr)
     }
@@ -285,14 +289,9 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         result
     }
 
-    /// Allocate fresh backing for `virt` and copy `len` bytes page-by-page from
-    /// `src_mapper`'s backing, mapping each new frame with `attributes`.
-    ///
-    /// # Safety
-    /// The caller exclusively owns the destination range in this mapper and
-    /// serializes the source mapper (it must not change concurrently). `src_mapper`
-    /// must remain live for the duration. The destination table must be inactive.
-    pub(crate) unsafe fn duplicate_owned_range(
+    /// Share already populated backing pages with another address space.
+    /// The caller must make writable mappings read-only in both spaces.
+    pub(crate) unsafe fn duplicate_shared_range(
         &mut self,
         src_mapper: &PageMapper<F, P>,
         virt: VirtualAddress,
@@ -300,62 +299,69 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         attributes: MemAttribute,
         mut synchronize: impl FnMut(),
     ) -> Result<(), &'static str> {
-        Self::validate_attributes(attributes)?;
         let start = virt.into_raw();
-        let end = start.checked_add(len).ok_or("owned mapping overflow")?;
+        let end = start.checked_add(len).ok_or("shared mapping overflow")?;
         if len == 0 || (start | len) & (P::PAGE_SIZE - 1) != 0 {
-            return Err("invalid owned range");
+            return Err("invalid shared range");
         }
-        if !Self::valid_va(start)
-            || !Self::valid_va(end - 1)
-            || (start >> P::VIRT_ADDR_BITS) != ((end - 1) >> P::VIRT_ADDR_BITS)
-        {
-            return Err("mapping range exceeds address space");
-        }
+        unsafe { self.prepare_range(virt, len) }?;
+        let mut mapped = 0;
         for va in (start..end).step_by(P::PAGE_SIZE) {
-            if self.leaf_entry(va).is_some() {
-                return Err("owned range already mapped");
+            let phys = src_mapper.translate(va).ok_or("source page is unmapped")?;
+            self.allocator
+                .retain_frame(PhysicalAddress::new(phys.into_raw() & !(P::PAGE_SIZE - 1)))
+                .map_err(|_| "cannot retain source frame")?;
+            if unsafe {
+                self.map_range(
+                    VirtualAddress::new(va),
+                    PhysicalAddress::new(phys.into_raw() & !(P::PAGE_SIZE - 1)),
+                    P::PAGE_SIZE,
+                    attributes,
+                )
             }
-            if src_mapper.leaf_entry(va).is_none() {
-                return Err("source range is not fully populated");
+            .is_err()
+            {
+                unsafe {
+                    self.allocator
+                        .free_frame(PhysicalAddress::new(phys.into_raw() & !(P::PAGE_SIZE - 1)))
+                        .expect("release failed shared mapping")
+                };
+                break;
             }
+            mapped += 1;
         }
-        let result = (|| {
-            unsafe { self.prepare_range(virt, len) }?;
-            for va in (start..end).step_by(P::PAGE_SIZE) {
-                let src_phys = src_mapper
-                    .translate(va)
-                    .ok_or("source page disappeared during clone")?;
-                let frame = self
-                    .allocator
-                    .alloc_frame()
-                    .ok_or("out of backing frames")?;
-                // Copy the source page into the new frame through the kernel
-                // direct map. Both aliases are writable kernel VAs.
-                let src = kernel_phys_to_virt(src_phys).into_raw() as *const u8;
-                let dst = kernel_phys_to_virt(frame).into_raw() as *mut u8;
-                unsafe { core::ptr::copy_nonoverlapping(src, dst, P::PAGE_SIZE) };
-                if let Err(e) = unsafe {
-                    self.map_range(VirtualAddress::new(va), frame, P::PAGE_SIZE, attributes)
-                } {
-                    unsafe {
-                        self.allocator
-                            .free_frame(frame)
-                            .expect("return unpublished frame");
-                    }
-                    return Err(e);
-                }
+        if mapped != len / P::PAGE_SIZE {
+            if mapped != 0 {
+                unsafe { self.release_owned_range(virt, mapped * P::PAGE_SIZE, &mut synchronize) };
             }
-            Ok(())
-        })();
-        if result.is_err() {
-            unsafe {
-                self.release_owned_range(virt, len, &mut synchronize);
-            }
-        } else {
-            synchronize();
+            return Err("failed to share range");
         }
-        result
+        synchronize();
+        Ok(())
+    }
+
+    /// Replace one shared read-only mapping with a private writable copy.
+    pub(crate) unsafe fn copy_on_write(
+        &mut self,
+        virt: VirtualAddress,
+        attributes: MemAttribute,
+        mut synchronize: impl FnMut(),
+    ) -> Result<(), &'static str> {
+        let va = virt.into_raw() & !(P::PAGE_SIZE - 1);
+        let old = self.translate(va).ok_or("COW page is unmapped")?;
+        let old_frame = PhysicalAddress::new(old.into_raw() & !(P::PAGE_SIZE - 1));
+        let new_frame = self
+            .allocator
+            .alloc_frame()
+            .ok_or("out of frames for COW")?;
+        let src = kernel_phys_to_virt(old_frame).into_raw() as *const u8;
+        let dst = kernel_phys_to_virt(new_frame).into_raw() as *mut u8;
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, P::PAGE_SIZE) };
+        let slot = self.existing_slot(va).ok_or("COW leaf missing")?;
+        unsafe { slot.write_volatile(P::get_translate(new_frame.into_raw(), attributes, false)) };
+        synchronize();
+        unsafe { self.allocator.free_frame(old_frame) }.expect("release shared COW frame");
+        Ok(())
     }
 
     /// Revoke an owned range, synchronize CPUs, then release data/table frames.
