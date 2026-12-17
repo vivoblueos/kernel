@@ -31,16 +31,13 @@ mod stack_startup;
 pub use crate::loader::startup::stack::StackStart as UserStackStart;
 
 #[cfg(paging)]
-use crate::mm::{CachePolicy, MemType};
-#[cfg(paging)]
 use crate::{
-    arch::mmu::flush_tlb_all_inner_shareable,
     arch::page::PageEntry,
     mm::{
         paging::{
             first_fit::FirstFitFrameAllocator, mapper::PageMapper, FrameAllocator, PageFormat,
         },
-        MemAttribute, PhysicalAddress, VirtualAddress, MAX_USERSPACE_VADDR,
+        PhysicalAddress, MAX_USERSPACE_VADDR,
     },
 };
 use crate::{error, mm::MemFlags, sync::RwSpinLock};
@@ -83,15 +80,12 @@ impl RegionState {
     }
 }
 
-/// Keep resident page ownership and COW bookkeeping synchronized with the PTEs.
+/// Keep COW bookkeeping synchronized with the PTEs.
 #[cfg(paging)]
 #[must_use = "dropping the state releases its inactive mappings and tables"]
 struct PageState<F: FrameAllocator> {
     mapper: PageMapper<F>,
-    stack_pages: Vec<usize>,
-    private_pages: Vec<usize>,
     cow_pages: Vec<usize>,
-    fork_shared_pages: Vec<usize>,
 }
 
 #[cfg(paging)]
@@ -102,10 +96,7 @@ impl<F: FrameAllocator> PageState<F> {
         let mapper = unsafe { PageMapper::create(allocator) }.map_err(|_| error::code::ENOMEM)?;
         Ok(Self {
             mapper,
-            stack_pages: Vec::new(),
-            private_pages: Vec::new(),
             cow_pages: Vec::new(),
-            fork_shared_pages: Vec::new(),
         })
     }
 }
@@ -549,76 +540,7 @@ impl AddressSpace {
                 return Err(error::code::EEXIST);
             }
             regions.vmas.insert(start, vma.clone());
-            let is_stack =
-                parent_stack.is_some_and(|stack| start == stack.bottom() && end == stack.top());
-            if is_stack || vma.backend != vma::MemoryBackend::Reserved {
-                pages.copy_resident_pages(&mut parent_pages, vma)?;
-                continue;
-            }
-            if vma.flags().is_empty() {
-                continue;
-            }
-            let page_count = len / PageEntry::PAGE_SIZE;
-            pages
-                .fork_shared_pages
-                .try_reserve(page_count)
-                .map_err(|_| error::code::ENOMEM)?;
-            let writable = vma.flags().contains(MemFlags::WRITE);
-            if writable {
-                pages
-                    .cow_pages
-                    .try_reserve(page_count)
-                    .map_err(|_| error::code::ENOMEM)?;
-                parent_pages
-                    .cow_pages
-                    .try_reserve(page_count)
-                    .map_err(|_| error::code::ENOMEM)?;
-                for addr in (start..end).step_by(PageEntry::PAGE_SIZE) {
-                    pages.cow_pages.push(addr);
-                    parent_pages.cow_pages.push(addr);
-                }
-            }
-            let flags = if writable {
-                vma.flags() & !MemFlags::WRITE
-            } else {
-                vma.flags()
-            };
-            if writable {
-                unsafe {
-                    parent_pages.mapper.reprotect_range(
-                        VirtualAddress::new(start),
-                        len,
-                        MemAttribute {
-                            flags,
-                            memory_type: MemType::Normal(CachePolicy::WriteBack),
-                        },
-                        flush_tlb_all_inner_shareable,
-                    )
-                }
-                .map_err(|_| error::code::ENOMEM)?;
-            }
-            let attributes = MemAttribute {
-                flags,
-                memory_type: MemType::Normal(CachePolicy::WriteBack),
-            };
-            // SAFETY: this space is inactive and exclusively owned by the
-            // caller; the destination range was just reserved and is empty.
-            let mapped = unsafe {
-                pages.mapper.duplicate_shared_range(
-                    &parent_pages.mapper,
-                    VirtualAddress::new(start),
-                    len,
-                    attributes,
-                    || {},
-                )
-            };
-            if mapped.is_err() {
-                regions.vmas.remove(&start);
-                return Err(error::code::ENOMEM);
-            }
-            for addr in (start..end).step_by(PageEntry::PAGE_SIZE) {
-                pages.fork_shared_pages.push(addr);
-            }
+            pages.copy_resident_pages(&mut parent_pages, vma)?;
         }
 
         if let Some(stack) = parent_stack {
