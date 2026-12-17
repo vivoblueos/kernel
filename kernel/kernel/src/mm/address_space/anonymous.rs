@@ -171,7 +171,14 @@ impl AddressSpace {
             let mut pages = self.pages.irqsave_write();
             if !requested.is_multiple_of(page) {
                 let base = requested & !(page - 1);
-                if let Some(physical) = pages.mapper.translate(base) {
+                if pages.mapper.translate(base).is_some() {
+                    let flags = regions.vmas[&regions.heap_start].flags();
+                    if pages.make_page_private(base, flags).is_err() {
+                        return old;
+                    }
+                    // The direct map bypasses user write protection. Translate
+                    // again after COW, which may have replaced the frame.
+                    let physical = pages.mapper.translate(base).expect("resident heap page");
                     let tail = page - (requested - base);
                     let ptr = crate::mm::kernel_phys_to_virt(physical).into_raw() as *mut u8;
                     unsafe { ptr.add(requested - base).write_bytes(0, tail) };
@@ -580,6 +587,32 @@ mod tests {
             .resolve_page_fault(&translation(start, FaultAccess::Read))
             .unwrap();
         child.read_image(start, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+    }
+
+    #[test]
+    fn shrinking_brk_does_not_clear_a_forked_childs_heap() {
+        let p = PageEntry::PAGE_SIZE;
+        let parent = AddressSpace::new().unwrap();
+        parent
+            .regions
+            .irqsave_write()
+            .initialize_brk(p, parent.user_end())
+            .unwrap();
+        assert_eq!(parent.set_brk(3 * p), 3 * p);
+        let tail = 2 * p - 1;
+        parent
+            .resolve_page_fault(&translation(tail, FaultAccess::Write))
+            .unwrap();
+        parent.write_image(tail, &[0xa5]).unwrap();
+        let child = AddressSpace::new().unwrap();
+        child.duplicate_from(&parent).unwrap();
+        assert_eq!(parent.set_brk(p + 1), p + 1);
+        let mut byte = [0];
+        child.read_image(tail, &mut byte).unwrap();
+        assert_eq!(byte, [0xa5]);
+        assert_eq!(parent.set_brk(2 * p), 2 * p);
+        parent.read_image(tail, &mut byte).unwrap();
         assert_eq!(byte, [0]);
     }
 
