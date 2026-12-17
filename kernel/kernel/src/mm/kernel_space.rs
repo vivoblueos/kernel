@@ -261,16 +261,17 @@ mod tests {
             phase.store(4 * iteration + 1, Ordering::Release);
             wait(&phase, 4 * iteration + 2);
             let old = space.translate(start).unwrap();
-            let replacement = FirstFitFrameAllocator::instance().alloc_frame().unwrap();
-            assert_ne!(old, replacement);
+            let replacement = FirstFitFrameAllocator::instance()
+                .alloc_owned_frame()
+                .unwrap();
+            assert_ne!(old, replacement.address());
             unsafe { space.release_heap(start, 1) };
             space
                 .mapper
                 .lock()
-                .map_range(
+                .map_owned_frame(
                     super::super::VirtualAddress::new(start),
                     replacement,
-                    PageEntry::PAGE_SIZE,
                     MemAttribute {
                         flags: MemFlags::READ | MemFlags::WRITE | MemFlags::GLOBAL,
                         memory_type: MemType::Normal(super::super::CachePolicy::WriteBack),

@@ -25,7 +25,7 @@ use crate::{
         kernel_phys_to_virt,
         page_fault::UserFaultError,
         paging::{
-            first_fit::{FirstFitFrameAllocator, FrameAllocation},
+            first_fit::{FirstFitFrameAllocator, OwnedFrame},
             PageFormat,
         },
         MemFlags, VirtualAddress,
@@ -39,7 +39,7 @@ use blueos_loader::{
 fn read_frame<'a>(
     allocator: &'a FirstFitFrameAllocator,
     page: &FilePage,
-) -> Result<FrameAllocation<'a>, UserFaultError> {
+) -> Result<OwnedFrame<'a>, UserFaultError> {
     let frame = allocator
         .alloc_zeroed_frame()
         .ok_or(UserFaultError::OutOfMemory)?;
@@ -125,12 +125,7 @@ impl FilePage {
         let va = VirtualAddress::new(self.base);
         if state
             .mapper
-            .map_range(
-                va,
-                frame.address(),
-                PageEntry::PAGE_SIZE,
-                attributes(self.flags),
-            )
+            .map_owned_frame(va, frame, attributes(self.flags))
             .is_err()
         {
             // No leaf was installed. Reclaim intermediate tables created by the walk.
@@ -143,7 +138,6 @@ impl FilePage {
             };
             return Err(UserFaultError::OutOfMemory);
         }
-        let _physical = frame.into_raw();
         state.private_pages.push(self.base);
         flush_tlb_all_inner_shareable();
         Ok(true)

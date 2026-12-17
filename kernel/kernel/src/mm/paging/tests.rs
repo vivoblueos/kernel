@@ -766,6 +766,104 @@ fn carve_ram_holes_multiple_reserved() {
 }
 
 #[test]
+fn rejecting_a_foreign_frame_returns_it_to_its_test_pool() {
+    let local = Fixture::new([FrameState::Free; 8]);
+    let other = Fixture::new([FrameState::Free; 8]);
+    let allocator = local.frame_allocator();
+    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let va = VirtualAddress::new(PAGE_SIZE);
+    let attrs = MemAttribute {
+        flags: MemFlags::READ | MemFlags::USER,
+        memory_type: MemType::Normal(CachePolicy::WriteBack),
+    };
+    let before = allocator.frame_stats().unwrap().free;
+    let foreign = other.frame_allocator().alloc_zeroed_frame().unwrap();
+    assert!(mapper.map_owned_frame(va, foreign, attrs).is_err());
+    assert_eq!(other.frame_allocator().frame_stats().unwrap().free, 8);
+    assert!(mapper.translate(va.into_raw()).is_none());
+    assert_eq!(allocator.frame_stats().unwrap().free, before);
+}
+
+#[test]
+fn managed_leaves_survive_reprotection_and_release_only_their_references() {
+    let fixture = Fixture::new([FrameState::Free; 16]);
+    let allocator = fixture.frame_allocator();
+    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let attrs = MemAttribute {
+        flags: MemFlags::READ | MemFlags::USER,
+        memory_type: MemType::Normal(CachePolicy::WriteBack),
+    };
+    let borrowed = allocator.alloc_zeroed_frame().unwrap();
+    mapper
+        .map_range(VirtualAddress::new(0), borrowed.address(), PAGE_SIZE, attrs)
+        .unwrap();
+    let va = VirtualAddress::new(PAGE_SIZE);
+    let owned = allocator.alloc_zeroed_frame().unwrap();
+    let address = owned.address();
+    mapper.map_owned_frame(va, owned, attrs).unwrap();
+    let none = MemAttribute {
+        flags: MemFlags::empty(),
+        ..attrs
+    };
+    // SAFETY: this private table has never been active.
+    unsafe { mapper.reprotect_range(va, PAGE_SIZE, none, || {}) }.unwrap();
+    assert!(mapper.translate(PAGE_SIZE).is_none());
+    assert_eq!(
+        mapper.next_managed_range(0..3 * PAGE_SIZE),
+        Some(PAGE_SIZE..2 * PAGE_SIZE)
+    );
+    let before = allocator.frame_stats().unwrap().free;
+    assert!(mapper
+        .map_owned_frame(va, allocator.alloc_zeroed_frame().unwrap(), attrs)
+        .is_err());
+    assert_eq!(allocator.frame_stats().unwrap().free, before);
+    unsafe { mapper.reprotect_range(va, PAGE_SIZE, attrs, || {}) }.unwrap();
+    assert_eq!(mapper.translate(PAGE_SIZE), Some(address));
+    unsafe { mapper.reprotect_range(va, PAGE_SIZE, none, || {}) }.unwrap();
+    drop(mapper);
+    assert_eq!(allocator.frame_stats().unwrap().free, 15);
+    drop(borrowed);
+    assert_eq!(allocator.frame_stats().unwrap().free, 16);
+}
+
+#[test]
+fn managed_walk_skips_holes_and_stops_at_leaf_boundaries() {
+    let fixture = Fixture::new([FrameState::Free; 16]);
+    let allocator = fixture.frame_allocator();
+    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let attrs = MemAttribute {
+        flags: MemFlags::READ | MemFlags::USER,
+        memory_type: MemType::Normal(CachePolicy::WriteBack),
+    };
+    let boundary = 1usize << 30;
+    let last = boundary + 3 * PAGE_SIZE;
+    for va in [boundary - PAGE_SIZE, boundary, last] {
+        mapper
+            .map_owned_frame(
+                VirtualAddress::new(va),
+                allocator.alloc_zeroed_frame().unwrap(),
+                attrs,
+            )
+            .unwrap();
+    }
+    let end = last + PAGE_SIZE;
+    assert_eq!(
+        mapper.next_managed_range(0..end),
+        Some(boundary - PAGE_SIZE..boundary)
+    );
+    assert_eq!(
+        mapper.next_managed_range(boundary..end),
+        Some(boundary..boundary + PAGE_SIZE)
+    );
+    assert_eq!(
+        mapper.next_managed_range(boundary + PAGE_SIZE..end),
+        Some(last..end)
+    );
+    drop(mapper);
+    assert_eq!(allocator.frame_stats().unwrap().free, 16);
+}
+
+#[test]
 fn owned_virtual_range_uses_scattered_frames_and_reclaims_tables() {
     use FrameState::{Free as F, Reserved as R};
     let count = crate::arch::page::PageEntry::LEVELS as usize + 3;
