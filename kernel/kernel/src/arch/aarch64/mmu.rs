@@ -138,10 +138,10 @@ pub unsafe fn activate_kernel_table(root: PhysicalAddress) {
 ///
 /// `asid` is currently ignored (ASID allocation arrives in W4); the inner
 /// shareable `tlbi vmalle1is` here flushes any stale user translations from
-/// the previous tenant before the new root takes effect. Callers MUST have
-/// built the user table fully (mapped PT_LOAD segments + user stack) before
-/// the first activation; the forged user `Context` then `eret`s into EL0 with
-/// `TTBR0` pointing at this root.
+/// the previous tenant before the new root takes effect. Callers must have
+/// built the root and the VMAs the thread starts with before the first
+/// activation; user pages themselves are populated on demand. The forged user
+/// `Context` then `eret`s into EL0 with `TTBR0` pointing at this root.
 ///
 /// # Safety
 /// `root` must be a valid, live physical address of a page-table root built

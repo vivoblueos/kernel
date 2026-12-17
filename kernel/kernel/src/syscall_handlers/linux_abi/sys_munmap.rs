@@ -16,7 +16,13 @@ use crate::syscall_handlers::Context;
 
 #[inline]
 pub fn do_munmap(addr: usize, length: usize) -> isize {
-    todo!()
+    let Some(process) = crate::process::current_process() else {
+        return -(libc::EPERM as isize);
+    };
+    match process.address_space().unmap_anonymous(addr, length) {
+        Ok(()) => 0,
+        Err(error) => error.to_errno() as isize,
+    }
 }
 
 #[inline]

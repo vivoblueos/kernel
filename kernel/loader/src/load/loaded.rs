@@ -80,7 +80,7 @@ impl<A: ImageMapping> LoadedImage<A> {
 /// Owns both mappings and describes the entry point for process startup.
 #[must_use = "keep the executable and its interpreter mapped while the process runs"]
 pub struct LoadedExecutable<A: ImageMapping> {
-    pub(super) _executable: A,
+    pub(super) executable: A,
     pub(super) _interpreter: Option<A>,
     pub(super) entry: TargetAddress,
     pub(super) executable_entry: TargetAddress,
@@ -92,6 +92,12 @@ impl<A: ImageMapping> LoadedExecutable<A> {
     /// CPU entry point, which is in the interpreter when PT_INTERP is present.
     pub const fn entry(&self) -> TargetAddress {
         self.entry
+    }
+
+    /// Backend-owned mapping of the main executable, retained until this
+    /// image is dropped.
+    pub const fn executable_allocation(&self) -> &A {
+        &self.executable
     }
 
     /// Main program entry for AT_ENTRY.

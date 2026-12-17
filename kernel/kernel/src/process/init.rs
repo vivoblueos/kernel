@@ -55,7 +55,7 @@ pub fn init_user_app() {
     };
     let aspace = proc.address_space().clone();
 
-    // Allocate backing once. Each candidate builds its frame from the loaded ELF.
+    // Reserve the stack once. Each candidate builds its startup frame there.
     let stack_size = blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize;
     if let Err(err) = aspace.init_user_stack(stack_size) {
         log::warn!("init_user_app: init_user_stack failed: {}", err);
@@ -125,6 +125,22 @@ fn spawn_user_elf<R: blueos_loader::ElfReader>(
     };
 
     let pc = loaded.entry().get() as usize;
+    use blueos_loader::ImageMapping;
+    let image_end = usize::try_from(loaded.executable_allocation().base().get())
+        .ok()
+        .and_then(|base| {
+            usize::try_from(loaded.executable_allocation().len())
+                .ok()
+                .and_then(|len| base.checked_add(len))
+        });
+    let Some(image_end) = image_end else {
+        log::warn!("init_user_app: image end overflow for {}", name);
+        return false;
+    };
+    if aspace.initialize_brk(image_end).is_err() {
+        log::warn!("init_user_app: could not initialize the break for {}", name);
+        return false;
+    }
     let argv = [name.as_bytes()];
     let sp = match crate::loader::startup::build_elf_user_stack(
         aspace,

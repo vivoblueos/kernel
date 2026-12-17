@@ -230,7 +230,7 @@ where
                 entry,
                 executable_entry: entry,
                 interpreter_base: None,
-                _executable: image.into_allocation(),
+                executable: image.into_allocation(),
                 _interpreter: None,
             })
         });
@@ -282,7 +282,7 @@ where
         executable_entry: executable.entry.ok_or_else(missing_entry)?,
         program_headers: executable.program_headers,
         interpreter_base: Some(TargetAddress::new(interpreter.load_bias as u64)),
-        _executable: executable.allocation,
+        executable: executable.allocation,
         _interpreter: Some(interpreter.allocation),
     })
 }
