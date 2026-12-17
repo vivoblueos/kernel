@@ -16,7 +16,7 @@
 
 use crate::mm::{paging::PageFormat, PhysicalAddress, VirtualAddress};
 use aarch64_cpu::{
-    asm::barrier::{dsb, isb, SY},
+    asm::barrier::{dsb, isb, ISHST, SY},
     registers::{MAIR_EL1, SCTLR_EL1, TCR_EL1, TTBR0_EL1, TTBR1_EL1},
 };
 use tock_registers::interfaces::*;
@@ -33,6 +33,12 @@ fn flush_tlb_all() {
     isb(SY);
 }
 
+/// Order new frame contents before the descriptor making them accessible.
+#[inline]
+pub(crate) fn publish_frame_contents() {
+    dsb(ISHST);
+}
+
 /// Inner-shareable TLB invalidate for the whole EL1 translation regime.
 ///
 /// Self-contained: `dsb ishst` makes prior page-table writes visible to the
@@ -43,8 +49,7 @@ fn flush_tlb_all() {
 /// that may be cached elsewhere (SMP) or whose backing frames may be reused.
 /// See W4 for ASID-tagged shootdowns.
 #[inline]
-fn flush_tlb_all_inner_shareable() {
-    // Canonical barrier sequence, matching `sync_kernel_mappings` below.
+pub(crate) fn flush_tlb_all_inner_shareable() {
     unsafe {
         core::arch::asm!(
             "dsb ishst",
@@ -59,15 +64,7 @@ fn flush_tlb_all_inner_shareable() {
 /// Publish kernel page-table changes and retire translations on every CPU
 /// in the inner-shareable domain before backing/table frames can be reused.
 pub(crate) fn sync_kernel_mappings() {
-    unsafe {
-        core::arch::asm!(
-            "dsb ishst",
-            "tlbi vmalle1is",
-            "dsb ish",
-            "isb",
-            options(nostack, preserves_flags),
-        );
-    }
+    flush_tlb_all_inner_shareable();
 }
 
 pub fn init_el1_enable_mmu() {
@@ -148,8 +145,9 @@ pub unsafe fn activate_kernel_table(root: PhysicalAddress) {
 ///
 /// # Safety
 /// `root` must be a valid, live physical address of a page-table root built
-/// for the configured format, and must not be concurrently modified after
-/// activation. The caller must run at EL1 with the MMU on.
+/// for the configured format. Updates to active tables must serialize software
+/// walkers and publish descriptor changes to every CPU. The caller runs at EL1
+/// with the MMU on.
 pub unsafe fn activate_user_table(root: PhysicalAddress, _asid: u16) {
     dsb(SY);
     // Re-enable TTBR0 walks (boot disables them via activate_kernel_table /

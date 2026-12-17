@@ -148,7 +148,8 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             let entry = unsafe { slot.read() };
             table = if !P::is_valid(entry) {
                 let next = self.allocate_table()?;
-                unsafe { slot.write(P::table_descriptor(next)) };
+                crate::arch::mmu::publish_frame_contents();
+                unsafe { slot.write_volatile(P::table_descriptor(next)) };
                 next
             } else {
                 P::table_address(entry).ok_or("mapping conflicts with a block descriptor")?
@@ -365,9 +366,11 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
     /// The caller exclusively owns the range and its backing, has stopped all
     /// users and serializes walks/updates. No unrelated mapping may lie inside.
     /// The range must be nonempty, page aligned and valid for this format.
-    /// `synchronize` has the same requirements as in `map_owned_range`; it is
-    /// called before releasing data frames and again before releasing retired
-    /// tables, if any. It must invalidate intermediate walk caches as well.
+    /// `synchronize` must publish descriptor changes and invalidate translations
+    /// and intermediate walk caches before data frames and then retired tables
+    /// are released. It must not unwind. It may be a no-op for a never-installed
+    /// table or during final teardown after all CPUs have switched away and
+    /// completed invalidation, provided the table cannot be activated again.
     pub(crate) unsafe fn release_owned_range(
         &mut self,
         virt: VirtualAddress,
@@ -607,10 +610,11 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                 return Err("virtual page is already mapped");
             }
         }
+        crate::arch::mmu::publish_frame_contents();
         for offset in (0..len).step_by(P::PAGE_SIZE) {
             let slot = self.leaf_slot(virt.into_raw() + offset)?;
             unsafe {
-                slot.write(P::get_translate(
+                slot.write_volatile(P::get_translate(
                     phys.into_raw() + offset,
                     attributes,
                     false,
