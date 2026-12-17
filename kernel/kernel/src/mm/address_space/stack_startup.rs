@@ -185,7 +185,6 @@ mod tests {
                 .mapper
                 .release_owned_range(VirtualAddress::new(TOP - P), P, || {})
         };
-        state.stack_pages.retain(|&addr| addr != TOP - P);
         state
             .write_user_stack(&regions, TOP - P - 2, b"xxxx")
             .unwrap();
@@ -257,7 +256,12 @@ mod tests {
         assert!(state.mapper.translate(layout.guard_start()).is_none());
         let after = allocator.frame_stats().unwrap();
         assert!(after.allocated > before.allocated);
-        assert_eq!(state.stack_pages.len(), 2);
+        assert_eq!(
+            state
+                .mapper
+                .next_managed_range(layout.bottom()..layout.top()),
+            Some(layout.bottom() + P..layout.top())
+        );
         assert!(state.mapper.translate(layout.bottom()).is_none());
         assert!(state.mapper.translate(layout.bottom() + P).is_some());
         assert!(state.mapper.translate(layout.bottom() + 2 * P).is_some());

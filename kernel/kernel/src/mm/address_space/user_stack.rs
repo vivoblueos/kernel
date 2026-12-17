@@ -147,10 +147,6 @@ impl<F: FrameAllocator> PageState<F> {
         let page = PageEntry::PAGE_SIZE;
         let first = start & !(page - 1);
         let last = (end - 1) & !(page - 1);
-        let count = (last - first) / page + 1;
-        self.stack_pages
-            .try_reserve(count)
-            .map_err(|_| error::code::ENOMEM)?;
         let flags = MemFlags::READ | MemFlags::WRITE | MemFlags::USER;
         let attributes = MemAttribute {
             flags,
@@ -171,7 +167,6 @@ impl<F: FrameAllocator> PageState<F> {
                     )
                 }
                 .map_err(|_| error::code::ENOMEM)?;
-                self.stack_pages.push(base);
             }
             if base == last {
                 break;
@@ -207,7 +202,8 @@ impl RegionState {
         }
         let flags = MemFlags::READ | MemFlags::WRITE | MemFlags::USER;
         let guard = Vma::new(layout.guard_start(), layout.bottom(), MemFlags::empty())?;
-        let stack = Vma::new(layout.bottom(), layout.top(), flags)?;
+        let mut stack = Vma::new(layout.bottom(), layout.top(), flags)?;
+        stack.backend = MemoryBackend::Anonymous;
         self.vmas.insert(guard.start(), guard);
         self.vmas.insert(stack.start(), stack);
         self.user_stack = Some(layout);
@@ -382,44 +378,6 @@ impl<F: FrameAllocator> PageState<F> {
             cursor += (PageEntry::PAGE_SIZE - cursor % PageEntry::PAGE_SIZE).min(end - cursor);
         }
         Ok(())
-    }
-}
-
-impl<F: FrameAllocator> Drop for PageState<F> {
-    fn drop(&mut self) {
-        // SAFETY: the last owner has exclusive access to these mappings.
-        // Before it can drop, every CPU has switched away from this root.
-        // Both activate_user_table and deactivate_user_table explicitly
-        // invalidate translations across CPUs after replacing TTBR0.
-        // No further invalidation is needed during final teardown.
-        for addr in self.private_pages.drain(..) {
-            unsafe {
-                self.mapper.release_owned_range(
-                    VirtualAddress::new(addr),
-                    PageEntry::PAGE_SIZE,
-                    || {},
-                );
-            }
-        }
-        for addr in self.fork_shared_pages.drain(..) {
-            unsafe {
-                self.mapper.release_owned_range(
-                    VirtualAddress::new(addr),
-                    PageEntry::PAGE_SIZE,
-                    || {},
-                );
-            }
-        }
-        for addr in self.stack_pages.drain(..) {
-            // A lazy stack owns only the pages recorded as resident.
-            unsafe {
-                self.mapper.release_owned_range(
-                    VirtualAddress::new(addr),
-                    PageEntry::PAGE_SIZE,
-                    || {},
-                );
-            }
-        }
     }
 }
 
