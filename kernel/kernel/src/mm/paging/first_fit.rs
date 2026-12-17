@@ -303,6 +303,23 @@ impl FirstFitFrameAllocator {
         Ok(())
     }
 
+    /// Only meaningful while holding the lock protecting the last mapping.
+    /// A private anonymous frame has no other source of new references.
+    pub(super) fn is_exclusive(&self, frame: PhysicalAddress) -> bool {
+        let state = self.state.irqsave_lock();
+        let Some(state) = state.as_ref() else {
+            return false;
+        };
+        let Some(offset) = frame.into_raw().checked_sub(state.base) else {
+            return false;
+        };
+        offset.is_multiple_of(state.page_size)
+            && matches!(
+                state.states.get(offset / state.page_size),
+                Some(FrameState::Allocated(1))
+            )
+    }
+
     fn retain_frame(&self, frame: PhysicalAddress) -> Result<(), FrameDeallocationError> {
         let mut state = self.state.irqsave_lock();
         let state = state

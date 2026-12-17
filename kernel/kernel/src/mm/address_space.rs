@@ -52,7 +52,7 @@ pub const MMAP_MIN_DEFAULT: usize = PageEntry::PAGE_SIZE;
 #[cfg(not(paging))]
 pub const MMAP_MIN_DEFAULT: usize = 4096;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RegionState {
     vmas: BTreeMap<usize, Vma>,
     #[cfg(paging)]
@@ -198,8 +198,7 @@ impl AddressSpace {
     #[cfg(paging)]
     pub fn init_user_stack(&self, size: usize) -> Result<UserStackLayout, error::Error> {
         let top = self.user_end();
-        let mut regions = self.regions.irqsave_write();
-        regions.init_user_stack(top, size)
+        self.regions.irqsave_write().init_user_stack(top, size)
     }
 
     /// Snapshot of the initial user stack; the address space retains ownership.
@@ -483,6 +482,8 @@ impl AddressSpace {
         false
     }
 
+    /// Fork into a fresh, inactive child. An error leaves the destination
+    /// unchanged and preserves the original permissions of the parent.
     #[cfg(paging)]
     pub fn duplicate_from(&self, parent: &AddressSpace) -> Result<(), error::Error> {
         if core::ptr::eq(self, parent) {
@@ -499,33 +500,23 @@ impl AddressSpace {
                 let destination = self.regions.irqsave_write();
                 (parent.regions.irqsave_read(), destination)
             };
+        if !regions.vmas.is_empty() || regions.heap_start != 0 {
+            return Err(error::code::EEXIST);
+        }
+        if parent_regions
+            .vmas
+            .values()
+            .any(|vma| (vma.start() | vma.end()) & (PageEntry::PAGE_SIZE - 1) != 0)
+        {
+            return Err(error::code::EINVAL);
+        }
+        // Prepare VMA metadata before taking either page lock. Keep both
+        // region guards until the page-table snapshot has been committed.
+        let snapshot = (*parent_regions).clone();
         let mut parent_pages = parent.pages.irqsave_write();
         let mut pages = self.pages.irqsave_write();
-        let parent_stack = parent_regions.user_stack;
-
-        for (&start, vma) in &parent_regions.vmas {
-            let end = vma.end();
-            let len = end - start;
-            // fork copies whole pages; byte-granular tails should not exist in a
-            // populated image, but guard against misaligned VMA metadata.
-            if (start | len) & (PageEntry::PAGE_SIZE - 1) != 0 {
-                return Err(error::code::EINVAL);
-            }
-            if len == 0 {
-                continue;
-            }
-            if Self::overlaps(&regions.vmas, start, end) {
-                return Err(error::code::EEXIST);
-            }
-            regions.vmas.insert(start, vma.clone());
-            pages.fork_range(&mut parent_pages, start..end)?;
-        }
-
-        if let Some(stack) = parent_stack {
-            regions.user_stack = Some(stack);
-        }
-        regions.heap_start = parent_regions.heap_start;
-        regions.heap_break = parent_regions.heap_break;
+        pages.fork_from(&mut parent_pages)?;
+        *regions = snapshot;
         Ok(())
     }
 }
