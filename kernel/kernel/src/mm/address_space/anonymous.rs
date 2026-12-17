@@ -16,7 +16,7 @@
 
 use super::{
     vma::{MemoryBackend, Vma},
-    AddressSpace, AddressSpaceState, PageEntry,
+    AddressSpace, PageEntry, PageState, RegionState,
 };
 use crate::{
     arch::mmu::flush_tlb_all_inner_shareable,
@@ -27,11 +27,18 @@ use crate::{
         CachePolicy, MemAttribute, MemFlags, MemType, VirtualAddress, MAX_USERSPACE_VADDR,
     },
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 
 pub(crate) enum Placement {
     Hint(Option<usize>),
     Fixed { start: usize, replace: bool },
+}
+
+/// A fault checked against the current region read guard.
+enum FaultMapping<'a> {
+    CopyOnWrite(MemFlags),
+    Stack(MemFlags),
+    Private(&'a Vma),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -78,7 +85,7 @@ impl AddressSpace {
         {
             return Err(error::code::EINVAL);
         }
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.regions.irqsave_write();
         let start = match placement {
             Placement::Fixed { start, replace } => {
                 let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
@@ -87,7 +94,7 @@ impl AddressSpace {
                     return Err(error::code::EINVAL);
                 }
                 if replace {
-                    state.unmap_private(start, len)?;
+                    self.unmap_private_locked(&mut state, start, len)?;
                 } else if Self::overlaps(&state.vmas, start, end) {
                     return Err(error::code::EEXIST);
                 }
@@ -112,26 +119,170 @@ impl AddressSpace {
 
     /// Linux `brk`: return the resulting break, or the old break on failure.
     pub fn set_brk(&self, requested: usize) -> usize {
-        self.state.irqsave_lock().set_brk(requested)
+        let regions = &mut *self.regions.irqsave_write();
+        let old = regions.heap_break;
+        if requested == 0 || regions.heap_start == 0 || requested == old {
+            return old;
+        }
+        let page = PageEntry::PAGE_SIZE;
+        let Some(new_end) = requested.checked_add(page - 1).map(|v| v & !(page - 1)) else {
+            return old;
+        };
+        let old_end = old.checked_add(page - 1).map(|v| v & !(page - 1));
+        let Some(old_end) = old_end else {
+            return old;
+        };
+        if requested < regions.heap_start || new_end > MAX_USERSPACE_VADDR.saturating_add(1) {
+            return old;
+        }
+        if new_end > old_end {
+            let overlaps_next = regions
+                .vmas
+                .range(regions.heap_start..new_end)
+                .any(|(&start, vma)| start != regions.heap_start && vma.start() < new_end);
+            if overlaps_next {
+                return old;
+            }
+            if let Some(vma) = regions.vmas.get(&regions.heap_start) {
+                if vma.backend != MemoryBackend::Anonymous || vma.end() != old_end {
+                    return old;
+                }
+                if regions
+                    .vmas
+                    .get_mut(&regions.heap_start)
+                    .unwrap()
+                    .set_end(new_end)
+                    .is_err()
+                {
+                    return old;
+                }
+            } else if new_end > regions.heap_start {
+                let Ok(mut vma) = Vma::new(
+                    regions.heap_start,
+                    new_end,
+                    MemFlags::USER | MemFlags::READ | MemFlags::WRITE,
+                ) else {
+                    return old;
+                };
+                vma.backend = MemoryBackend::Anonymous;
+                regions.vmas.insert(regions.heap_start, vma);
+            }
+        } else if new_end < old_end {
+            let mut pages = self.pages.irqsave_write();
+            if !requested.is_multiple_of(page) {
+                let base = requested & !(page - 1);
+                if let Some(physical) = pages.mapper.translate(base) {
+                    let tail = page - (requested - base);
+                    let ptr = crate::mm::kernel_phys_to_virt(physical).into_raw() as *mut u8;
+                    unsafe { ptr.add(requested - base).write_bytes(0, tail) };
+                }
+            }
+            pages.release_private_pages(new_end, old_end);
+            if new_end == regions.heap_start {
+                regions.vmas.remove(&regions.heap_start);
+            } else if let Some(vma) = regions.vmas.get_mut(&regions.heap_start) {
+                vma.set_end(new_end)
+                    .expect("the retained break interval is nonempty");
+            }
+        }
+        regions.heap_break = requested;
+        requested
     }
 
     /// Unmap a page-aligned interval occupied only by private mmap mappings.
     /// Holes are ignored. Loaded image and managed stack mappings are protected.
     pub fn unmap_private(&self, start: usize, len: usize) -> Result<(), error::Error> {
-        self.state.irqsave_lock().unmap_private(start, len)
+        let mut regions = self.regions.irqsave_write();
+        self.unmap_private_locked(&mut regions, start, len)
+    }
+
+    fn unmap_private_locked(
+        &self,
+        regions: &mut RegionState,
+        start: usize,
+        len: usize,
+    ) -> Result<(), error::Error> {
+        let page = PageEntry::PAGE_SIZE;
+        if len == 0 || !start.is_multiple_of(page) {
+            return Err(error::code::EINVAL);
+        }
+        let rounded = len.checked_add(page - 1).ok_or(error::code::EINVAL)? & !(page - 1);
+        let end = start.checked_add(rounded).ok_or(error::code::EINVAL)?;
+        if start > MAX_USERSPACE_VADDR || end > MAX_USERSPACE_VADDR + 1 {
+            return Err(error::code::EINVAL);
+        }
+        if regions.heap_start != 0 {
+            let heap_end = regions
+                .heap_break
+                .checked_add(page - 1)
+                .ok_or(error::code::EINVAL)?
+                & !(page - 1);
+            if start < heap_end && end > regions.heap_start {
+                return Err(error::code::EINVAL);
+            }
+        }
+        let overlap_count = regions
+            .vmas
+            .range(..end)
+            .filter(|(_, vma)| vma.end() > start)
+            .count();
+        let mut overlaps = Vec::new();
+        overlaps
+            .try_reserve(overlap_count)
+            .map_err(|_| error::code::ENOMEM)?;
+        overlaps.extend(
+            regions
+                .vmas
+                .range(..end)
+                .filter(|(_, vma)| vma.end() > start)
+                .map(|(&vstart, vma)| (vstart, vma.clone())),
+        );
+        if overlaps.iter().any(|(_, vma)| {
+            matches!(
+                vma.backend,
+                MemoryBackend::Reserved | MemoryBackend::Image(_)
+            )
+        }) {
+            return Err(error::code::EINVAL);
+        }
+        self.pages.irqsave_write().release_private_pages(start, end);
+        for (vstart, vma) in overlaps {
+            regions.vmas.remove(&vstart);
+            if vma.start() < start {
+                let mut left = vma.clone();
+                left.set_end(start)?;
+                regions.vmas.insert(left.start(), left);
+            }
+            if vma.end() > end {
+                let mut right = vma;
+                #[cfg(enable_vfs)]
+                if let MemoryBackend::File { offset, .. } = &mut right.backend {
+                    *offset += end - vstart;
+                }
+                right.set_start(end)?;
+                regions.vmas.insert(end, right);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve_page_fault(&self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
-        let mut state = self.state.irqsave_lock();
-        while let FaultAction::ReadFile(page) = state.resolve_page_fault(fault)? {
-            let allocator = *state.mapper.allocator();
-            drop(state);
+        loop {
+            // File I/O may block. Retain only the file request and allocator
+            // across it, then revalidate the mapping before installing the PTE.
+            let (page, allocator) = {
+                let regions = self.regions.irqsave_read();
+                let (base, mapping) = regions.lookup_fault(fault)?;
+                let mut pages = self.pages.irqsave_write();
+                match pages.resolve_page_fault(base, mapping)? {
+                    FaultAction::Resolved => return Ok(()),
+                    FaultAction::ReadFile(page) => (page, *pages.mapper.allocator()),
+                }
+            };
             if page.populate(self, allocator)? {
                 return Ok(());
             }
-            state = self.state.irqsave_lock();
         }
-        Ok(())
     }
 }
 
@@ -153,9 +304,9 @@ pub(super) fn attributes(flags: MemFlags) -> MemAttribute {
     }
 }
 
-impl<F: FrameAllocator> AddressSpaceState<F> {
+impl<F: FrameAllocator> PageState<F> {
     /// Detach a shared page before writing through either its user mapping or
-    /// the kernel's direct mapping. The caller holds the address-space lock.
+    /// the kernel's direct mapping. The caller holds the page-table lock.
     pub(super) fn make_page_private(
         &mut self,
         base: usize,
@@ -176,6 +327,29 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         Ok(true)
     }
 
+    pub(super) fn release_private_pages(&mut self, start: usize, end: usize) {
+        let page = PageEntry::PAGE_SIZE;
+        let mut index = 0;
+        while index < self.private_pages.len() {
+            let addr = self.private_pages[index];
+            if addr >= start && addr < end {
+                unsafe {
+                    self.mapper.release_owned_range(
+                        VirtualAddress::new(addr),
+                        page,
+                        flush_tlb_all_inner_shareable,
+                    )
+                };
+                self.private_pages.remove(index);
+                self.cow_pages.retain(|&cow| cow != addr);
+            } else {
+                index += 1;
+            }
+        }
+    }
+}
+
+impl RegionState {
     pub(super) fn initialize_brk(
         &mut self,
         image_end: usize,
@@ -194,209 +368,10 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         Ok(())
     }
 
-    fn set_brk(&mut self, requested: usize) -> usize {
-        let old = self.heap_break;
-        if requested == 0 || self.heap_start == 0 || requested == old {
-            return old;
-        }
-        let page = PageEntry::PAGE_SIZE;
-        let Some(new_end) = requested.checked_add(page - 1).map(|v| v & !(page - 1)) else {
-            return old;
-        };
-        let old_end = old.checked_add(page - 1).map(|v| v & !(page - 1));
-        let Some(old_end) = old_end else {
-            return old;
-        };
-        if requested < self.heap_start || new_end > MAX_USERSPACE_VADDR.saturating_add(1) {
-            return old;
-        }
-        if new_end > old_end {
-            let overlaps_next = self
-                .vmas
-                .range(self.heap_start..new_end)
-                .any(|(&start, vma)| start != self.heap_start && vma.start() < new_end);
-            if overlaps_next {
-                return old;
-            }
-            if let Some(vma) = self.vmas.get(&self.heap_start) {
-                if vma.backend != MemoryBackend::Anonymous || vma.end() != old_end {
-                    return old;
-                }
-                if self
-                    .vmas
-                    .get_mut(&self.heap_start)
-                    .unwrap()
-                    .set_end(new_end)
-                    .is_err()
-                {
-                    return old;
-                }
-            } else if new_end > self.heap_start {
-                let Ok(mut vma) = Vma::new(
-                    self.heap_start,
-                    new_end,
-                    MemFlags::USER | MemFlags::READ | MemFlags::WRITE,
-                ) else {
-                    return old;
-                };
-                vma.backend = MemoryBackend::Anonymous;
-                self.vmas.insert(self.heap_start, vma);
-            }
-        } else if new_end < old_end {
-            if !requested.is_multiple_of(page) {
-                let base = requested & !(page - 1);
-                if let Some(physical) = self.mapper.translate(base) {
-                    let tail = page - (requested - base);
-                    let ptr = crate::mm::kernel_phys_to_virt(physical).into_raw() as *mut u8;
-                    unsafe { ptr.add(requested - base).write_bytes(0, tail) };
-                }
-            }
-            let mut index = 0;
-            while index < self.private_pages.len() {
-                let addr = self.private_pages[index];
-                if addr >= new_end && addr < old_end {
-                    unsafe {
-                        self.mapper.release_owned_range(
-                            VirtualAddress::new(addr),
-                            page,
-                            flush_tlb_all_inner_shareable,
-                        )
-                    };
-                    self.private_pages.remove(index);
-                    self.cow_pages.retain(|&cow| cow != addr);
-                } else {
-                    index += 1;
-                }
-            }
-            if new_end == self.heap_start {
-                self.vmas.remove(&self.heap_start);
-            } else if let Some(vma) = self.vmas.get_mut(&self.heap_start) {
-                vma.set_end(new_end)
-                    .expect("the retained break interval is nonempty");
-            }
-        }
-        self.heap_break = requested;
-        requested
-    }
-
-    /// Retire every VMA that faults into `backing` and release its pages.
-    pub(super) fn release_image_backing(
-        &mut self,
-        backing: &Arc<crate::mm::image_allocator::ImageBacking>,
-    ) {
-        let page = PageEntry::PAGE_SIZE;
-        let starts: Vec<usize> = self
-            .vmas
-            .iter()
-            .filter(
-                |(_, vma)| matches!(&vma.backend, MemoryBackend::Image(image) if image == backing),
-            )
-            .map(|(start, _)| *start)
-            .collect();
-        for start in starts {
-            let Some(vma) = self.vmas.remove(&start) else {
-                continue;
-            };
-            let mut address = vma.start();
-            while address < vma.end() {
-                if self.private_pages.contains(&address) {
-                    // SAFETY: the state is exclusively held and no table that
-                    // still maps this range is active on another CPU.
-                    unsafe {
-                        self.mapper.release_owned_range(
-                            VirtualAddress::new(address),
-                            page,
-                            flush_tlb_all_inner_shareable,
-                        );
-                    }
-                    self.private_pages.retain(|&addr| addr != address);
-                }
-                address += page;
-            }
-        }
-    }
-
-    fn unmap_private(&mut self, start: usize, len: usize) -> Result<(), error::Error> {
-        let page = PageEntry::PAGE_SIZE;
-        if len == 0 || !start.is_multiple_of(page) {
-            return Err(error::code::EINVAL);
-        }
-        let rounded = len.checked_add(page - 1).ok_or(error::code::EINVAL)? & !(page - 1);
-        let end = start.checked_add(rounded).ok_or(error::code::EINVAL)?;
-        if start > MAX_USERSPACE_VADDR || end > MAX_USERSPACE_VADDR + 1 {
-            return Err(error::code::EINVAL);
-        }
-        if self.heap_start != 0 {
-            let heap_end = self
-                .heap_break
-                .checked_add(page - 1)
-                .ok_or(error::code::EINVAL)?
-                & !(page - 1);
-            if start < heap_end && end > self.heap_start {
-                return Err(error::code::EINVAL);
-            }
-        }
-        let overlap_count = self
-            .vmas
-            .range(..end)
-            .filter(|(_, vma)| vma.end() > start)
-            .count();
-        let mut overlaps = Vec::new();
-        overlaps
-            .try_reserve(overlap_count)
-            .map_err(|_| error::code::ENOMEM)?;
-        overlaps.extend(
-            self.vmas
-                .range(..end)
-                .filter(|(_, vma)| vma.end() > start)
-                .map(|(&vstart, vma)| (vstart, vma.clone())),
-        );
-        if overlaps.iter().any(|(_, vma)| {
-            matches!(
-                vma.backend,
-                MemoryBackend::Reserved | MemoryBackend::Image(_)
-            )
-        }) {
-            return Err(error::code::EINVAL);
-        }
-        let mut index = 0;
-        while index < self.private_pages.len() {
-            let addr = self.private_pages[index];
-            if addr >= start && addr < end {
-                unsafe {
-                    self.mapper.release_owned_range(
-                        VirtualAddress::new(addr),
-                        page,
-                        flush_tlb_all_inner_shareable,
-                    )
-                };
-                self.private_pages.remove(index);
-                self.cow_pages.retain(|&cow| cow != addr);
-            } else {
-                index += 1;
-            }
-        }
-        for (vstart, vma) in overlaps {
-            self.vmas.remove(&vstart);
-            if vma.start() < start {
-                let mut left = vma.clone();
-                left.set_end(start)?;
-                self.vmas.insert(left.start(), left);
-            }
-            if vma.end() > end {
-                let mut right = vma;
-                #[cfg(enable_vfs)]
-                if let MemoryBackend::File { offset, .. } = &mut right.backend {
-                    *offset += end - vstart;
-                }
-                right.set_start(end)?;
-                self.vmas.insert(end, right);
-            }
-        }
-        Ok(())
-    }
-
-    fn resolve_page_fault(&mut self, fault: &PageFaultInfo) -> Result<FaultAction, UserFaultError> {
+    fn lookup_fault(
+        &self,
+        fault: &PageFaultInfo,
+    ) -> Result<(usize, FaultMapping<'_>), UserFaultError> {
         let addr = fault
             .fault_address
             .ok_or(UserFaultError::Unsupported)?
@@ -404,13 +379,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         if addr > MAX_USERSPACE_VADDR || fault.kind == Some(PageFaultKind::AddressSize) {
             return Err(UserFaultError::Unmapped);
         }
-        let vma = self
-            .vmas
-            .range(..=addr)
-            .next_back()
-            .map(|(_, vma)| vma.clone())
-            .filter(|vma| vma.contains(addr))
-            .ok_or(UserFaultError::Unmapped)?;
+        let vma = self.find_containing(addr).ok_or(UserFaultError::Unmapped)?;
         let access = match fault.access {
             FaultAccess::Read => MemFlags::READ,
             FaultAccess::Write => MemFlags::WRITE,
@@ -419,58 +388,58 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 return Err(UserFaultError::Unsupported)
             }
         };
-        if fault.kind == Some(PageFaultKind::Permission) {
-            let base = addr & !(PageEntry::PAGE_SIZE - 1);
-            if fault.access == FaultAccess::Write
-                && self
-                    .make_page_private(base, vma.flags())
-                    .map_err(|_| UserFaultError::OutOfMemory)?
-            {
-                return Ok(FaultAction::Resolved);
-            }
-            return Err(UserFaultError::AccessDenied);
-        }
         if !vma.flags().contains(MemFlags::USER | access) {
             return Err(UserFaultError::AccessDenied);
+        }
+        let base = addr & !(PageEntry::PAGE_SIZE - 1);
+        if fault.kind == Some(PageFaultKind::Permission) {
+            if fault.access != FaultAccess::Write {
+                return Err(UserFaultError::AccessDenied);
+            }
+            return Ok((base, FaultMapping::CopyOnWrite(vma.flags())));
         }
         if fault.kind != Some(PageFaultKind::Translation) {
             return Err(UserFaultError::Unsupported);
         }
-        let page = PageEntry::PAGE_SIZE;
-        let base = addr & !(page - 1);
-        let is_stack = self
+        if self
             .user_stack
-            .is_some_and(|layout| layout.bottom() <= addr && addr < layout.top());
-        if is_stack {
-            if self.mapper.translate(base).is_some() {
-                return Ok(FaultAction::Resolved);
-            }
-            self.stack_pages
-                .try_reserve(1)
-                .map_err(|_| UserFaultError::OutOfMemory)?;
-            unsafe {
-                self.mapper.map_owned_range(
-                    VirtualAddress::new(base),
-                    page,
-                    attributes(vma.flags()),
-                    FrameInit::Zeroed,
-                    flush_tlb_all_inner_shareable,
-                )
-            }
-            .map_err(|_| UserFaultError::OutOfMemory)?;
-            self.stack_pages.push(base);
-            return Ok(FaultAction::Resolved);
+            .is_some_and(|layout| layout.bottom() <= addr && addr < layout.top())
+        {
+            return Ok((base, FaultMapping::Stack(vma.flags())));
         }
         if vma.backend == MemoryBackend::Reserved {
             return Err(UserFaultError::Unsupported);
         }
-        if self.mapper.translate(base).is_some() {
-            return Ok(FaultAction::Resolved);
-        }
-        if let Some(page) = super::file_mapping::FilePage::at(&vma, base) {
-            return Ok(FaultAction::ReadFile(page));
-        }
-        self.private_pages
+        Ok((base, FaultMapping::Private(vma)))
+    }
+}
+
+impl<F: FrameAllocator> PageState<F> {
+    fn resolve_page_fault(
+        &mut self,
+        base: usize,
+        mapping: FaultMapping<'_>,
+    ) -> Result<FaultAction, UserFaultError> {
+        let (flags, resident) = match mapping {
+            FaultMapping::CopyOnWrite(flags) => {
+                if !self
+                    .make_page_private(base, flags)
+                    .map_err(|_| UserFaultError::OutOfMemory)?
+                {
+                    return Err(UserFaultError::AccessDenied);
+                }
+                return Ok(FaultAction::Resolved);
+            }
+            _ if self.mapper.translate(base).is_some() => return Ok(FaultAction::Resolved),
+            FaultMapping::Stack(flags) => (flags, &mut self.stack_pages),
+            FaultMapping::Private(vma) => {
+                if let Some(page) = super::file_mapping::FilePage::at(vma, base) {
+                    return Ok(FaultAction::ReadFile(page));
+                }
+                (vma.flags(), &mut self.private_pages)
+            }
+        };
+        resident
             .try_reserve(1)
             .map_err(|_| UserFaultError::OutOfMemory)?;
         // The VMA owns the whole page. Initialization precedes publication of
@@ -478,28 +447,30 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         unsafe {
             self.mapper.map_owned_range(
                 VirtualAddress::new(base),
-                page,
-                attributes(vma.flags()),
+                PageEntry::PAGE_SIZE,
+                attributes(flags),
                 FrameInit::Zeroed,
                 flush_tlb_all_inner_shareable,
             )
         }
         .map_err(|_| UserFaultError::OutOfMemory)?;
-        self.private_pages.push(base);
+        resident.push(base);
         Ok(FaultAction::Resolved)
     }
 
-    pub(super) fn copy_private_pages(
+    /// Fork only the resident pages of a lazy stack or private mapping.
+    pub(super) fn copy_resident_pages(
         &mut self,
         parent: &mut Self,
-        vma: Vma,
+        vma: &Vma,
     ) -> Result<(), error::Error> {
-        for &addr in parent
-            .private_pages
-            .iter()
-            .filter(|&&addr| vma.contains(addr))
-        {
-            self.private_pages
+        let (source, destination) = if vma.backend == MemoryBackend::Reserved {
+            (&parent.stack_pages, &mut self.stack_pages)
+        } else {
+            (&parent.private_pages, &mut self.private_pages)
+        };
+        for &addr in source.iter().filter(|&&addr| vma.contains(addr)) {
+            destination
                 .try_reserve(1)
                 .map_err(|_| error::code::ENOMEM)?;
             let writable = vma.flags().contains(MemFlags::WRITE);
@@ -539,7 +510,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 )
             }
             .map_err(|_| error::code::ENOMEM)?;
-            self.private_pages.push(addr);
+            destination.push(addr);
         }
         Ok(())
     }
@@ -592,7 +563,7 @@ mod tests {
         parent.resolve_page_fault(&last).unwrap();
         parent.write_image(end - 1, &[0xa5]).unwrap();
         parent.resolve_page_fault(&last).unwrap();
-        assert_eq!(parent.state.irqsave_lock().private_pages.len(), 1);
+        assert_eq!(parent.pages.irqsave_read().private_pages.len(), 1);
 
         // The ordinary reservation carries no backing and is not part of this fork.
         parent.remove(2 * p).unwrap();
@@ -604,7 +575,7 @@ mod tests {
         child.write_image(end - 1, &[1]).unwrap();
         parent.read_image(end - 1, &mut byte).unwrap();
         assert_eq!(byte, [0xa5]);
-        assert_eq!(child.state.irqsave_lock().private_pages.len(), 1);
+        assert_eq!(child.pages.irqsave_read().private_pages.len(), 1);
         child
             .resolve_page_fault(&translation(start, FaultAccess::Read))
             .unwrap();
@@ -636,7 +607,7 @@ mod tests {
         }
         start.wait();
         done.wait();
-        let state = space.state.irqsave_lock();
+        let state = space.pages.irqsave_read();
         assert_eq!(state.private_pages.as_slice(), &[base]);
         assert!(state.mapper.translate(base).is_some());
     }
@@ -646,14 +617,18 @@ mod tests {
         use crate::mm::paging::first_fit::{tests::Fixture, FrameState};
         let fixture = Fixture::new([FrameState::Free; 2]);
         let allocator = fixture.frame_allocator();
-        let mut state = AddressSpaceState::new(allocator).unwrap();
+        let mut regions = RegionState::default();
+        let mut state = PageState::new(allocator).unwrap();
         let p = PageEntry::PAGE_SIZE;
         let mut vma = Vma::new(p, 2 * p, MemFlags::USER | MemFlags::READ).unwrap();
         vma.backend = MemoryBackend::Anonymous;
-        state.vmas.insert(p, vma);
+        regions.vmas.insert(p, vma);
         let free = allocator.frame_stats().unwrap().free;
+        let (base, mapping) = regions
+            .lookup_fault(&translation(p, FaultAccess::Read))
+            .unwrap();
         assert_eq!(
-            state.resolve_page_fault(&translation(p, FaultAccess::Read)),
+            state.resolve_page_fault(base, mapping),
             Err(UserFaultError::OutOfMemory)
         );
         assert!(state.private_pages.is_empty());

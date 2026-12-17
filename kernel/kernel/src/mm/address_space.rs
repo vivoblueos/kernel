@@ -57,36 +57,58 @@ pub const MMAP_MIN_DEFAULT: usize = PageEntry::PAGE_SIZE;
 #[cfg(not(paging))]
 pub const MMAP_MIN_DEFAULT: usize = 4096;
 
+#[derive(Default)]
+struct RegionState {
+    vmas: BTreeMap<usize, Vma>,
+    #[cfg(paging)]
+    user_stack: Option<UserStackLayout>,
+    #[cfg(paging)]
+    heap_start: usize,
+    #[cfg(paging)]
+    heap_break: usize,
+}
+
+impl RegionState {
+    #[cfg(not(paging))]
+    fn manages_vma(&self, _start: usize) -> bool {
+        false
+    }
+
+    fn find_containing(&self, addr: usize) -> Option<&Vma> {
+        self.vmas
+            .range(..=addr)
+            .next_back()
+            .map(|(_, vma)| vma)
+            .filter(|vma| vma.contains(addr))
+    }
+}
+
+/// Keep resident page ownership and COW bookkeeping synchronized with the PTEs.
 #[cfg(paging)]
 #[must_use = "dropping the state releases its inactive mappings and tables"]
-struct AddressSpaceState<F: FrameAllocator> {
-    vmas: BTreeMap<usize, Vma>,
+struct PageState<F: FrameAllocator> {
     mapper: PageMapper<F>,
-    user_stack: Option<UserStackLayout>,
     stack_pages: Vec<usize>,
     private_pages: Vec<usize>,
     cow_pages: Vec<usize>,
     fork_shared_pages: Vec<usize>,
-    heap_start: usize,
-    heap_break: usize,
-}
-
-#[cfg(not(paging))]
-struct AddressSpaceState {
-    vmas: BTreeMap<usize, Vma>,
-}
-
-#[cfg(not(paging))]
-impl AddressSpaceState {
-    fn manages_vma(&self, _start: usize) -> bool {
-        false
-    }
 }
 
 #[cfg(paging)]
-type State = AddressSpaceState<&'static FirstFitFrameAllocator>;
-#[cfg(not(paging))]
-type State = AddressSpaceState;
+impl<F: FrameAllocator> PageState<F> {
+    fn new(allocator: F) -> Result<Self, error::Error> {
+        // SAFETY: the allocator supplies disjoint, direct-map-writable frames.
+        // PageEntry is configured for this kernel. Tables start inactive.
+        let mapper = unsafe { PageMapper::create(allocator) }.map_err(|_| error::code::ENOMEM)?;
+        Ok(Self {
+            mapper,
+            stack_pages: Vec::new(),
+            private_pages: Vec::new(),
+            cow_pages: Vec::new(),
+            fork_shared_pages: Vec::new(),
+        })
+    }
+}
 
 /// A process's independent virtual address space.
 ///
@@ -94,7 +116,11 @@ type State = AddressSpaceState;
 /// pages. The scheduler switches away from its root before the last owner drops.
 #[must_use = "dropping an address space releases its inactive mappings and tables"]
 pub struct AddressSpace {
-    state: SpinLock<State>,
+    // Acquire regions before pages. Keep the region guard through any PTE
+    // update that depends on a VMA so unmap cannot reuse the range meanwhile.
+    regions: SpinLock<RegionState>,
+    #[cfg(paging)]
+    pages: SpinLock<PageState<&'static FirstFitFrameAllocator>>,
     mmap_min: usize,
 }
 
@@ -112,9 +138,7 @@ impl AddressSpace {
         #[cfg(not(paging))]
         {
             Ok(Self {
-                state: SpinLock::new(AddressSpaceState {
-                    vmas: BTreeMap::new(),
-                }),
+                regions: SpinLock::new(RegionState::default()),
                 mmap_min: MMAP_MIN_DEFAULT,
             })
         }
@@ -125,7 +149,8 @@ impl AddressSpace {
         allocator: &'static FirstFitFrameAllocator,
     ) -> Result<Self, error::Error> {
         Ok(Self {
-            state: SpinLock::new(AddressSpaceState::new(allocator)?),
+            regions: SpinLock::new(RegionState::default()),
+            pages: SpinLock::new(PageState::new(allocator)?),
             mmap_min: MMAP_MIN_DEFAULT,
         })
     }
@@ -142,7 +167,7 @@ impl AddressSpace {
         let span = regions.last().ok_or(error::code::EINVAL)?.range.end;
         let end = base.checked_add(span).ok_or(error::code::EINVAL)?;
         self.validate_range(base, end)?;
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.regions.irqsave_write();
         if Self::overlaps(&state.vmas, base, end) {
             return Err(error::code::EEXIST);
         }
@@ -174,13 +199,21 @@ impl AddressSpace {
         &self,
         backing: &alloc::sync::Arc<super::image_allocator::ImageBacking>,
     ) {
-        self.state.irqsave_lock().release_image_backing(backing)
+        let mut regions = self.regions.irqsave_write();
+        let mut pages = self.pages.irqsave_write();
+        regions.vmas.retain(|_, vma| {
+            if matches!(&vma.backend, vma::MemoryBackend::Image(image) if image == backing) {
+                pages.release_private_pages(vma.start(), vma.end());
+                return false;
+            }
+            true
+        });
     }
 
     /// Physical root of this space's inactive user page table.
     #[cfg(paging)]
     pub fn root_address(&self) -> PhysicalAddress {
-        self.state.irqsave_lock().mapper.root_address()
+        self.pages.irqsave_read().mapper.root_address()
     }
 
     /// Reserve a fixed-size initial user stack at the user address limit.
@@ -197,13 +230,13 @@ impl AddressSpace {
     #[cfg(paging)]
     pub fn init_user_stack(&self, size: usize) -> Result<UserStackLayout, error::Error> {
         let top = self.user_end();
-        self.state.irqsave_lock().init_user_stack(top, size)
+        self.regions.irqsave_write().init_user_stack(top, size)
     }
 
     /// Snapshot of the initial user stack; the address space retains ownership.
     #[cfg(paging)]
     pub fn user_stack(&self) -> Option<UserStackLayout> {
-        self.state.irqsave_lock().user_stack
+        self.regions.irqsave_read().user_stack
     }
 
     /// Copy kernel bytes into this space's initial user stack, without activating it.
@@ -218,9 +251,10 @@ impl AddressSpace {
     /// overflowing range, and `EIO` for inconsistent stack metadata.
     #[cfg(paging)]
     pub fn write_user_stack(&self, destination: usize, bytes: &[u8]) -> Result<(), error::Error> {
-        self.state
-            .irqsave_lock()
-            .write_user_stack(destination, bytes)
+        let regions = self.regions.irqsave_read();
+        self.pages
+            .irqsave_write()
+            .write_user_stack(&regions, destination, bytes)
     }
 
     /// Find the lowest `align`-aligned, `len`-sized free hole in
@@ -228,8 +262,8 @@ impl AddressSpace {
     /// The range is not reserved by this call; the caller must reserve it.
     #[cfg(paging)]
     pub fn find_free_range(&self, len: usize, align: usize) -> Option<usize> {
-        self.state
-            .irqsave_lock()
+        self.regions
+            .irqsave_read()
             .find_free_range(self.mmap_min, self.user_end(), len, align)
     }
 
@@ -239,14 +273,20 @@ impl AddressSpace {
     /// runtime `copy_from_user`.
     #[cfg(all(paging, test))]
     pub fn read_image(&self, source: usize, bytes: &mut [u8]) -> Result<(), error::Error> {
-        self.state.irqsave_lock().read_image(source, bytes)
+        let regions = self.regions.irqsave_read();
+        self.pages
+            .irqsave_read()
+            .read_image(&regions, source, bytes)
     }
 
     /// Write kernel bytes into a resident user page of an inactive address
     /// space. This is a test helper, not runtime `copy_to_user`.
     #[cfg(all(paging, test))]
     pub fn write_image(&self, destination: usize, bytes: &[u8]) -> Result<(), error::Error> {
-        self.state.irqsave_lock().write_image(destination, bytes)
+        let regions = self.regions.irqsave_read();
+        self.pages
+            .irqsave_write()
+            .write_image(&regions, destination, bytes)
     }
 
     /// Build a native-word ELF-style startup stack in the inactive address space.
@@ -259,7 +299,7 @@ impl AddressSpace {
     /// The returned SP is 16-byte aligned. No CPU registers are changed.
     ///
     /// The arguments are validated and the pages the image touches are backed
-    /// before any byte is written, under the state lock. A successful rebuild
+    /// before any byte is written, under both locks. A successful rebuild
     /// replaces the prior startup image; callers must not publish its addresses
     /// until preparation is complete.
     ///
@@ -271,7 +311,10 @@ impl AddressSpace {
         &self,
         args: &StartupArguments<'_, [u8]>,
     ) -> Result<UserStackStart, error::Error> {
-        self.state.irqsave_lock().build_startup_stack(args)
+        let regions = self.regions.irqsave_read();
+        self.pages
+            .irqsave_write()
+            .build_startup_stack(&regions, args)
     }
 
     /// Default lower bound for future mmap address selection.
@@ -306,7 +349,7 @@ impl AddressSpace {
     /// may start below [`Self::mmap_min`]; this only registers metadata.
     pub fn insert(&self, vma: Vma) -> Result<(), error::Error> {
         self.validate_range(vma.start(), vma.end())?;
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.regions.irqsave_write();
         let vmas = &mut state.vmas;
         let (start, end) = (vma.start(), vma.end());
         if Self::overlaps(vmas, start, end) {
@@ -334,7 +377,7 @@ impl AddressSpace {
     /// `start`, if any. A managed user-stack or guard VMA remains reserved and
     /// returns `None`.
     pub fn remove(&self, start: usize) -> Option<Vma> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.regions.irqsave_write();
         if state.manages_vma(start) {
             return None;
         }
@@ -353,7 +396,7 @@ impl AddressSpace {
     pub fn extend_up(&self, start: usize, new_end: usize) -> Result<(), error::Error> {
         use core::ops::Bound::{Excluded, Unbounded};
 
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.regions.irqsave_write();
         let current = state.vmas.get(&start).ok_or(error::code::ENOENT)?;
         if state.manages_vma(start) {
             return Err(error::code::EBUSY);
@@ -379,7 +422,7 @@ impl AddressSpace {
     /// - [`error::code::EINVAL`] — flag mismatch.
     /// - [`error::code::EBUSY`] — an operand is a managed user stack or guard.
     pub fn merge_with_next(&self, left_start: usize) -> Result<(), error::Error> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.regions.irqsave_write();
         let left = state.vmas.get(&left_start).ok_or(error::code::ENOENT)?;
         if state.manages_vma(left_start) {
             return Err(error::code::EBUSY);
@@ -414,7 +457,7 @@ impl AddressSpace {
     ///   (`<= start` or `>= old_end`).
     /// - [`error::code::EBUSY`] — the target is a managed user stack or guard.
     pub fn split_at(&self, start: usize, addr: usize) -> Result<(), error::Error> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.regions.irqsave_write();
         let current = state.vmas.get(&start).ok_or(error::code::ENOENT)?;
         if state.manages_vma(start) {
             return Err(error::code::EBUSY);
@@ -432,12 +475,7 @@ impl AddressSpace {
 
     /// Return a snapshot of the [`Vma`] covering `addr`, if any.
     pub fn find_containing(&self, addr: usize) -> Option<Vma> {
-        let state = self.state.irqsave_lock();
-        let vmas = &state.vmas;
-        vmas.range(..=addr)
-            .next_back()
-            .map(|(_, vma)| vma.clone())
-            .filter(|vma| vma.contains(addr))
+        self.regions.irqsave_read().find_containing(addr).cloned()
     }
 
     /// Invoke `f` for every VMA in ascending start-address order.
@@ -447,7 +485,7 @@ impl AddressSpace {
     /// the tree guard and is invalidated once the closure returns — `f` must
     /// not retain the reference.
     pub fn for_each<F: FnMut(&Vma)>(&self, mut f: F) {
-        let state = self.state.irqsave_lock();
+        let state = self.regions.irqsave_read();
         let vmas = &state.vmas;
         for vma in vmas.values() {
             f(vma);
@@ -455,11 +493,11 @@ impl AddressSpace {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.state.irqsave_lock().vmas.is_empty()
+        self.regions.irqsave_read().vmas.is_empty()
     }
 
     pub fn count(&self) -> usize {
-        self.state.irqsave_lock().vmas.len()
+        self.regions.irqsave_read().vmas.len()
     }
 
     /// `true` if a `[start, end)` range would overlap any existing VMA.
@@ -478,29 +516,25 @@ impl AddressSpace {
 
     #[cfg(paging)]
     pub fn duplicate_from(&self, parent: &AddressSpace) -> Result<(), error::Error> {
-        let mut parent_state = parent.state.irqsave_lock();
-        let parent_stack = parent_state.user_stack;
-        // Snapshot the metadata before mutating the parent for COW. Keeping an
-        // iterator into `parent_state.vmas` alive would conflict with updates
-        // to its mapper and COW page ledger below.
-        let mut vmas = Vec::new();
-        vmas.try_reserve(parent_state.vmas.len())
-            .map_err(|_| error::code::ENOMEM)?;
-        vmas.extend(
-            parent_state
-                .vmas
-                .iter()
-                .map(|(&start, vma)| (start, vma.clone())),
-        );
-        let mut stack_pages = Vec::new();
-        stack_pages
-            .try_reserve(parent_state.stack_pages.len())
-            .map_err(|_| error::code::ENOMEM)?;
-        stack_pages.extend(parent_state.stack_pages.iter().copied());
-        let heap_start = parent_state.heap_start;
-        let heap_break = parent_state.heap_break;
+        if core::ptr::eq(self, parent) {
+            return Err(error::code::EINVAL);
+        }
+        // Lock both region trees in address order before either page table.
+        // The child is inactive and its exclusive region guard serializes forks
+        // into it. Other children can share the parent's region read lock.
+        let (parent_regions, mut regions) =
+            if core::ptr::from_ref(parent) < core::ptr::from_ref(self) {
+                let source = parent.regions.irqsave_read();
+                (source, self.regions.irqsave_write())
+            } else {
+                let destination = self.regions.irqsave_write();
+                (parent.regions.irqsave_read(), destination)
+            };
+        let mut parent_pages = parent.pages.irqsave_write();
+        let mut pages = self.pages.irqsave_write();
+        let parent_stack = parent_regions.user_stack;
 
-        for (start, vma) in vmas {
+        for (&start, vma) in &parent_regions.vmas {
             let end = vma.end();
             let len = end - start;
             // fork copies whole pages; byte-granular tails should not exist in a
@@ -511,144 +545,87 @@ impl AddressSpace {
             if len == 0 {
                 continue;
             }
-            {
-                use crate::mm::address_space::vma::MemoryBackend;
-
-                let mut state = self.state.irqsave_lock();
-                if Self::overlaps(&state.vmas, start, end) {
-                    return Err(error::code::EEXIST);
-                }
-                state.vmas.insert(start, vma.clone());
-                if vma.backend != MemoryBackend::Reserved {
-                    state.copy_private_pages(&mut parent_state, vma)?;
-                    continue;
-                }
-                if parent_stack.is_some_and(|stack| start == stack.bottom() && end == stack.top()) {
-                    for &addr in &stack_pages {
-                        if addr < start || addr >= end {
-                            continue;
-                        }
-                        state
-                            .stack_pages
-                            .try_reserve(1)
-                            .map_err(|_| error::code::ENOMEM)?;
-                        state
-                            .cow_pages
-                            .try_reserve(1)
-                            .map_err(|_| error::code::ENOMEM)?;
-                        parent_state
-                            .cow_pages
-                            .try_reserve(1)
-                            .map_err(|_| error::code::ENOMEM)?;
-                        state.cow_pages.push(addr);
-                        parent_state.cow_pages.push(addr);
-                        // The parent is locked and the child's table is inactive.
-                        let flags = vma.flags() & !MemFlags::WRITE;
-                        unsafe {
-                            parent_state.mapper.reprotect_range(
-                                VirtualAddress::new(addr),
-                                PageEntry::PAGE_SIZE,
-                                MemAttribute {
-                                    flags,
-                                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                                },
-                                flush_tlb_all_inner_shareable,
-                            )
-                        }
-                        .map_err(|_| error::code::ENOMEM)?;
-                        unsafe {
-                            state.mapper.duplicate_shared_range(
-                                &parent_state.mapper,
-                                VirtualAddress::new(addr),
-                                PageEntry::PAGE_SIZE,
-                                MemAttribute {
-                                    flags,
-                                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                                },
-                                || {},
-                            )
-                        }
-                        .map_err(|_| error::code::ENOMEM)?;
-                        state.stack_pages.push(addr);
-                    }
-                    continue;
-                }
-                if vma.flags().is_empty() {
-                    continue;
-                }
-                let page_count = len / PageEntry::PAGE_SIZE;
-                state
-                    .fork_shared_pages
+            if Self::overlaps(&regions.vmas, start, end) {
+                return Err(error::code::EEXIST);
+            }
+            regions.vmas.insert(start, vma.clone());
+            let is_stack =
+                parent_stack.is_some_and(|stack| start == stack.bottom() && end == stack.top());
+            if is_stack || vma.backend != vma::MemoryBackend::Reserved {
+                pages.copy_resident_pages(&mut parent_pages, vma)?;
+                continue;
+            }
+            if vma.flags().is_empty() {
+                continue;
+            }
+            let page_count = len / PageEntry::PAGE_SIZE;
+            pages
+                .fork_shared_pages
+                .try_reserve(page_count)
+                .map_err(|_| error::code::ENOMEM)?;
+            let writable = vma.flags().contains(MemFlags::WRITE);
+            if writable {
+                pages
+                    .cow_pages
                     .try_reserve(page_count)
                     .map_err(|_| error::code::ENOMEM)?;
-                let writable = vma.flags().contains(MemFlags::WRITE);
-                if writable {
-                    state
-                        .cow_pages
-                        .try_reserve(page_count)
-                        .map_err(|_| error::code::ENOMEM)?;
-                    parent_state
-                        .cow_pages
-                        .try_reserve(page_count)
-                        .map_err(|_| error::code::ENOMEM)?;
-                    for addr in (start..end).step_by(PageEntry::PAGE_SIZE) {
-                        state.cow_pages.push(addr);
-                        parent_state.cow_pages.push(addr);
-                    }
-                }
-                let flags = if writable {
-                    vma.flags() & !MemFlags::WRITE
-                } else {
-                    vma.flags()
-                };
-                if writable {
-                    unsafe {
-                        parent_state.mapper.reprotect_range(
-                            VirtualAddress::new(start),
-                            len,
-                            MemAttribute {
-                                flags,
-                                memory_type: MemType::Normal(CachePolicy::WriteBack),
-                            },
-                            flush_tlb_all_inner_shareable,
-                        )
-                    }
+                parent_pages
+                    .cow_pages
+                    .try_reserve(page_count)
                     .map_err(|_| error::code::ENOMEM)?;
+                for addr in (start..end).step_by(PageEntry::PAGE_SIZE) {
+                    pages.cow_pages.push(addr);
+                    parent_pages.cow_pages.push(addr);
                 }
-                let attributes = MemAttribute {
-                    flags,
-                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                };
-                // SAFETY: this space is inactive and exclusively owned by the
-                // caller; the destination range was just reserved and is empty.
-                let mapped = unsafe {
-                    state.mapper.duplicate_shared_range(
-                        &parent_state.mapper,
+            }
+            let flags = if writable {
+                vma.flags() & !MemFlags::WRITE
+            } else {
+                vma.flags()
+            };
+            if writable {
+                unsafe {
+                    parent_pages.mapper.reprotect_range(
                         VirtualAddress::new(start),
                         len,
-                        attributes,
-                        || {},
+                        MemAttribute {
+                            flags,
+                            memory_type: MemType::Normal(CachePolicy::WriteBack),
+                        },
+                        flush_tlb_all_inner_shareable,
                     )
-                };
-                if mapped.is_err() {
-                    state.vmas.remove(&start);
-                    return Err(error::code::ENOMEM);
                 }
-                for addr in (start..end).step_by(PageEntry::PAGE_SIZE) {
-                    state.fork_shared_pages.push(addr);
-                }
+                .map_err(|_| error::code::ENOMEM)?;
+            }
+            let attributes = MemAttribute {
+                flags,
+                memory_type: MemType::Normal(CachePolicy::WriteBack),
+            };
+            // SAFETY: this space is inactive and exclusively owned by the
+            // caller; the destination range was just reserved and is empty.
+            let mapped = unsafe {
+                pages.mapper.duplicate_shared_range(
+                    &parent_pages.mapper,
+                    VirtualAddress::new(start),
+                    len,
+                    attributes,
+                    || {},
+                )
+            };
+            if mapped.is_err() {
+                regions.vmas.remove(&start);
+                return Err(error::code::ENOMEM);
+            }
+            for addr in (start..end).step_by(PageEntry::PAGE_SIZE) {
+                pages.fork_shared_pages.push(addr);
             }
         }
 
-        // Inherit the user-stack layout so the child resumes on a copied stack.
         if let Some(stack) = parent_stack {
-            self.state.irqsave_lock().user_stack = Some(stack);
+            regions.user_stack = Some(stack);
         }
-        {
-            let mut state = self.state.irqsave_lock();
-            state.heap_start = heap_start;
-            state.heap_break = heap_break;
-        }
+        regions.heap_start = parent_regions.heap_start;
+        regions.heap_break = parent_regions.heap_break;
         Ok(())
     }
 }

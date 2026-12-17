@@ -14,19 +14,15 @@
 
 //! Initial user-stack backing and layout for inactive address spaces.
 
-use super::{vma::MemoryBackend, AddressSpace, AddressSpaceState, PageEntry, Vma};
+use super::{vma::MemoryBackend, AddressSpace, PageEntry, PageState, RegionState, Vma};
 use crate::{
     error,
     mm::{
         kernel_phys_to_virt,
-        paging::{
-            mapper::{FrameInit, PageMapper},
-            FrameAllocator, PageFormat,
-        },
+        paging::{mapper::FrameInit, FrameAllocator, PageFormat},
         CachePolicy, MemAttribute, MemFlags, MemType, VirtualAddress, MAX_USERSPACE_VADDR,
     },
 };
-use alloc::collections::BTreeMap;
 
 /// A snapshot of an initial user stack's virtual layout.
 ///
@@ -74,22 +70,21 @@ impl UserStackLayout {
     }
 }
 
-impl<F: FrameAllocator> AddressSpaceState<F> {
-    /// Make every destination stack page writable by this space. Each page
-    /// must already be backed; one shared with a forked child is replaced by a
-    /// private copy. The caller holds the state lock across this step and the
-    /// copy, so mappings cannot disappear.
+impl<F: FrameAllocator> PageState<F> {
+    /// Validate the stack reservation, back missing pages and detach shared
+    /// pages. The caller holds both locks through the subsequent copy.
     pub(super) fn prepare_stack_write(
         &mut self,
+        regions: &RegionState,
         destination: usize,
         len: usize,
     ) -> Result<(), error::Error> {
-        let layout = self.user_stack.ok_or(error::code::ENOENT)?;
+        let layout = regions.user_stack.ok_or(error::code::ENOENT)?;
         let end = destination.checked_add(len).ok_or(error::code::EINVAL)?;
         if destination < layout.bottom() || end > layout.top() {
             return Err(error::code::EINVAL);
         }
-        let vma = self.vmas.get(&layout.bottom()).ok_or(error::code::EIO)?;
+        let vma = regions.vmas.get(&layout.bottom()).ok_or(error::code::EIO)?;
         if vma.end() != layout.top()
             || !vma
                 .flags()
@@ -97,6 +92,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         {
             return Err(error::code::EIO);
         }
+        self.ensure_stack_pages(layout, destination, end)?;
         self.prepare_write_pages(destination, end, vma.flags())
     }
 
@@ -117,14 +113,11 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
     pub(super) fn write_user_stack(
         &mut self,
+        regions: &RegionState,
         destination: usize,
         bytes: &[u8],
     ) -> Result<(), error::Error> {
-        let end = destination
-            .checked_add(bytes.len())
-            .ok_or(error::code::EINVAL)?;
-        self.ensure_stack_pages(destination, end)?;
-        self.prepare_stack_write(destination, bytes.len())?;
+        self.prepare_stack_write(regions, destination, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
             let va = destination + copied;
@@ -132,7 +125,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             let physical = self.mapper.translate(va).expect("validated stack page");
             let target = kernel_phys_to_virt(physical).into_raw() as *mut u8;
             // SAFETY: validation restricts the complete destination to live,
-            // exclusively owned stack backing. The state lock excludes other
+            // exclusively owned stack backing. The page-table lock excludes other
             // walkers/writers; no user thread can access this inactive space.
             // The source slice is kernel memory and both chunks are in bounds.
             unsafe { core::ptr::copy(bytes.as_ptr().add(copied), target, len) };
@@ -142,8 +135,9 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     }
 
     /// Ensure stack pages touched by a kernel-side startup write are backed.
-    pub(super) fn ensure_stack_pages(
+    fn ensure_stack_pages(
         &mut self,
+        layout: UserStackLayout,
         start: usize,
         end: usize,
     ) -> Result<(), error::Error> {
@@ -157,10 +151,6 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         self.stack_pages
             .try_reserve(count)
             .map_err(|_| error::code::ENOMEM)?;
-        let layout = self.user_stack.ok_or(error::code::ENOENT)?;
-        if start < layout.bottom() || end > layout.top() {
-            return Err(error::code::EINVAL);
-        }
         let flags = MemFlags::READ | MemFlags::WRITE | MemFlags::USER;
         let attributes = MemAttribute {
             flags,
@@ -191,7 +181,9 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         debug_assert!(first >= layout.bottom() && last < layout.top());
         Ok(())
     }
+}
 
+impl RegionState {
     pub(super) fn manages_vma(&self, start: usize) -> bool {
         self.vmas
             .get(&start)
@@ -199,23 +191,6 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             || self
                 .user_stack
                 .is_some_and(|layout| start == layout.guard_start() || start == layout.bottom())
-    }
-
-    pub(super) fn new(allocator: F) -> Result<Self, error::Error> {
-        // SAFETY: FrameAllocator guarantees disjoint, direct-map-writable
-        // frames. PageEntry is configured for this kernel. Tables stay inactive.
-        let mapper = unsafe { PageMapper::create(allocator) }.map_err(|_| error::code::ENOMEM)?;
-        Ok(Self {
-            vmas: BTreeMap::new(),
-            mapper,
-            user_stack: None,
-            stack_pages: alloc::vec::Vec::new(),
-            private_pages: alloc::vec::Vec::new(),
-            cow_pages: alloc::vec::Vec::new(),
-            fork_shared_pages: alloc::vec::Vec::new(),
-            heap_start: 0,
-            heap_break: 0,
-        })
     }
 
     pub(super) fn init_user_stack(
@@ -238,9 +213,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         self.user_stack = Some(layout);
         Ok(layout)
     }
-}
 
-impl<F: FrameAllocator> AddressSpaceState<F> {
     /// Find the lowest `align`-aligned, `len`-sized free hole in
     /// `[floor, ceil)`. `len` and `align` must be nonzero page multiples.
     /// Returns the hole start, or `None` if no such hole fits.
@@ -300,13 +273,21 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .map(|value| value & !(align - 1))
             .filter(|candidate| *candidate >= floor)
     }
+}
 
+#[cfg(test)]
+impl<F: FrameAllocator> PageState<F> {
     /// Read bytes from resident user pages into a kernel buffer. The range must
     /// lie in one user-readable VMA and every page must already be backed: this
     /// never faults a page in. The page table is the live permission authority,
     /// so a page without a valid leaf rejects the read.
-    pub(super) fn read_image(&self, source: usize, bytes: &mut [u8]) -> Result<(), error::Error> {
-        self.validate_image_read(source, bytes.len())?;
+    pub(super) fn read_image(
+        &self,
+        regions: &RegionState,
+        source: usize,
+        bytes: &mut [u8],
+    ) -> Result<(), error::Error> {
+        self.validate_image_read(regions, source, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
             let va = source + copied;
@@ -314,7 +295,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             let physical = self.mapper.translate(va).expect("validated image page");
             let src = kernel_phys_to_virt(physical).into_raw() as *const u8;
             // SAFETY: validation restricts the complete source to live, valid
-            // image backing. The state lock excludes other walkers; no user
+            // image backing. The page-table read lock excludes writers; no user
             // thread can access this inactive space. Both slices are in bounds.
             unsafe { core::ptr::copy(src, bytes.as_mut_ptr().add(copied), len) };
             copied += len;
@@ -328,10 +309,11 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     /// faults a page in.
     pub(super) fn write_image(
         &mut self,
+        regions: &RegionState,
         destination: usize,
         bytes: &[u8],
     ) -> Result<(), error::Error> {
-        self.prepare_image_write(destination, bytes.len())?;
+        self.prepare_image_write(regions, destination, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
             let va = destination + copied;
@@ -339,7 +321,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             let physical = self.mapper.translate(va).expect("validated image page");
             let target = kernel_phys_to_virt(physical).into_raw() as *mut u8;
             // SAFETY: validation restricts the complete destination to live,
-            // exclusively owned image backing. The state lock excludes other
+            // exclusively owned image backing. The page-table lock excludes other
             // walkers/writers; no user thread can access this inactive space.
             // The source slice is kernel memory and both chunks are in bounds.
             unsafe { core::ptr::copy(bytes.as_ptr().add(copied), target, len) };
@@ -349,19 +331,21 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     }
 
     /// Check the destination VMA and make every destination page private
-    /// before a kernel write. The caller holds the state lock across this step
+    /// before a kernel write. The caller holds the page-table lock across this step
     /// and the copy, so mappings cannot vanish.
-    fn prepare_image_write(&mut self, destination: usize, len: usize) -> Result<(), error::Error> {
+    fn prepare_image_write(
+        &mut self,
+        regions: &RegionState,
+        destination: usize,
+        len: usize,
+    ) -> Result<(), error::Error> {
         if len == 0 {
             return Ok(());
         }
         let end = destination.checked_add(len).ok_or(error::code::EINVAL)?;
-        let vma = self
-            .vmas
-            .range(..=destination)
-            .next_back()
-            .map(|(_, vma)| vma)
-            .filter(|vma| vma.contains(destination) && vma.end() >= end)
+        let vma = regions
+            .find_containing(destination)
+            .filter(|vma| vma.end() >= end)
             .ok_or(error::code::EIO)?;
         if !vma
             .flags()
@@ -373,19 +357,21 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     }
 
     /// Check that a user-readable VMA covers the range and every page has a
-    /// valid leaf. The caller holds the state lock across this check and the
+    /// valid leaf. The caller holds the page-table lock across this check and the
     /// copy, so mappings cannot vanish.
-    fn validate_image_read(&self, source: usize, len: usize) -> Result<(), error::Error> {
+    fn validate_image_read(
+        &self,
+        regions: &RegionState,
+        source: usize,
+        len: usize,
+    ) -> Result<(), error::Error> {
         if len == 0 {
             return Ok(());
         }
         let end = source.checked_add(len).ok_or(error::code::EINVAL)?;
-        let vma = self
-            .vmas
-            .range(..=source)
-            .next_back()
-            .map(|(_, vma)| vma)
-            .filter(|vma| vma.contains(source) && vma.end() >= end)
+        let vma = regions
+            .find_containing(source)
+            .filter(|vma| vma.end() >= end)
             .ok_or(error::code::EIO)?;
         if !vma.flags().contains(MemFlags::READ | MemFlags::USER) {
             return Err(error::code::EIO);
@@ -399,7 +385,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     }
 }
 
-impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
+impl<F: FrameAllocator> Drop for PageState<F> {
     fn drop(&mut self) {
         // SAFETY: the last owner has exclusive access to these mappings.
         // Before it can drop, every CPU has switched away from this root.
@@ -453,20 +439,21 @@ mod tests {
     fn user_stack_is_zeroed_guarded_and_owned() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let allocator = fixture.frame_allocator();
-        let mut state = AddressSpaceState::new(allocator).unwrap();
+        let mut regions = RegionState::default();
+        let mut state = PageState::new(allocator).unwrap();
         let before = allocator.frame_stats().unwrap();
-        assert!(state.user_stack.is_none());
-        let layout = state.init_user_stack(TOP, 2 * P).unwrap();
+        assert!(regions.user_stack.is_none());
+        let layout = regions.init_user_stack(TOP, 2 * P).unwrap();
         assert_eq!(
             (layout.guard_start(), layout.bottom(), layout.top()),
             (0x3d000, 0x3e000, 0x40000)
         );
         assert_eq!((layout.size(), layout.initial_sp()), (8192, 0x40000));
         assert_eq!(layout.initial_sp() % 16, 0);
-        assert_eq!(state.vmas.len(), 2);
-        assert_eq!(state.vmas[&0x3d000].flags(), MemFlags::empty());
+        assert_eq!(regions.vmas.len(), 2);
+        assert_eq!(regions.vmas[&0x3d000].flags(), MemFlags::empty());
         assert_eq!(
-            state.vmas[&0x3e000].flags(),
+            regions.vmas[&0x3e000].flags(),
             MemFlags::READ | MemFlags::WRITE | MemFlags::USER
         );
         assert!(state.mapper.translate(0x3d000).is_none());
@@ -475,7 +462,7 @@ mod tests {
         assert!(state.mapper.translate(0x3e000).is_none());
         assert!(state.mapper.translate(0x3f000).is_none());
         assert_eq!(allocator.frame_stats().unwrap(), before);
-        state.write_user_stack(0x3f000, &[0x5a]).unwrap();
+        state.write_user_stack(&regions, 0x3f000, &[0x5a]).unwrap();
         assert!(state.mapper.translate(0x3e000).is_none());
         let physical = state.mapper.translate(0x3f000).unwrap();
         let ptr = kernel_phys_to_virt(physical).into_raw() as *const u8;
@@ -497,12 +484,12 @@ mod tests {
     fn user_stack_rejects_invalid_layout_without_allocating() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let allocator = fixture.frame_allocator();
-        let mut state = AddressSpaceState::new(allocator).unwrap();
+        let mut regions = RegionState::default();
         let before = allocator.frame_stats().unwrap();
         for size in [0, 1, P + 1, TOP, TOP + P, usize::MAX] {
-            assert_eq!(state.init_user_stack(TOP, size), Err(error::code::EINVAL));
-            assert!(state.vmas.is_empty());
-            assert!(state.user_stack.is_none());
+            assert_eq!(regions.init_user_stack(TOP, size), Err(error::code::EINVAL));
+            assert!(regions.vmas.is_empty());
+            assert!(regions.user_stack.is_none());
             assert_eq!(allocator.frame_stats().unwrap(), before);
         }
     }
@@ -512,20 +499,21 @@ mod tests {
         for budget in 0..4 {
             let fixture = Fixture::new([FrameState::Free; 16]);
             let allocator = fixture.frame_allocator();
-            let mut state = AddressSpaceState::new(allocator).unwrap();
+            let mut regions = RegionState::default();
+            let state = PageState::new(allocator).unwrap();
             let original = Vma::new(0x1000, 0x2000, MemFlags::READ).unwrap();
-            state.vmas.insert(original.start(), original.clone());
+            regions.vmas.insert(original.start(), original.clone());
             let held = allocator.alloc_owned_frames(15 - budget).unwrap();
             let before = allocator.frame_stats().unwrap();
-            state.init_user_stack(TOP, 2 * P).unwrap();
+            regions.init_user_stack(TOP, 2 * P).unwrap();
             let after = allocator.frame_stats().unwrap();
             assert_eq!(
                 (after.free, after.allocated),
                 (before.free, before.allocated)
             );
-            assert_eq!(state.vmas.len(), 3);
-            assert_eq!(state.vmas[&0x1000], original);
-            assert!(state.user_stack.is_some());
+            assert_eq!(regions.vmas.len(), 3);
+            assert_eq!(regions.vmas[&0x1000], original);
+            assert!(regions.user_stack.is_some());
             assert!(state.mapper.translate(0x3e000).is_none());
             assert!(state.mapper.translate(0x3f000).is_none());
             drop(held);
@@ -539,7 +527,8 @@ mod tests {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let allocator = fixture.frame_allocator();
         let unrelated = allocator.alloc_zeroed_frame().unwrap();
-        let mut state = AddressSpaceState::new(allocator).unwrap();
+        let mut regions = RegionState::default();
+        let mut state = PageState::new(allocator).unwrap();
         state
             .mapper
             .map_range(
@@ -552,10 +541,10 @@ mod tests {
                 },
             )
             .unwrap();
-        state
+        regions
             .vmas
             .insert(0x2000, Vma::new(0x2000, 0x3000, MemFlags::READ).unwrap());
-        state.init_user_stack(TOP, 2 * P).unwrap();
+        regions.init_user_stack(TOP, 2 * P).unwrap();
         drop(state);
         assert_eq!(allocator.frame_stats().unwrap().free, 15);
         drop(unrelated);

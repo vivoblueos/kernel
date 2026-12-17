@@ -73,7 +73,7 @@ fn read_frame<'a>(
     Ok(frame)
 }
 
-/// Identifies the file bytes requested before dropping the address-space lock.
+/// Identifies the file bytes requested before dropping both address-space locks.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct FilePage {
     base: usize,
@@ -106,16 +106,14 @@ impl FilePage {
         allocator: &FirstFitFrameAllocator,
     ) -> Result<bool, UserFaultError> {
         let frame = read_frame(allocator, self);
-        let mut state = space.state.irqsave_lock();
-        let current = state
-            .vmas
-            .range(..=self.base)
-            .next_back()
-            .filter(|(_, vma)| vma.contains(self.base))
-            .and_then(|(_, vma)| Self::at(vma, self.base));
+        let regions = space.regions.irqsave_read();
+        let current = regions
+            .find_containing(self.base)
+            .and_then(|vma| Self::at(vma, self.base));
         if current.as_ref() != Some(self) {
             return Ok(false);
         }
+        let mut state = space.pages.irqsave_write();
         if state.mapper.translate(self.base).is_some() {
             return Ok(true);
         }
