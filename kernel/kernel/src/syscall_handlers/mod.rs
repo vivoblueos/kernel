@@ -649,11 +649,11 @@ define_syscall_handler!(application_finish_exit() -> c_long {
 fn fork_impl() -> core::ffi::c_long {
     use core::ffi::c_long;
 
-    #[cfg(not(all(paging, enable_vfs)))]
+    #[cfg(not(all(user_mode, enable_vfs)))]
     {
         -(libc::ENOSYS as c_long)
     }
-    #[cfg(all(paging, enable_vfs))]
+    #[cfg(all(user_mode, enable_vfs))]
     {
         use crate::{arch::Context as ArchContext, process::ProcessManager};
 
@@ -801,6 +801,21 @@ fn execve_impl(
         };
 
         let pc = loaded.entry().get() as usize;
+
+        use blueos_loader::ImageMapping;
+        let image_end = usize::try_from(loaded.executable_allocation().base().get())
+            .ok()
+            .and_then(|base| {
+                usize::try_from(loaded.executable_allocation().len())
+                    .ok()
+                    .and_then(|len| base.checked_add(len))
+            });
+        let Some(image_end) = image_end else {
+            return -(libc::ENOMEM as c_long);
+        };
+        if new_aspace.initialize_brk(image_end).is_err() {
+            return -(libc::ENOMEM as c_long);
+        }
 
         // --- 4. Build the ELF startup stack frame (argc/argv/envp/auxv) ----
         //

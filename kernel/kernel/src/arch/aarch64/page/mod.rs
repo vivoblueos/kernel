@@ -14,8 +14,13 @@
 
 mod a64_4k;
 
+use crate::mm::paging::PageFormat;
+
 #[cfg(aarch64_va_bits_39)]
 pub type PageEntry = a64_4k::PageEntry<3>;
 
 #[cfg(aarch64_va_bits_48)]
 pub type PageEntry = a64_4k::PageEntry<4>;
+
+/// Highest user virtual address (inclusive) in the configured TTBR0_EL1 range.
+pub const MAX_USERSPACE_VADDR: usize = (1usize << PageEntry::VIRT_ADDR_BITS) - 1;

@@ -67,7 +67,7 @@ impl KernelAddressSpace {
             .iter()
             .flatten()
             .find(|region| region.contains(addr))
-            .copied()
+            .cloned()
     }
 
     pub fn translate(&self, addr: usize) -> Option<PhysicalAddress> {
@@ -181,7 +181,7 @@ pub(crate) fn init_kernel_space(regions: &[MemoryRegion]) -> Result<(), &'static
         // and these tables are retained permanently by KERNEL_SPACE.
         let mapper = unsafe { PageMapper::create(allocator)? };
         let mut space = KernelAddressSpace {
-            regions: [None; REGION_COUNT],
+            regions: [const { None }; REGION_COUNT],
             mapper: SpinLock::new(mapper),
         };
         for region in regions {

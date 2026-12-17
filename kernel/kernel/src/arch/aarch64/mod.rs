@@ -21,6 +21,7 @@ pub mod irq;
 pub(crate) mod mmu;
 #[cfg(paging)]
 pub(crate) mod page;
+mod page_fault;
 pub(crate) mod psci;
 pub(crate) mod vector;
 pub(crate) mod virt;
