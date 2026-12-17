@@ -14,15 +14,14 @@
 
 //! Startup data for a demand-backed, inactive initial user stack.
 
-use super::{PageState, RegionState, UserStackStart};
+use super::{RegionState, UserPageTable, UserStackStart};
 use crate::{
     error,
     loader::startup::stack::{StackError, StartupPlan},
-    mm::paging::FrameAllocator,
 };
 use blueos_header::startup::StartupArguments;
 
-impl<F: FrameAllocator> PageState<F> {
+impl UserPageTable<'_> {
     pub(super) fn build_startup_stack(
         &mut self,
         regions: &RegionState,
@@ -51,7 +50,6 @@ mod tests {
             first_fit::{tests::Fixture, FrameState},
             PageFormat,
         },
-        VirtualAddress,
     };
     use alloc::{vec, vec::Vec};
     use blueos_header::startup::{
@@ -71,15 +69,11 @@ mod tests {
         random: None,
     };
 
-    fn read_bytes<F: FrameAllocator>(
-        state: &PageState<F>,
-        mut address: usize,
-        mut len: usize,
-    ) -> Vec<u8> {
+    fn read_bytes(state: &UserPageTable<'_>, mut address: usize, mut len: usize) -> Vec<u8> {
         let mut result = Vec::with_capacity(len);
         while len != 0 {
             let chunk = (P - address % P).min(len);
-            let physical = state.mapper.translate(address).unwrap();
+            let physical = state.translate(address).unwrap();
             let pointer = kernel_phys_to_virt(physical).into_raw() as *const u8;
             // SAFETY: tests hold the inactive state with exclusive ownership
             // of live backing; the chunk stays inside this translated page.
@@ -90,7 +84,7 @@ mod tests {
         result
     }
 
-    fn read_word<F: FrameAllocator>(state: &PageState<F>, address: usize) -> usize {
+    fn read_word(state: &UserPageTable<'_>, address: usize) -> usize {
         usize::from_ne_bytes(read_bytes(state, address, WORD).try_into().unwrap())
     }
 
@@ -103,21 +97,17 @@ mod tests {
         let fixture = Fixture::new(frames);
         let allocator = fixture.frame_allocator();
         let mut regions = RegionState::default();
-        let mut state = PageState::new(allocator).unwrap();
+        let mut state = UserPageTable::new(allocator).unwrap();
         let layout = regions.init_user_stack(TOP, 2 * P).unwrap();
-        assert!(state.mapper.translate(layout.bottom()).is_none());
-        assert!(state.mapper.translate(layout.bottom() + P).is_none());
+        assert!(state.translate(layout.bottom()).is_none());
+        assert!(state.translate(layout.bottom() + P).is_none());
         let before = allocator.frame_stats().unwrap();
         let destination = layout.bottom() + P - 3;
         state
             .write_user_stack(&regions, destination, b"cross-page")
             .unwrap();
-        let first = state.mapper.translate(layout.bottom()).unwrap().into_raw();
-        let second = state
-            .mapper
-            .translate(layout.bottom() + P)
-            .unwrap()
-            .into_raw();
+        let first = state.translate(layout.bottom()).unwrap().into_raw();
+        let second = state.translate(layout.bottom() + P).unwrap().into_raw();
         assert_ne!(first + P, second);
         assert_eq!(read_bytes(&state, destination - 1, 12), b"\0cross-page\0");
         state
@@ -143,7 +133,7 @@ mod tests {
             );
         }
         assert_eq!(read_bytes(&state, layout.bottom(), layout.size()), original);
-        assert!(state.mapper.translate(layout.guard_start()).is_none());
+        assert!(state.translate(layout.guard_start()).is_none());
         assert!(after_writes.allocated > before.allocated);
         assert_eq!(allocator.frame_stats().unwrap(), after_writes);
         drop(state);
@@ -155,7 +145,7 @@ mod tests {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let allocator = fixture.frame_allocator();
         let regions = RegionState::default();
-        let mut state = PageState::new(allocator).unwrap();
+        let mut state = UserPageTable::new(allocator).unwrap();
         let before = allocator.frame_stats().unwrap();
         assert_eq!(
             state.write_user_stack(&regions, TOP, b""),
@@ -173,18 +163,12 @@ mod tests {
     fn user_stack_kernel_writes_back_only_the_pages_they_touch() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let mut regions = RegionState::default();
-        let mut state = PageState::new(fixture.frame_allocator()).unwrap();
+        let mut state = UserPageTable::new(fixture.frame_allocator()).unwrap();
         let layout = regions.init_user_stack(TOP, 2 * P).unwrap();
         state
             .write_user_stack(&regions, TOP - P - 2, b"AB")
             .unwrap();
-        // SAFETY: the fixture exclusively owns this never-active space. Remove
-        // a resident page to check that a later kernel write can back it again.
-        unsafe {
-            state
-                .mapper
-                .release_owned_range(VirtualAddress::new(TOP - P), P, || {})
-        };
+        state.unmap_range(TOP - P..TOP);
         state
             .write_user_stack(&regions, TOP - P - 2, b"xxxx")
             .unwrap();
@@ -199,7 +183,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(state.mapper.translate(layout.bottom()).is_some());
+        assert!(state.translate(layout.bottom()).is_some());
         drop(state);
         assert_eq!(fixture.frame_allocator().frame_stats().unwrap().free, 16);
     }
@@ -209,7 +193,7 @@ mod tests {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let allocator = fixture.frame_allocator();
         let mut regions = RegionState::default();
-        let mut state = PageState::new(allocator).unwrap();
+        let mut state = UserPageTable::new(allocator).unwrap();
         let layout = regions.init_user_stack(TOP, 3 * P).unwrap();
         let long = vec![b'x'; P + 31];
         let before = allocator.frame_stats().unwrap();
@@ -253,25 +237,25 @@ mod tests {
         assert!(read_bytes(&state, frame_end, lowest_string - frame_end)
             .iter()
             .all(|b| *b == 0));
-        assert!(state.mapper.translate(layout.guard_start()).is_none());
+        assert!(state.translate(layout.guard_start()).is_none());
         let after = allocator.frame_stats().unwrap();
         assert!(after.allocated > before.allocated);
         assert_eq!(
             state
-                .mapper
+                .test_mapper()
                 .next_managed_range(layout.bottom()..layout.top()),
-            Some(layout.bottom() + P..layout.top())
+            Some(TOP - 2 * P..TOP)
         );
-        assert!(state.mapper.translate(layout.bottom()).is_none());
-        assert!(state.mapper.translate(layout.bottom() + P).is_some());
-        assert!(state.mapper.translate(layout.bottom() + 2 * P).is_some());
+        assert!(state.translate(layout.bottom()).is_none());
+        assert!(state.translate(layout.bottom() + P).is_some());
+        assert!(state.translate(layout.bottom() + 2 * P).is_some());
     }
 
     #[test]
     fn user_stack_startup_copies_execfn_and_random_bytes() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let mut regions = RegionState::default();
-        let mut state = PageState::new(fixture.frame_allocator()).unwrap();
+        let mut state = UserPageTable::new(fixture.frame_allocator()).unwrap();
         regions.init_user_stack(TOP, P).unwrap();
         let random = core::array::from_fn(|index| index as u8);
         let args = StartupArguments::<[u8]> {
@@ -310,7 +294,7 @@ mod tests {
     fn user_stack_startup_empty_tables_and_rebuild_clear_padding() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let mut regions = RegionState::default();
-        let mut state = PageState::new(fixture.frame_allocator()).unwrap();
+        let mut state = UserPageTable::new(fixture.frame_allocator()).unwrap();
         regions.init_user_stack(TOP, P).unwrap();
         state
             .write_user_stack(&regions, TOP - 64, &[0xa5; 64])
@@ -339,7 +323,7 @@ mod tests {
     fn user_stack_startup_invalid_inputs_preserve_previous_image() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let mut regions = RegionState::default();
-        let mut state = PageState::new(fixture.frame_allocator()).unwrap();
+        let mut state = UserPageTable::new(fixture.frame_allocator()).unwrap();
         let layout = regions.init_user_stack(TOP, P).unwrap();
         state
             .build_startup_stack(
@@ -391,7 +375,7 @@ mod tests {
     fn user_stack_startup_exact_capacity_and_overflow_preserve_guard() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let mut regions = RegionState::default();
-        let mut state = PageState::new(fixture.frame_allocator()).unwrap();
+        let mut state = UserPageTable::new(fixture.frame_allocator()).unwrap();
         let layout = regions.init_user_stack(TOP, P).unwrap();
         // One argv entry uses six words, plus the string's terminating NUL.
         let mut argument = vec![b'x'; P - 6 * WORD - 1];
@@ -429,7 +413,7 @@ mod tests {
             Err(error::code::ENOSPC)
         );
         assert_eq!(read_bytes(&state, layout.bottom(), P), original);
-        assert!(state.mapper.translate(layout.guard_start()).is_none());
+        assert!(state.translate(layout.guard_start()).is_none());
     }
 
     #[test]

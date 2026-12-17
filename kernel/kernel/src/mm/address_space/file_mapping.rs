@@ -19,17 +19,14 @@ use super::{
     vma::{MemoryBackend, Vma},
     AddressSpace, PageEntry,
 };
-use crate::{
-    arch::mmu::flush_tlb_all_inner_shareable,
-    mm::{
-        kernel_phys_to_virt,
-        page_fault::UserFaultError,
-        paging::{
-            first_fit::{FirstFitFrameAllocator, OwnedFrame},
-            PageFormat,
-        },
-        MemFlags, VirtualAddress,
+use crate::mm::{
+    kernel_phys_to_virt,
+    page_fault::UserFaultError,
+    paging::{
+        first_fit::{FirstFitFrameAllocator, OwnedFrame},
+        PageFormat,
     },
+    MemFlags,
 };
 use blueos_loader::{
     memory::{TargetAddress, TargetRange},
@@ -114,27 +111,12 @@ impl FilePage {
             return Ok(false);
         }
         let mut state = space.pages.irqsave_write();
-        if state.mapper.translate(self.base).is_some() {
+        if state.translate(self.base).is_some() {
             return Ok(true);
         }
-        let frame = frame?;
-        let va = VirtualAddress::new(self.base);
-        if state
-            .mapper
-            .map_owned_frame(va, frame, attributes(self.flags))
-            .is_err()
-        {
-            // No leaf was installed. Reclaim intermediate tables created by the walk.
-            unsafe {
-                state.mapper.release_owned_range(
-                    va,
-                    PageEntry::PAGE_SIZE,
-                    flush_tlb_all_inner_shareable,
-                )
-            };
-            return Err(UserFaultError::OutOfMemory);
-        }
-        flush_tlb_all_inner_shareable();
+        state
+            .map_owned(self.base, frame?, attributes(self.flags))
+            .map_err(|_| UserFaultError::OutOfMemory)?;
         Ok(true)
     }
 }

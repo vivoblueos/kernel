@@ -91,6 +91,17 @@ impl<const LEVELS: u8> PageFormat for PageEntry<LEVELS> {
     const PHYS_ADDR_BITS: u8 = 32;
     // Stage 1 page descriptor bits [58:55] are available to software.
     const MANAGED: usize = 1 << 55;
+    const COW: usize = 1 << 56;
+
+    fn user_writable(entry: usize) -> bool {
+        entry & (0b11 << 6) == LEAF_PAGE::AP::EL0_RW.value
+    }
+
+    fn write_protect(entry: usize) -> usize {
+        // Set AP[2], retaining AP[1] (EL0 access), the PFN and all tags.
+        entry | (1 << 7)
+    }
+
     fn table_descriptor(base: usize) -> usize {
         (base & OUTPUT_ADDR_MASK) | 0b11
     }
