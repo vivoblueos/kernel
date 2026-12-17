@@ -649,11 +649,11 @@ define_syscall_handler!(application_finish_exit() -> c_long {
 fn fork_impl() -> core::ffi::c_long {
     use core::ffi::c_long;
 
-    #[cfg(not(all(paging, enable_vfs)))]
+    #[cfg(not(all(user_mode, enable_vfs)))]
     {
         -(libc::ENOSYS as c_long)
     }
-    #[cfg(all(paging, enable_vfs))]
+    #[cfg(all(user_mode, enable_vfs))]
     {
         use crate::{arch::Context as ArchContext, process::ProcessManager};
 
