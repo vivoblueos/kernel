@@ -15,8 +15,8 @@
 //! Builds page tables using architecture-provided descriptors and frame allocation.
 //!
 //! Inactive tables are reclaimed on drop, including partially built trees.
-//! Call `retain_tables` before installing a root in hardware. Modifying active
-//! tables requires a separate TLB protocol.
+//! Keep a root live until all CPUs have switched away and invalidated it.
+//! Use `retain_tables` for permanent roots. Active changes require TLB sync.
 
 mod user;
 pub(crate) use user::UserPageTable;
@@ -83,6 +83,16 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
 
     pub fn root_address(&self) -> PhysicalAddress {
         PhysicalAddress::new(self.root_addr)
+    }
+
+    fn root_is_empty(&self) -> bool {
+        let root =
+            kernel_phys_to_virt(PhysicalAddress::new(self.root_addr)).into_raw() as *const usize;
+        // SAFETY: the mapper owns this initialized root and the inactive
+        // destination is exclusively locked throughout the fork attempt.
+        unsafe { core::slice::from_raw_parts(root, P::PAGE_SIZE / size_of::<usize>()) }
+            .iter()
+            .all(|entry| *entry == 0)
     }
 
     fn allocate_table(&mut self) -> Result<usize, &'static str> {

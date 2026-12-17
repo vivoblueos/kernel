@@ -527,6 +527,35 @@ mod tests {
     }
 
     #[test]
+    fn fork_rejects_nonempty_destination_before_modifying_either_space() {
+        let p = PageEntry::PAGE_SIZE;
+        let flags = MemFlags::READ | MemFlags::WRITE | MemFlags::USER;
+        let parent = AddressSpace::new().unwrap();
+        let child = AddressSpace::new().unwrap();
+        parent.reserve_anonymous(p, 2 * p, flags).unwrap();
+        child.reserve_anonymous(3 * p, 4 * p, flags).unwrap();
+        parent
+            .resolve_page_fault(&translation(p, FaultAccess::Write))
+            .unwrap();
+        let original = parent
+            .pages
+            .irqsave_write()
+            .test_mapper()
+            .leaf_descriptor(p);
+        assert_eq!(child.duplicate_from(&parent), Err(error::code::EEXIST));
+        assert_eq!(
+            parent
+                .pages
+                .irqsave_write()
+                .test_mapper()
+                .leaf_descriptor(p),
+            original
+        );
+        assert!(child.find_containing(p).is_none());
+        assert!(child.find_containing(3 * p).is_some());
+    }
+
+    #[test]
     fn shrinking_brk_does_not_clear_a_forked_childs_heap() {
         let p = PageEntry::PAGE_SIZE;
         let parent = AddressSpace::new().unwrap();
