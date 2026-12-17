@@ -55,19 +55,19 @@ struct AllocatorState {
     peak_allocated: usize,
 }
 
-/// The system's shared allocator is accessed through [`Self::instance`].
-///
-/// The caller supplies a static state array at initialization. Pages containing
-/// the kernel, metadata, or other live objects must not be marked free.
-/// Independently constructed allocators must own disjoint backing memory.
+/// The system frame allocator. Only [`Self::instance`] owns the global
+/// frame metadata. Tests can supply private metadata for isolated pools.
 pub struct FirstFitFrameAllocator {
     state: SpinLock<Option<AllocatorState>>,
 }
 
-static FIRST_FIT: FirstFitFrameAllocator = FirstFitFrameAllocator::new();
+static FIRST_FIT: FirstFitFrameAllocator = FirstFitFrameAllocator {
+    state: SpinLock::new(None),
+};
 
 impl FirstFitFrameAllocator {
-    pub const fn new() -> Self {
+    #[cfg(test)]
+    pub(crate) const fn new() -> Self {
         Self {
             state: SpinLock::new(None),
         }
@@ -77,12 +77,13 @@ impl FirstFitFrameAllocator {
         &FIRST_FIT
     }
 
-    /// Initialize this allocator for `[base, base + N * page_size)`.
+    /// Initialize the system allocator using the board's physical memory map.
     ///
     /// Returns `None` if already initialized, the page size is not a nonzero
     /// power of two, the base is misaligned, or the physical range overflows.
     ///
     /// # Safety
+    /// Only call this on [`Self::instance`], which exclusively owns `STATES`.
     /// Free pages must be valid RAM exclusively owned by this allocator and
     /// must not overlap any live objects, including the allocator itself.
     /// Every free page must be writable through the kernel direct map. The RAM
@@ -340,21 +341,40 @@ impl FirstFitFrameAllocator {
         })
     }
 
+    /// Allocate one frame. Initialize its contents before exposing it to users.
+    pub fn alloc_owned_frame(&self) -> Option<OwnedFrame<'_>> {
+        self.alloc_owned_frames(1).map(OwnedFrame)
+    }
+
     /// Allocate a cleared page suitable for exposing to a user address space.
     /// Clearing finishes before ownership is returned to the caller.
-    pub fn alloc_zeroed_frame(&self) -> Option<FrameAllocation<'_>> {
-        let frame = self.alloc_owned_frames(1)?;
+    pub fn alloc_zeroed_frame(&self) -> Option<OwnedFrame<'_>> {
+        let frame = self.alloc_owned_frame()?;
         let page_size = self.state.irqsave_lock().as_ref()?.page_size;
-        let ptr = kernel_phys_to_virt(frame.start).into_raw() as *mut u8;
+        let ptr = kernel_phys_to_virt(frame.address()).into_raw() as *mut u8;
         // SAFETY: init guarantees writable direct-map backing; frame owns it.
         unsafe { ptr.write_bytes(0, page_size) };
         Some(frame)
     }
 }
 
-impl Default for FirstFitFrameAllocator {
-    fn default() -> Self {
-        Self::new()
+/// A single physical page. Only the allocator can construct this guard.
+#[must_use = "dropping the frame returns it to the allocator"]
+pub struct OwnedFrame<'a>(FrameAllocation<'a>);
+
+impl OwnedFrame<'_> {
+    pub fn address(&self) -> PhysicalAddress {
+        self.0.address()
+    }
+
+    /// Transfer the reference to the caller, typically a managed leaf.
+    pub fn into_raw(self) -> PhysicalAddress {
+        self.0.into_raw()
+    }
+
+    #[cfg(test)]
+    pub(super) fn belongs_to(&self, allocator: &FirstFitFrameAllocator) -> bool {
+        core::ptr::eq(self.0.allocator, allocator)
     }
 }
 
