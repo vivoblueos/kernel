@@ -131,6 +131,15 @@ impl<'a> UserPageTable<'a> {
                 .then_some(frame)
                 .ok_or(error::code::EACCES);
         }
+        // A private frame can gain a reference only by forking an existing
+        // mapping. If ours is the last one, the page lock excludes that fork.
+        if self.allocator().is_exclusive(frame) {
+            let desc = PageEntry::get_translate(old, attr, false) | PageEntry::MANAGED;
+            // SAFETY: only the permissions and software metadata change.
+            unsafe { slot.write_volatile(desc) };
+            flush_tlb_all_inner_shareable();
+            return Ok(frame);
+        }
         let copy = self
             .allocator()
             .alloc_owned_frame()
@@ -169,18 +178,33 @@ impl<'a> UserPageTable<'a> {
         }
     }
 
-    /// Inherit managed pages, preserving both genuine read-only pages and
-    /// existing COW mappings. The caller holds both page locks and keeps the
-    /// child inactive until fork succeeds.
-    pub(crate) fn fork_range(
-        &mut self,
-        parent: &mut Self,
-        mut range: Range<usize>,
-    ) -> Result<(), error::Error> {
+    /// Fork into a fresh, inactive root under both page locks. Stage all
+    /// child references before revoking any of the parent's permissions.
+    pub(crate) fn fork_from(&mut self, parent: &mut Self) -> Result<(), error::Error> {
         #[cfg(test)]
         if !core::ptr::eq(self.allocator(), parent.allocator()) {
             return Err(error::code::EINVAL);
         }
+        let range = 0..MAX_USERSPACE_VADDR + 1;
+        if !self.mapper.root_is_empty() {
+            return Err(error::code::EEXIST);
+        }
+        match self.stage_fork(parent, range.clone()) {
+            Err(err) => {
+                // SAFETY: this root has never been installed. All descendants
+                // and references were acquired during this attempt.
+                unsafe { self.mapper.release_table(self.mapper.root_addr, 0, false) };
+                return Err(err);
+            }
+            Ok(false) => publish_frame_contents(),
+            Ok(true) => parent.commit_fork(range),
+        }
+        Ok(())
+    }
+
+    /// Return whether any parent permissions need to be downgraded.
+    fn stage_fork(&mut self, parent: &Self, mut range: Range<usize>) -> Result<bool, error::Error> {
+        let mut writable = false;
         while let Some(run) = parent.mapper.next_managed_range(range.clone()) {
             range.start = run.end;
             for va in run.step_by(PageEntry::PAGE_SIZE) {
@@ -192,9 +216,7 @@ impl<'a> UserPageTable<'a> {
                 let phys = PageMapper::<&FirstFitFrameAllocator>::recover_pfn(entry)
                     .expect("managed backing");
                 let dst = self.mapper.leaf_slot(va).map_err(|_| error::code::ENOMEM)?;
-                if unsafe { dst.read() } != 0 {
-                    return Err(error::code::EEXIST);
-                }
+                debug_assert_eq!(unsafe { dst.read() }, 0);
                 let child = Self::fork_descriptor(entry);
                 self.mapper
                     .allocator
@@ -203,13 +225,29 @@ impl<'a> UserPageTable<'a> {
                 // SAFETY: unpublished empty child. No fallible operation may
                 // intervene between acquiring a reference and installing it.
                 unsafe { dst.write(child) };
-                if entry != child {
-                    unsafe { src.write_volatile(child) };
-                    flush_tlb_all_inner_shareable();
+                writable |= entry != child;
+            }
+        }
+        Ok(writable)
+    }
+
+    /// Infallible under the same page lock used for staging. No child can
+    /// run until the final broadcast invalidation has completed.
+    fn commit_fork(&mut self, mut range: Range<usize>) {
+        while let Some(run) = self.mapper.next_managed_range(range.clone()) {
+            range.start = run.end;
+            for va in run.step_by(PageEntry::PAGE_SIZE) {
+                let slot = self.mapper.existing_slot(va).expect("managed parent leaf");
+                // SAFETY: this is the same stable leaf used to build the
+                // child descriptor. Only writable leaves need a store.
+                let entry = unsafe { slot.read() };
+                let protected = Self::fork_descriptor(entry);
+                if entry != protected {
+                    unsafe { slot.write_volatile(protected) };
                 }
             }
         }
-        Ok(())
+        flush_tlb_all_inner_shareable();
     }
 
     fn fork_descriptor(entry: usize) -> usize {
@@ -240,6 +278,67 @@ mod tests {
     }
 
     #[test]
+    fn failed_fork_releases_partial_child_and_keeps_parent_writable() {
+        let fixture = Fixture::new([FrameState::Free; 32]);
+        let allocator = fixture.frame_allocator();
+        let mut parent = UserPageTable::new(allocator).unwrap();
+        let mut child = UserPageTable::new(allocator).unwrap();
+        let rw = attributes(MemFlags::WRITE);
+        let second = 1usize << PageEntry::level_shift(PageEntry::LEVELS - 2);
+        parent.map_zeroed(P, rw).unwrap();
+        parent.map_zeroed(second, rw).unwrap();
+        let original = parent.mapper.leaf_descriptor(P).unwrap();
+        // Leave exactly enough table frames for one path. The first frame
+        // is retained before allocating the second leaf table fails.
+        let free = allocator.frame_stats().unwrap().free;
+        let held = allocator
+            .alloc_owned_frames(free - (PageEntry::LEVELS as usize - 1))
+            .unwrap();
+        let before = allocator.frame_stats().unwrap();
+        assert_eq!(child.fork_from(&mut parent), Err(error::code::ENOMEM));
+        assert_eq!(allocator.frame_stats().unwrap().free, before.free);
+        assert!(allocator.is_exclusive(parent.translate(P).unwrap()));
+        assert_eq!(parent.mapper.leaf_descriptor(P), Some(original));
+        assert!(child.translate(P).is_none());
+        assert!(child.translate(second).is_none());
+        drop(held);
+        child.fork_from(&mut parent).unwrap();
+        for va in [P, second] {
+            assert_eq!(child.translate(va), parent.translate(va));
+            assert_ne!(
+                parent.mapper.leaf_descriptor(va).unwrap() & PageEntry::COW,
+                0
+            );
+        }
+        drop(child);
+        drop(parent);
+        assert_eq!(allocator.frame_stats().unwrap().free, 32);
+    }
+
+    #[test]
+    fn last_cow_owner_can_write_without_a_spare_frame() {
+        let fixture = Fixture::new([FrameState::Free; 16]);
+        let allocator = fixture.frame_allocator();
+        let mut parent = UserPageTable::new(allocator).unwrap();
+        let mut child = UserPageTable::new(allocator).unwrap();
+        let rw = attributes(MemFlags::WRITE);
+        parent.map_zeroed(P, rw).unwrap();
+        let original = parent.translate(P).unwrap();
+        child.fork_from(&mut parent).unwrap();
+        drop(child);
+        // The discarded child may have left several disjoint free runs.
+        let held = core::array::from_fn::<_, 16, _>(|_| allocator.alloc_owned_frame());
+        assert_eq!(allocator.frame_stats().unwrap().free, 0);
+        assert_eq!(parent.ensure_writable(P, rw), Ok(original));
+        let entry = parent.mapper.leaf_descriptor(P).unwrap();
+        assert_eq!(entry & PageEntry::COW, 0);
+        assert!(PageEntry::user_writable(entry));
+        drop(held);
+        drop(parent);
+        assert_eq!(allocator.frame_stats().unwrap().free, 16);
+    }
+
+    #[test]
     fn readonly_and_cow_leaves_have_distinct_write_semantics() {
         let fixture = Fixture::new([FrameState::Free; 16]);
         let allocator = fixture.frame_allocator();
@@ -248,7 +347,7 @@ mod tests {
         let rw = attributes(MemFlags::WRITE);
         parent.map_zeroed(P, attributes(MemFlags::empty())).unwrap();
         parent.map_zeroed(2 * P, rw).unwrap();
-        child.fork_range(&mut parent, P..3 * P).unwrap();
+        child.fork_from(&mut parent).unwrap();
         for table in [&mut parent, &mut child] {
             let ro = table.mapper.leaf_descriptor(P).unwrap();
             let cow = table.mapper.leaf_descriptor(2 * P).unwrap();
