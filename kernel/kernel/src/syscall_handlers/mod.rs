@@ -792,7 +792,7 @@ fn execve_impl(
         }
 
         let old_root = proc.address_space().root_address();
-        let loaded = match load_user_elf(reader, &new_aspace, Some(old_root)) {
+        let loaded = match load_user_elf(reader, &new_aspace) {
             Ok(l) => l,
             Err(err) => {
                 log::warn!("execve: loader pipeline failed: {:?}", err);
@@ -826,7 +826,7 @@ fn execve_impl(
         let _irq = crate::support::DisableInterruptGuard::new();
         // Capture the new root PA before `new_aspace` is moved into the process.
         let new_aspace_root = new_aspace.root_address();
-        let _old_aspace = proc.replace_address_space(new_aspace);
+        let old_aspace = proc.replace_address_space(new_aspace);
 
         let frame = arch::Context::current_el0_svc_frame();
         unsafe { &mut *frame }.replace_current_user_image(pc, sp);
@@ -836,9 +836,6 @@ fn execve_impl(
         {
             proc.fd_manager().irqsave_lock().close_cloexec_fds();
         }
-
-        // Keep the startup mappings live until address-space ownership is available.
-        core::mem::forget(loaded);
 
         // --- 7. Activate the NEW address space for the eret return ---------
         arch::switch_user_address_space(Some(old_root), Some(new_aspace_root));
