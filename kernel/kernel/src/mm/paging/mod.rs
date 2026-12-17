@@ -116,8 +116,13 @@ pub trait PageFormat {
     const LEVELS: u8;
     const VIRT_ADDR_BITS: u8;
     const PHYS_ADDR_BITS: u8;
-    /// Leaf software bit recording one allocator reference owned by the PTE.
+    /// Software-only leaf bits, disjoint from addresses and hardware flags.
+    /// COW implies MANAGED and a hardware write-protected mapping.
     const MANAGED: usize;
+    const COW: usize;
+    fn user_writable(entry: usize) -> bool;
+    fn write_protect(entry: usize) -> usize;
+
     fn get_translate(base: usize, att: MemAttribute, is_block: bool) -> usize;
     /// Number of low address bits covered by one entry at this level.
     fn level_shift(level: u8) -> u8;

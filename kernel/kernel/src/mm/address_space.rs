@@ -34,9 +34,7 @@ pub use crate::loader::startup::stack::StackStart as UserStackStart;
 use crate::{
     arch::page::PageEntry,
     mm::{
-        paging::{
-            first_fit::FirstFitFrameAllocator, mapper::PageMapper, FrameAllocator, PageFormat,
-        },
+        paging::{first_fit::FirstFitFrameAllocator, mapper::UserPageTable, PageFormat},
         PhysicalAddress, MAX_USERSPACE_VADDR,
     },
 };
@@ -80,27 +78,6 @@ impl RegionState {
     }
 }
 
-/// Keep COW bookkeeping synchronized with the PTEs.
-#[cfg(paging)]
-#[must_use = "dropping the state releases its inactive mappings and tables"]
-struct PageState<F: FrameAllocator> {
-    mapper: PageMapper<F>,
-    cow_pages: Vec<usize>,
-}
-
-#[cfg(paging)]
-impl<F: FrameAllocator> PageState<F> {
-    fn new(allocator: F) -> Result<Self, error::Error> {
-        // SAFETY: the allocator supplies disjoint, direct-map-writable frames.
-        // PageEntry is configured for this kernel. Tables start inactive.
-        let mapper = unsafe { PageMapper::create(allocator) }.map_err(|_| error::code::ENOMEM)?;
-        Ok(Self {
-            mapper,
-            cow_pages: Vec::new(),
-        })
-    }
-}
-
 /// A process's independent virtual address space.
 ///
 /// A paging space owns its page tables, initial user stack and resident private
@@ -111,7 +88,7 @@ pub struct AddressSpace {
     // update that depends on a VMA so unmap cannot reuse the range meanwhile.
     regions: SpinLock<RegionState>,
     #[cfg(paging)]
-    pages: SpinLock<PageState<&'static FirstFitFrameAllocator>>,
+    pages: SpinLock<UserPageTable<'static>>,
     mmap_min: usize,
 }
 
@@ -141,7 +118,7 @@ impl AddressSpace {
     ) -> Result<Self, error::Error> {
         Ok(Self {
             regions: SpinLock::new(RegionState::default()),
-            pages: SpinLock::new(PageState::new(allocator)?),
+            pages: SpinLock::new(UserPageTable::new(allocator)?),
             mmap_min: MMAP_MIN_DEFAULT,
         })
     }
@@ -194,7 +171,7 @@ impl AddressSpace {
         let mut pages = self.pages.irqsave_write();
         regions.vmas.retain(|_, vma| {
             if matches!(&vma.backend, vma::MemoryBackend::Image(image) if image == backing) {
-                pages.release_private_pages(vma.start(), vma.end());
+                pages.unmap_range(vma.start()..vma.end());
                 return false;
             }
             true
@@ -204,7 +181,7 @@ impl AddressSpace {
     /// Physical root of this space's inactive user page table.
     #[cfg(paging)]
     pub fn root_address(&self) -> PhysicalAddress {
-        self.pages.irqsave_read().mapper.root_address()
+        self.pages.irqsave_read().root_address()
     }
 
     /// Reserve a fixed-size initial user stack at the user address limit.
@@ -221,7 +198,8 @@ impl AddressSpace {
     #[cfg(paging)]
     pub fn init_user_stack(&self, size: usize) -> Result<UserStackLayout, error::Error> {
         let top = self.user_end();
-        self.regions.irqsave_write().init_user_stack(top, size)
+        let mut regions = self.regions.irqsave_write();
+        regions.init_user_stack(top, size)
     }
 
     /// Snapshot of the initial user stack; the address space retains ownership.
@@ -540,7 +518,7 @@ impl AddressSpace {
                 return Err(error::code::EEXIST);
             }
             regions.vmas.insert(start, vma.clone());
-            pages.copy_resident_pages(&mut parent_pages, vma)?;
+            pages.fork_range(&mut parent_pages, start..end)?;
         }
 
         if let Some(stack) = parent_stack {
