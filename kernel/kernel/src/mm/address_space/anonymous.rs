@@ -16,15 +16,14 @@
 
 use super::{
     vma::{MemoryBackend, Vma},
-    AddressSpace, PageEntry, PageState, RegionState,
+    AddressSpace, PageEntry, RegionState, UserPageTable,
 };
 use crate::{
-    arch::mmu::flush_tlb_all_inner_shareable,
     error,
     mm::{
         page_fault::{FaultAccess, PageFaultInfo, PageFaultKind, UserFaultError},
-        paging::{mapper::FrameInit, FrameAllocator, PageFormat},
-        CachePolicy, MemAttribute, MemFlags, MemType, VirtualAddress, MAX_USERSPACE_VADDR,
+        paging::PageFormat,
+        CachePolicy, MemAttribute, MemFlags, MemType, MAX_USERSPACE_VADDR,
     },
 };
 use alloc::vec::Vec;
@@ -36,7 +35,7 @@ pub(crate) enum Placement {
 
 /// A fault checked against the current region read guard.
 enum FaultMapping<'a> {
-    CopyOnWrite(MemFlags),
+    WritePermission(MemFlags),
     Private(&'a Vma),
 }
 
@@ -170,20 +169,18 @@ impl AddressSpace {
             let mut pages = self.pages.irqsave_write();
             if !requested.is_multiple_of(page) {
                 let base = requested & !(page - 1);
-                if pages.mapper.translate(base).is_some() {
+                if pages.translate(base).is_some() {
                     let flags = regions.vmas[&regions.heap_start].flags();
-                    if pages.make_page_private(base, flags).is_err() {
+                    // Direct-map writes bypass user write protection.
+                    let Ok(physical) = pages.ensure_writable(base, attributes(flags)) else {
                         return old;
-                    }
-                    // The direct map bypasses user write protection. Translate
-                    // again after COW, which may have replaced the frame.
-                    let physical = pages.mapper.translate(base).expect("resident heap page");
+                    };
                     let tail = page - (requested - base);
                     let ptr = crate::mm::kernel_phys_to_virt(physical).into_raw() as *mut u8;
                     unsafe { ptr.add(requested - base).write_bytes(0, tail) };
                 }
             }
-            pages.release_private_pages(new_end, old_end);
+            pages.unmap_range(new_end..old_end);
             if new_end == regions.heap_start {
                 regions.vmas.remove(&regions.heap_start);
             } else if let Some(vma) = regions.vmas.get_mut(&regions.heap_start) {
@@ -254,7 +251,7 @@ impl AddressSpace {
         }) {
             return Err(error::code::EINVAL);
         }
-        self.pages.irqsave_write().release_private_pages(start, end);
+        self.pages.irqsave_write().unmap_range(start..end);
         for (vstart, vma) in overlaps {
             regions.vmas.remove(&vstart);
             if vma.start() < start {
@@ -285,7 +282,7 @@ impl AddressSpace {
                 let mut pages = self.pages.irqsave_write();
                 match pages.resolve_page_fault(base, mapping)? {
                     FaultAction::Resolved => return Ok(()),
-                    FaultAction::ReadFile(page) => (page, *pages.mapper.allocator()),
+                    FaultAction::ReadFile(page) => (page, pages.allocator()),
                 }
             };
             if page.populate(self, allocator)? {
@@ -310,47 +307,6 @@ pub(super) fn attributes(flags: MemFlags) -> MemAttribute {
     MemAttribute {
         flags,
         memory_type: MemType::Normal(CachePolicy::WriteBack),
-    }
-}
-
-impl<F: FrameAllocator> PageState<F> {
-    /// Detach a shared page before writing through either its user mapping or
-    /// the kernel's direct mapping. The caller holds the page-table lock.
-    pub(super) fn make_page_private(
-        &mut self,
-        base: usize,
-        flags: MemFlags,
-    ) -> Result<bool, error::Error> {
-        if !self.cow_pages.contains(&base) {
-            return Ok(false);
-        }
-        unsafe {
-            self.mapper.copy_on_write(
-                VirtualAddress::new(base),
-                attributes(flags),
-                flush_tlb_all_inner_shareable,
-            )
-        }
-        .map_err(|_| error::code::ENOMEM)?;
-        self.cow_pages.retain(|&cow| cow != base);
-        Ok(true)
-    }
-
-    pub(super) fn release_private_pages(&mut self, start: usize, end: usize) {
-        let mut remaining = start..end;
-        while let Some(run) = self.mapper.next_managed_range(remaining.clone()) {
-            remaining.start = run.end;
-            // SAFETY: the VMA and page locks exclude competing updates. The
-            // walker yields only owned leaves and never spans a table boundary.
-            unsafe {
-                self.mapper.release_owned_range(
-                    VirtualAddress::new(run.start),
-                    run.len(),
-                    flush_tlb_all_inner_shareable,
-                )
-            };
-        }
-        self.cow_pages.retain(|addr| !(start..end).contains(addr));
     }
 }
 
@@ -401,7 +357,7 @@ impl RegionState {
             if fault.access != FaultAccess::Write {
                 return Err(UserFaultError::AccessDenied);
             }
-            return Ok((base, FaultMapping::CopyOnWrite(vma.flags())));
+            return Ok((base, FaultMapping::WritePermission(vma.flags())));
         }
         if fault.kind != Some(PageFaultKind::Translation) {
             return Err(UserFaultError::Unsupported);
@@ -413,103 +369,41 @@ impl RegionState {
     }
 }
 
-impl<F: FrameAllocator> PageState<F> {
+impl UserPageTable<'_> {
     fn resolve_page_fault(
         &mut self,
         base: usize,
         mapping: FaultMapping<'_>,
     ) -> Result<FaultAction, UserFaultError> {
-        let flags = match mapping {
-            FaultMapping::CopyOnWrite(flags) => {
-                if !self
-                    .make_page_private(base, flags)
-                    .map_err(|_| UserFaultError::OutOfMemory)?
-                {
-                    return Err(UserFaultError::AccessDenied);
-                }
-                return Ok(FaultAction::Resolved);
+        match mapping {
+            FaultMapping::WritePermission(flags) => {
+                self.ensure_writable(base, attributes(flags))
+                    .map_err(|err| {
+                        if err == error::code::ENOMEM {
+                            UserFaultError::OutOfMemory
+                        } else {
+                            UserFaultError::AccessDenied
+                        }
+                    })?;
             }
-            _ if self.mapper.translate(base).is_some() => return Ok(FaultAction::Resolved),
             FaultMapping::Private(vma) => {
+                if self.translate(base).is_some() {
+                    return Ok(FaultAction::Resolved);
+                }
                 if let Some(page) = super::file_mapping::FilePage::at(vma, base) {
                     return Ok(FaultAction::ReadFile(page));
                 }
-                vma.flags()
+                self.map_zeroed(base, attributes(vma.flags()))
+                    .map_err(|_| UserFaultError::OutOfMemory)?;
             }
-        };
-        // The VMA owns the whole page. Initialization precedes publication of
-        // the leaf, and synchronization covers walkers on every active CPU.
-        unsafe {
-            self.mapper.map_owned_range(
-                VirtualAddress::new(base),
-                PageEntry::PAGE_SIZE,
-                attributes(flags),
-                FrameInit::Zeroed,
-                flush_tlb_all_inner_shareable,
-            )
         }
-        .map_err(|_| UserFaultError::OutOfMemory)?;
         Ok(FaultAction::Resolved)
-    }
-
-    /// Fork only the resident pages of a lazy stack or private mapping.
-    pub(super) fn copy_resident_pages(
-        &mut self,
-        parent: &mut Self,
-        vma: &Vma,
-    ) -> Result<(), error::Error> {
-        let mut remaining = vma.start()..vma.end();
-        while let Some(run) = parent.mapper.next_managed_range(remaining.clone()) {
-            remaining.start = run.end;
-            let writable = vma.flags().contains(MemFlags::WRITE);
-            if writable {
-                let count = run.len() / PageEntry::PAGE_SIZE;
-                self.cow_pages
-                    .try_reserve(count)
-                    .map_err(|_| error::code::ENOMEM)?;
-                parent
-                    .cow_pages
-                    .try_reserve(count)
-                    .map_err(|_| error::code::ENOMEM)?;
-                self.cow_pages
-                    .extend(run.clone().step_by(PageEntry::PAGE_SIZE));
-                parent
-                    .cow_pages
-                    .extend(run.clone().step_by(PageEntry::PAGE_SIZE));
-            }
-            let flags = if writable {
-                vma.flags() & !MemFlags::WRITE
-            } else {
-                vma.flags()
-            };
-            unsafe {
-                parent.mapper.reprotect_range(
-                    VirtualAddress::new(run.start),
-                    run.len(),
-                    attributes(flags),
-                    flush_tlb_all_inner_shareable,
-                )
-            }
-            .map_err(|_| error::code::ENOMEM)?;
-            // The parent is locked and the child's table is still inactive.
-            unsafe {
-                self.mapper.duplicate_shared_range(
-                    &parent.mapper,
-                    VirtualAddress::new(run.start),
-                    run.len(),
-                    attributes(flags),
-                    || {},
-                )
-            }
-            .map_err(|_| error::code::ENOMEM)?;
-        }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::mm::address_space::vma::MemoryBackend;
+    use crate::mm::VirtualAddress;
 
     use super::*;
     use blueos_test_macro::test;
@@ -554,25 +448,20 @@ mod tests {
         parent.resolve_page_fault(&last).unwrap();
         parent.write_image(end - 1, &[0xa5]).unwrap();
         parent.resolve_page_fault(&last).unwrap();
-        assert!(parent
-            .pages
-            .irqsave_read()
-            .mapper
-            .translate(start)
-            .is_none());
+        assert!(parent.pages.irqsave_read().translate(start).is_none());
 
         // Empty reservations must survive fork without allocating backing.
         let child = AddressSpace::new().unwrap();
         child.duplicate_from(&parent).unwrap();
         assert!(child.find_containing(2 * p).is_some());
-        assert!(child.pages.irqsave_read().mapper.translate(2 * p).is_none());
+        assert!(child.pages.irqsave_read().translate(2 * p).is_none());
         let mut byte = [0];
         child.read_image(end - 1, &mut byte).unwrap();
         assert_eq!(byte, [0xa5]);
         child.write_image(end - 1, &[1]).unwrap();
         parent.read_image(end - 1, &mut byte).unwrap();
         assert_eq!(byte, [0xa5]);
-        assert!(child.pages.irqsave_read().mapper.translate(start).is_none());
+        assert!(child.pages.irqsave_read().translate(start).is_none());
         child
             .resolve_page_fault(&translation(start, FaultAccess::Read))
             .unwrap();
@@ -591,12 +480,7 @@ mod tests {
         let child = AddressSpace::new().unwrap();
         child.duplicate_from(&parent).unwrap();
         assert_eq!(child.user_stack(), Some(layout));
-        assert!(child
-            .pages
-            .irqsave_read()
-            .mapper
-            .translate(base + p)
-            .is_none());
+        assert!(child.pages.irqsave_read().translate(base + p).is_none());
         assert_eq!(child.unmap_private(base, p), Err(error::code::EINVAL));
         assert_eq!(
             child.unmap_private(layout.guard_start(), p),
@@ -608,6 +492,38 @@ mod tests {
         assert_eq!(byte, [1]);
         child.read_image(base + 2 * p, &mut byte).unwrap();
         assert_eq!(byte, [2]);
+    }
+
+    #[test]
+    fn repeated_fork_and_write_faults_keep_each_private_copy_isolated() {
+        let p = PageEntry::PAGE_SIZE;
+        let parent = AddressSpace::new().unwrap();
+        let flags = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        parent.reserve_anonymous(p, 2 * p, flags).unwrap();
+        parent
+            .resolve_page_fault(&translation(p, FaultAccess::Write))
+            .unwrap();
+        parent.write_image(p, &[1]).unwrap();
+        let first = AddressSpace::new().unwrap();
+        let second = AddressSpace::new().unwrap();
+        first.duplicate_from(&parent).unwrap();
+        second.duplicate_from(&parent).unwrap();
+        let original = parent.pages.irqsave_read().translate(p).unwrap();
+        let mut fault = translation(p, FaultAccess::Write);
+        fault.kind = Some(PageFaultKind::Permission);
+        first.resolve_page_fault(&fault).unwrap();
+        let copy = first.pages.irqsave_read().translate(p).unwrap();
+        assert_ne!(copy, original);
+        // A second CPU can arrive with a stale permission fault.
+        first.resolve_page_fault(&fault).unwrap();
+        assert_eq!(first.pages.irqsave_read().translate(p), Some(copy));
+        first.write_image(p, &[2]).unwrap();
+        parent.write_image(p, &[3]).unwrap();
+        for (space, expected) in [(&parent, 3), (&first, 2), (&second, 1)] {
+            let mut byte = [0];
+            space.read_image(p, &mut byte).unwrap();
+            assert_eq!(byte, [expected]);
+        }
     }
 
     #[test]
@@ -661,7 +577,7 @@ mod tests {
         start.wait();
         done.wait();
         let state = space.pages.irqsave_read();
-        assert!(state.mapper.translate(base).is_some());
+        assert!(state.translate(base).is_some());
     }
 
     #[test]
@@ -670,7 +586,7 @@ mod tests {
         let fixture = Fixture::new([FrameState::Free; 2]);
         let allocator = fixture.frame_allocator();
         let mut regions = RegionState::default();
-        let mut state = PageState::new(allocator).unwrap();
+        let mut state = UserPageTable::new(allocator).unwrap();
         let p = PageEntry::PAGE_SIZE;
         let mut vma = Vma::new(p, 2 * p, MemFlags::USER | MemFlags::READ).unwrap();
         vma.backend = MemoryBackend::Anonymous;
@@ -683,7 +599,7 @@ mod tests {
             state.resolve_page_fault(base, mapping),
             Err(UserFaultError::OutOfMemory)
         );
-        assert!(state.mapper.translate(p).is_none());
+        assert!(state.translate(p).is_none());
         assert_eq!(allocator.frame_stats().unwrap().free, free);
     }
 }
