@@ -238,8 +238,15 @@ pub unsafe extern "C" fn scandir(
         }
         -1
     } else {
+        // An empty `Vec` has no allocation, only a dangling pointer, and the
+        // caller frees `*namelist`. Store NULL then, which `free` accepts.
+        let list = if vec.is_empty() {
+            ptr::null_mut()
+        } else {
+            vec.leak().as_mut_ptr() as *mut *mut libc::dirent
+        };
         unsafe {
-            *namelist = vec.leak().as_mut_ptr() as *mut *mut libc::dirent;
+            *namelist = list;
         }
 
         ERRNO.set(old_errno);
@@ -309,5 +316,20 @@ mod tests {
                 free(namelist as *mut c_void);
             }
         }
+    }
+
+    #[cfg(enable_vfs)]
+    #[test]
+    fn scandir_without_matches_stores_null() {
+        extern "C" fn reject_all(_: *const libc::dirent) -> c_int {
+            0
+        }
+        let path = CStr::from_bytes_with_nul(b"/\0").unwrap();
+        let mut namelist: *mut *mut libc::dirent = ptr::null_mut();
+        let count = unsafe { scandir(path.as_ptr(), &mut namelist, Some(reject_all), None) };
+        assert_eq!(count, 0);
+        assert!(namelist.is_null());
+        // POSIX has the caller free the list after a successful call.
+        unsafe { free(namelist as *mut c_void) };
     }
 }
