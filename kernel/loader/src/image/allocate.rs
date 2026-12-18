@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Populate prepared segment backing through the memory backend.
+//! Hand each segment to the memory backend, which populates or records it.
 
 use super::map::MappedImage;
 use crate::{
@@ -23,8 +23,6 @@ use crate::{
     LoadError, LoadRequest, LoadResult, ProgramHeaderTable,
 };
 use alloc::vec::Vec;
-
-const COPY_BUFFER_SIZE: usize = 512;
 
 #[must_use = "dropping a prepared image releases its allocation"]
 pub(crate) struct AllocatedImage<R: ElfReader, A: ImageMapping> {
@@ -103,47 +101,17 @@ impl<R: ElfReader, A: ImageMapping> AllocatedImage<R, A> {
             }
             Some(entry)
         };
-        let mut scratch = [0; COPY_BUFFER_SIZE];
         for segment in &self.segments {
             let offset =
                 AllocationOffset::new(segment.vaddr().checked_sub(self.image_range.start())?);
             let file = segment.file_range();
-            let mut copied = 0;
-            while copied < file.len() {
-                let len = (file.len() - copied).min(COPY_BUFFER_SIZE as u64) as usize;
-                let file_offset = file.offset().checked_add(copied).ok_or_else(|| {
-                    LoadError::new(
-                        LoadErrorKind::IntegerOverflow,
-                        ErrorContext::FileRange {
-                            offset: file.offset(),
-                            len: file.len(),
-                            file_len: 0,
-                        },
-                    )
-                })?;
-                self.reader
-                    .read_exact_at(file_offset, &mut scratch[..len])?;
-                self.allocation
-                    .write(offset.checked_add(copied)?, &scratch[..len])?;
-                copied += len as u64;
-            }
-            let bss_len = segment
-                .memory_size()
-                .checked_sub(file.len())
-                .ok_or_else(|| {
-                    LoadError::new(
-                        LoadErrorKind::BadElf,
-                        ErrorContext::TargetRange {
-                            start: segment.vaddr(),
-                            len: segment.memory_size(),
-                            align: segment.align(),
-                        },
-                    )
-                })?;
-            if bss_len != 0 {
-                self.allocation
-                    .zero(offset.checked_add(file.len())?, bss_len)?;
-            }
+            self.allocation.initialize_segment(
+                &self.reader,
+                offset,
+                file.offset(),
+                file.len(),
+                segment.memory_size(),
+            )?;
         }
         // Every payload copy and BSS clear must finish before any segment
         // loses its initialization write access. RELRO remains writable for
