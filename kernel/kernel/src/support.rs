@@ -308,12 +308,11 @@ pub trait Init {
     fn init(&mut self) -> bool;
 }
 
+/// Storage indexed by CPU. Sharing requires `T: Sync` because `get` allows
+/// any caller to access any slot.
 pub struct PerCpu<T: Sized, const N: usize> {
     data: [T; N],
 }
-
-unsafe impl<T: Sized, const N: usize> Send for PerCpu<T, N> {}
-unsafe impl<T: Sized, const N: usize> Sync for PerCpu<T, N> {}
 
 impl<T: Sized, const N: usize> PerCpu<T, N> {
     pub const fn new(data: [T; N]) -> Self {

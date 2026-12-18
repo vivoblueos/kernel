@@ -24,8 +24,13 @@ const CPUS: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
 #[cfg(not(smp))]
 const _: () = assert!(CPUS == 1, "the local lock backend requires exactly one CPU");
 
-// Each CPU accesses only its own slot with kernel IRQs masked.
-static STATES: PerCpu<CpuState, CPUS> = PerCpu::new([const { CpuState::new() }; CPUS]);
+struct CpuStates(PerCpu<CpuState, CPUS>);
+
+// SAFETY: each CPU accesses only its own cells via state(), with kernel
+// IRQs masked. Boot code only takes the address of its assigned slot.
+unsafe impl Sync for CpuStates {}
+
+static STATES: CpuStates = CpuStates(PerCpu::new([const { CpuState::new() }; CPUS]));
 
 struct CpuState {
     irq_depth: Cell<usize>,
@@ -116,7 +121,7 @@ pub(crate) fn init_el1_cpu_state() {
     if id >= CPUS {
         invalid_context();
     }
-    let slot = core::ptr::from_ref(STATES.get(id));
+    let slot = core::ptr::from_ref(STATES.0.get(id));
     unsafe {
         core::arch::asm!(
             "msr tpidr_el1, {}",
@@ -133,7 +138,7 @@ pub(crate) fn init_el1_cpu_state() {
 unsafe fn state() -> &'static CpuState {
     // This kernel runs at EL1 or EL2. Testing the upper EL bit keeps the
     // common EL1 path to a single conditional branch.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", smp))]
     if core::intrinsics::likely(arch::aarch64::virt::get_current_el() < 2) {
         let slot: *const CpuState;
         // Each host CPU installs its own slot at boot and restores it on guest exit.
@@ -143,8 +148,15 @@ unsafe fn state() -> &'static CpuState {
         }
     }
 
-    // EL2 uses an identity mapping and TPIDR_EL1 can still belong to the guest.
-    STATES.get(arch::current_cpu_id())
+    // On AArch64 EL2, TPIDR_EL1 can still belong to the guest.
+    // UP has one slot. Skip hart ID and EL checks while IRQs are masked.
+    #[cfg(not(smp))]
+    {
+        debug_assert_eq!(arch::current_cpu_id(), 0);
+        STATES.0.get(0)
+    }
+    #[cfg(smp)]
+    STATES.0.get(arch::current_cpu_id())
 }
 
 #[inline(always)]
