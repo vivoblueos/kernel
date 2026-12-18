@@ -17,9 +17,12 @@
 //! Submit one complete `ImageLayout` to `ImageAllocator::prepare_image`. The
 //! returned `ImageMapping` owns its backing or the exclusive use of borrowed
 //! storage. Moving it retains that storage; dropping it releases the resources.
-//! Mappings begin with loader read/write access. After copying and BSS zeroing,
-//! apply segment permissions through `ImageMapping::set_permissions`. After relocation,
-//! synchronize executable ranges through `CodeCache` and remove RELRO writes.
+//! Mappings begin with loader read/write access. Each PT_LOAD is handed to the
+//! backend through `ImageMapping::initialize_segment`; a backend that copies
+//! bytes does so through `write` and `zero`, and a demand-paged backend may
+//! retain the file extent instead. Segment permissions are then applied
+//! through `ImageMapping::set_permissions`. After relocation, synchronize
+//! executable ranges through `CodeCache` and remove RELRO writes.
 
 pub(crate) mod address;
 mod layout;
@@ -51,16 +54,18 @@ pub trait ImageAllocator {
     ///
     /// All offsets share one target execution base. Physical backing may be
     /// scattered and gaps need not be backed. On success, EVERY listed segment
-    /// must immediately support `ImageMapping::read`, `write` and `zero`,
-    /// regardless of its eventual `SegmentLayout::permissions()`. This initial
-    /// read/write access is needed to copy file contents and clear BSS, including
-    /// segments that will become read-only or executable. It lasts until the
-    /// loader changes the range through `ImageMapping::set_permissions`.
+    /// must immediately support `ImageMapping::initialize_segment`, `read`,
+    /// `write` and `zero`, regardless of its eventual `SegmentLayout::permissions()`.
+    /// A backend that fills the segment itself needs this initial read/write
+    /// access to copy file contents and clear BSS, including for segments that
+    /// will become read-only or executable. It lasts until the loader changes
+    /// the range through `ImageMapping::set_permissions`.
     ///
-    /// Hardware backends must provide the actual readable/writable mapping or
-    /// initialization access required by those operations; recording R/W flags
-    /// alone is insufficient. Use the layout's eventual permissions to prepare
-    /// suitable backing, including execution support where requested.
+    /// A backend must either provide the actual readable/writable mapping or
+    /// initialization access required by those operations, or override
+    /// `initialize_segment` to supply each segment's bytes itself; recording
+    /// R/W flags alone is insufficient. Use the layout's eventual permissions
+    /// to prepare suitable backing, including execution support where requested.
     /// Successful reads must never expose uninitialized bytes.
     ///
     /// Borrowed storage must be exclusively available for this mapping. Its
@@ -102,6 +107,42 @@ pub trait ImageMapping {
     fn read(&self, offset: AllocationOffset, dst: &mut [u8]) -> LoadResult<()>;
     fn write(&mut self, offset: AllocationOffset, data: &[u8]) -> LoadResult<()>;
     fn zero(&mut self, offset: AllocationOffset, len: u64) -> LoadResult<()>;
+
+    /// Initialize a validated PT_LOAD from this image's reader. A demand-paged
+    /// backend may retain the file extent and supply its zero tail on fault.
+    fn initialize_segment(
+        &mut self,
+        reader: &dyn crate::ElfReader,
+        offset: AllocationOffset,
+        file_offset: u64,
+        file_len: u64,
+        memory_len: u64,
+    ) -> LoadResult<()> {
+        let bss = memory_len.checked_sub(file_len).ok_or_else(|| {
+            crate::LoadError::new(
+                crate::error::LoadErrorKind::BadElf,
+                crate::error::ErrorContext::None,
+            )
+        })?;
+        let mut scratch = [0; 512];
+        let mut copied = 0;
+        while copied < file_len {
+            let len = (file_len - copied).min(scratch.len() as u64) as usize;
+            let pos = file_offset.checked_add(copied).ok_or_else(|| {
+                crate::LoadError::new(
+                    crate::error::LoadErrorKind::IntegerOverflow,
+                    crate::error::ErrorContext::None,
+                )
+            })?;
+            reader.read_exact_at(pos, &mut scratch[..len])?;
+            self.write(offset.checked_add(copied)?, &scratch[..len])?;
+            copied += len as u64;
+        }
+        if bss != 0 {
+            self.zero(offset.checked_add(file_len)?, bss)?;
+        }
+        Ok(())
+    }
 
     /// Enforcement guaranteed by a successful `set_permissions` call.
     /// The reported level must remain valid for this mapping's lifetime.
