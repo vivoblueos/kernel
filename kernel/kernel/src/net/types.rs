@@ -561,6 +561,9 @@ impl SocketMsghdr {
     }
 
     pub fn packet_len(&self) -> Option<usize> {
+        if self.msg_iov.is_null() || self.msg_iovlen == 0 {
+            return Some(0);
+        }
         unsafe { core::slice::from_raw_parts(self.msg_iov, self.msg_iovlen as usize) }
             .iter()
             .map(|iov| iov.iov_len)
@@ -568,7 +571,7 @@ impl SocketMsghdr {
     }
 
     pub fn parse_icmp_identifier(&self) -> Option<u16> {
-        if self.msg_iovlen == 0 {
+        if self.msg_iov.is_null() || self.msg_iovlen == 0 {
             return None;
         }
 
@@ -589,6 +592,9 @@ impl SocketMsghdr {
 
         for i in 0..self.msg_iovlen {
             let vec = unsafe { &*self.msg_iov.add(i) };
+            if vec.iov_base.is_null() || vec.iov_len == 0 {
+                continue;
+            }
             let data = unsafe {
                 core::slice::from_raw_parts(vec.iov_base as *const u8, vec.iov_len as usize)
             };
@@ -828,6 +834,51 @@ mod tests {
         );
 
         assert_eq!(result, Err(-1));
+    }
+
+    fn msghdr_with_iov(iov: *mut libc::iovec, iovlen: usize) -> SocketMsghdr {
+        SocketMsghdr {
+            msg_name: core::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: iov,
+            msg_iovlen: iovlen as libc::size_t,
+            msg_control: core::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+        }
+    }
+
+    // POSIX allows a message without iovecs; `msg_iov` may then be null.
+    #[test]
+    fn msghdr_without_iovecs() {
+        let msghdr = msghdr_with_iov(core::ptr::null_mut(), 0);
+        assert_eq!(msghdr.packet_len(), Some(0));
+        assert_eq!(msghdr.parse_icmp_identifier(), None);
+    }
+
+    // An ICMP echo request split over three iovecs, the middle one empty
+    // with a null base.
+    #[test]
+    fn msghdr_skips_empty_iovecs() {
+        let mut head = [8u8];
+        let mut tail = [0u8, 0xab, 0xcd, 0x12, 0x34, 0x00, 0x01];
+        let mut iov = [
+            libc::iovec {
+                iov_base: head.as_mut_ptr().cast(),
+                iov_len: head.len(),
+            },
+            libc::iovec {
+                iov_base: core::ptr::null_mut(),
+                iov_len: 0,
+            },
+            libc::iovec {
+                iov_base: tail.as_mut_ptr().cast(),
+                iov_len: tail.len(),
+            },
+        ];
+        let msghdr = msghdr_with_iov(iov.as_mut_ptr(), iov.len());
+        assert_eq!(msghdr.packet_len(), Some(head.len() + tail.len()));
+        assert_eq!(msghdr.parse_icmp_identifier(), Some(0x1234));
     }
 
     #[test]
