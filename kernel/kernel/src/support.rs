@@ -12,14 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub use crate::sync::local_context::DisableInterruptGuard;
 use crate::{
     arch,
-    sync::{
-        local_context,
-        spinlock::{SpinLock, SpinLockGuard},
-    },
+    sync::spinlock::{SpinLockIrq, SpinLockIrqGuard},
     thread::ThreadNode,
-    types::{Arc, ArcList, AtomicUint, IntrusiveAdapter, NotThreadSafe, Uint},
+    types::{Arc, ArcList, AtomicUint, IntrusiveAdapter, Uint},
 };
 pub use blueos_infra::storage::Storage;
 use core::{
@@ -28,27 +26,6 @@ use core::{
     ptr::NonNull,
     sync::atomic::{compiler_fence, AtomicUsize, Ordering},
 };
-
-/// One CPU-local, counted mask of kernel interrupts. A borrow proves the mask
-/// stays active. The last owner restores the state saved by the first.
-#[derive(Debug)]
-#[must_use]
-pub struct DisableInterruptGuard(NotThreadSafe);
-
-impl DisableInterruptGuard {
-    #[inline(always)]
-    pub fn new() -> Self {
-        local_context::enter_irq();
-        Self(NotThreadSafe)
-    }
-}
-
-impl Drop for DisableInterruptGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        local_context::exit_irq();
-    }
-}
 
 #[derive(Default, Copy, Debug, Clone)]
 pub(crate) struct Region {
