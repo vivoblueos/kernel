@@ -29,17 +29,18 @@ use virtio_drivers::{
     BufferDirection, Hal, PhysAddr, PAGE_SIZE,
 };
 #[cfg(user_mode)]
-use {crate::sync::SpinLock, spin::Once, virtio_drivers::device::rng::VirtIORng};
+use {crate::sync::SpinLockIrq, spin::Once, virtio_drivers::device::rng::VirtIORng};
 
 use crate::devices::net::virtio_net_device::register_virtio_net_device;
 
 const VIRTIO_MMIO_COMPATIBLE: &str = "virtio,mmio";
 #[cfg(user_mode)]
-static ENTROPY_SOURCE: Once<SpinLock<VirtIORng<VirtioHal, SomeTransport<'static>>>> = Once::new();
+static ENTROPY_SOURCE: Once<SpinLockIrq<VirtIORng<VirtioHal, SomeTransport<'static>>>> =
+    Once::new();
 
 #[cfg(user_mode)]
 pub(crate) fn startup_random_bytes() -> Option<[u8; 16]> {
-    let mut rng = ENTROPY_SOURCE.get()?.irqsave_lock();
+    let mut rng = ENTROPY_SOURCE.get()?.lock();
     let mut bytes = [0; 16];
     let mut remaining = bytes.as_mut_slice();
     while !remaining.is_empty() {
@@ -118,7 +119,7 @@ fn init_virtio_device(transport: SomeTransport<'static>) {
             if let Err(error) = ENTROPY_SOURCE.try_call_once(|| {
                 let mut rng = VirtIORng::new(transport)?;
                 rng.disable_interrupts();
-                Ok::<_, virtio_drivers::Error>(SpinLock::new(rng))
+                Ok::<_, virtio_drivers::Error>(SpinLockIrq::new(rng))
             }) {
                 warn!("Failed to initialize VirtIO RNG: {:?}", error);
             }

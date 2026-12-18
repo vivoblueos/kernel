@@ -11,13 +11,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use super::{SpinLock, SpinLockGuard};
+use super::{SpinLockIrq, SpinLockIrqGuard};
 use crate::{
     allocator,
     error::{code, Error},
     irq,
     scheduler::{self, wait_queue, InsertMode, WaitEntry, WaitQueue},
-    support::align_up_size,
+    support::{align_up_size, DisableInterruptGuard},
     thread, time,
     time::Tick,
     types::{impl_simple_intrusive_adapter, Arc, ArcList, GenericList},
@@ -56,9 +56,9 @@ pub struct MessageQueue {
     node_count: u32,
     accessible_count: [AtomicU32; 2],
     // pend_queues contain a receiver pending queue and a sender pending queue
-    pend_queues: [SpinLock<WaitQueue>; 2],
+    pend_queues: [SpinLockIrq<WaitQueue>; 2],
     // Serializes access to the message buffer.
-    queue_buffer: SpinLock<BoxedRingBuffer>,
+    queue_buffer: SpinLockIrq<BoxedRingBuffer>,
     // ACTIVE on construction/init; DEACTIVE during reset()/delete() teardown.
     // Checked at the top of the send/recv pend loops to return EBADF.
     state: AtomicU8,
@@ -95,8 +95,8 @@ impl MessageQueue {
             node_size: node_align_size + core::mem::size_of::<usize>(),
             node_count,
             accessible_count: [AtomicU32::new(node_count), AtomicU32::new(0)],
-            pend_queues: [const { SpinLock::new(WaitQueue::new()) }; 2],
-            queue_buffer: SpinLock::new(if buf.is_null() {
+            pend_queues: [const { SpinLockIrq::new(WaitQueue::new()) }; 2],
+            queue_buffer: SpinLockIrq::new(if buf.is_null() {
                 BoxedRingBuffer::new(total_size)
             } else {
                 BoxedRingBuffer::new_with_mem(total_size, buf)
@@ -123,13 +123,12 @@ impl MessageQueue {
         }
         self.accessible_count[SEND_TYPE].store(self.node_count, Ordering::Relaxed);
         self.accessible_count[RECV_TYPE].store(0, Ordering::Relaxed);
-        self.pend_queues[SEND_TYPE].irqsave_lock().init()
-            && self.pend_queues[RECV_TYPE].irqsave_lock().init()
+        self.pend_queues[SEND_TYPE].lock().init() && self.pend_queues[RECV_TYPE].lock().init()
     }
 
     #[inline]
-    fn lock_buffer(&self) -> SpinLockGuard<'_, BoxedRingBuffer> {
-        self.queue_buffer.irqsave_lock()
+    fn lock_buffer(&self) -> SpinLockIrqGuard<'_, BoxedRingBuffer> {
+        self.queue_buffer.lock()
     }
 
     /// Reconstruct the owning `Arc<MessageQueue>` from a `&self` that lives
@@ -148,9 +147,9 @@ impl MessageQueue {
     /// `RECV_TYPE`), so `release_pending_blocker` can unlink a dying thread's
     /// `WaitEntry` under the same lock the send/recv wait path inserts into.
     #[inline]
-    pub fn pend_queue_of(&self, dir: usize) -> SpinLockGuard<'_, WaitQueue> {
+    pub fn pend_queue_of(&self, dir: usize) -> SpinLockIrqGuard<'_, WaitQueue> {
         debug_assert!(dir <= RECV_TYPE);
-        self.pend_queues[dir].irqsave_lock()
+        self.pend_queues[dir].lock()
     }
 
     #[inline]
@@ -188,10 +187,9 @@ impl MessageQueue {
         self.accessible_count[RECV_TYPE].fetch_sub(1, Ordering::Relaxed);
     }
 
-    fn wakeup_pend_receiver(w: &mut SpinLockGuard<'_, WaitQueue>) -> bool {
+    fn wakeup_pend_receiver(w: &WaitQueue, irq: &DisableInterruptGuard) -> bool {
         for next in w.iter() {
-            let t = next.thread.clone();
-            if scheduler::queue_ready_thread(thread::SUSPENDED, t).is_ok() {
+            if scheduler::wake_suspended_thread_with(&next.thread, irq).is_ok() {
                 return true;
             }
         }
@@ -214,9 +212,8 @@ impl MessageQueue {
             return Err(code::EOVERFLOW);
         }
 
-        let this_thread = scheduler::current_thread();
         let mut buffer_guard = self.lock_buffer();
-        let mut send_queue = self.pend_queues[SEND_TYPE].irqsave_lock();
+        let mut send_queue = self.pend_queues[SEND_TYPE].lock();
         let mut start = Tick::now();
         while self.sendable_count() == 0 {
             if self.state.load(Ordering::Acquire) == STATE_DEACTIVE {
@@ -228,10 +225,11 @@ impl MessageQueue {
             if irq::is_in_irq() {
                 return Err(code::ENOTSUP);
             }
-            send_queue.take_irq_guard(&mut buffer_guard);
+
             drop(buffer_guard);
             let reached_deadline;
             with_iou!(|borrowed_wait_entry| {
+                let this_thread = scheduler::current_thread_with(send_queue.irq_guard());
                 let mut wait_entry = WaitEntry::new(this_thread.clone());
                 borrowed_wait_entry = wait_queue::insert(
                     send_queue.deref_mut(),
@@ -250,11 +248,11 @@ impl MessageQueue {
                     })));
                 reached_deadline = scheduler::suspend_me_for(timeout, Some(send_queue));
                 buffer_guard = self.lock_buffer();
-                send_queue = self.pend_queues[SEND_TYPE].irqsave_lock();
+                send_queue = self.pend_queues[SEND_TYPE].lock();
                 borrowed_wait_entry = send_queue.pop(borrowed_wait_entry).unwrap();
                 let _old = this_thread.replace_pending_blocker(None);
                 // ERESET injected by reset()/delete()? Bail out of send.
-                let werr = this_thread.take_wait_error();
+                let werr = wait_entry.thread.take_wait_error();
                 if werr != 0 {
                     return Err(Error::from_errno(werr));
                 }
@@ -297,8 +295,9 @@ impl MessageQueue {
         }
 
         self.increment_recvable_count();
-        let mut recv_queue = self.pend_queues[RECV_TYPE].irqsave_lock();
-        if MessageQueue::wakeup_pend_receiver(&mut recv_queue) {
+        let irq = buffer_guard.irq_guard();
+        let recv_queue = self.pend_queues[RECV_TYPE].lock_with(irq);
+        if MessageQueue::wakeup_pend_receiver(&recv_queue, irq) {
             drop(recv_queue);
             drop(buffer_guard);
             scheduler::yield_me_now_or_later();
@@ -314,9 +313,8 @@ impl MessageQueue {
         let mut cpysize = size;
         let head_size = core::mem::size_of::<usize>();
 
-        let this_thread = scheduler::current_thread();
         let mut buffer_guard = self.lock_buffer();
-        let mut recv_queue = self.pend_queues[RECV_TYPE].irqsave_lock();
+        let mut recv_queue = self.pend_queues[RECV_TYPE].lock();
         let mut start = Tick::now();
         while self.recvable_count() == 0 {
             if self.state.load(Ordering::Acquire) == STATE_DEACTIVE {
@@ -328,10 +326,11 @@ impl MessageQueue {
             if irq::is_in_irq() {
                 return Err(code::ENOTSUP);
             }
-            recv_queue.take_irq_guard(&mut buffer_guard);
+
             drop(buffer_guard);
             let reached_deadline;
             with_iou!(|borrowed_wait_entry| {
+                let this_thread = scheduler::current_thread_with(recv_queue.irq_guard());
                 let mut wait_entry = WaitEntry::new(this_thread.clone());
                 borrowed_wait_entry = wait_queue::insert(
                     recv_queue.deref_mut(),
@@ -348,11 +347,11 @@ impl MessageQueue {
                     })));
                 reached_deadline = scheduler::suspend_me_for(timeout, Some(recv_queue));
                 buffer_guard = self.lock_buffer();
-                recv_queue = self.pend_queues[RECV_TYPE].irqsave_lock();
+                recv_queue = self.pend_queues[RECV_TYPE].lock();
                 borrowed_wait_entry = recv_queue.pop(borrowed_wait_entry).unwrap();
                 let _old = this_thread.replace_pending_blocker(None);
                 // ERESET injected by reset()/delete()? Bail out of recv.
-                let werr = this_thread.take_wait_error();
+                let werr = wait_entry.thread.take_wait_error();
                 if werr != 0 {
                     return Err(Error::from_errno(werr));
                 }
@@ -379,8 +378,9 @@ impl MessageQueue {
         receiver.pop_done(self.node_size);
         self.increment_sendable_count();
 
-        let mut send_queue = self.pend_queues[SEND_TYPE].irqsave_lock();
-        if MessageQueue::wakeup_pend_receiver(&mut send_queue) {
+        let irq = buffer_guard.irq_guard();
+        let send_queue = self.pend_queues[SEND_TYPE].lock_with(irq);
+        if MessageQueue::wakeup_pend_receiver(&send_queue, irq) {
             drop(send_queue);
             drop(buffer_guard);
             scheduler::yield_me_now_or_later();
@@ -401,12 +401,12 @@ impl MessageQueue {
         cur.disable_preempt();
 
         {
-            let mut send_queue = self.pend_queues[SEND_TYPE].irqsave_lock();
+            let mut send_queue = self.pend_queues[SEND_TYPE].lock();
             let _woken =
                 wait_queue::wake_up_all_with_error(send_queue.deref_mut(), code::ERESET.to_errno());
         }
         {
-            let mut recv_queue = self.pend_queues[RECV_TYPE].irqsave_lock();
+            let mut recv_queue = self.pend_queues[RECV_TYPE].lock();
             let _woken =
                 wait_queue::wake_up_all_with_error(recv_queue.deref_mut(), code::ERESET.to_errno());
         }
