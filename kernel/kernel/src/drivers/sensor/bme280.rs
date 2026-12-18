@@ -22,10 +22,11 @@ use crate::{
     devices::{
         bus::{Bus, BusWrapper},
         i2c_core::block_i2c::BlockI2c,
+        io_lock::DeviceLock,
         Device, DeviceClass, DeviceData, DeviceId, DeviceManager,
     },
     drivers::{DriverModule, InitDriver},
-    sync::{KernelDelay, SpinLock},
+    sync::KernelDelay,
 };
 use alloc::{string::String, sync::Arc};
 
@@ -70,13 +71,13 @@ pub struct Bme280Config {
 }
 
 pub struct Bme280Device<T: blueos_hal::i2c::I2c<I2cConfig, ()>> {
-    sensor: SpinLock<BME280<BusWrapper<BlockI2c<T>>>>,
+    sensor: DeviceLock<BME280<BusWrapper<BlockI2c<T>>>>,
 }
 
 impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>> Bme280Device<T> {
     fn new(sensor: BME280<BusWrapper<BlockI2c<T>>>) -> Self {
         Self {
-            sensor: SpinLock::new(sensor),
+            sensor: DeviceLock::new(sensor),
         }
     }
 
@@ -97,7 +98,7 @@ impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>> Bme280Device<T> {
     }
 }
 
-impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>> Device for Bme280Device<T> {
+impl<T: blueos_hal::i2c::I2c<I2cConfig, ()> + Sync> Device for Bme280Device<T> {
     fn name(&self) -> String {
         String::from(BME280_DEVICE_NAME)
     }
@@ -152,7 +153,7 @@ impl Bme280Config {
     }
 }
 
-impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>> InitDriver<BlockI2c<T>> for Bme280Config {
+impl<T: blueos_hal::i2c::I2c<I2cConfig, ()> + Sync> InitDriver<BlockI2c<T>> for Bme280Config {
     type Data = ();
     fn init(self, bus: &Bus<BlockI2c<T>>) -> crate::drivers::Result<Self::Data> {
         let mut delay = Bme280Delay(KernelDelay);
@@ -184,7 +185,9 @@ impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>> InitDriver<BlockI2c<T>> for Bme280C
 
 pub struct Bme280DriverModule;
 
-impl<T: blueos_hal::i2c::I2c<I2cConfig, ()>> DriverModule<BlockI2c<T>> for Bme280DriverModule {
+impl<T: blueos_hal::i2c::I2c<I2cConfig, ()> + Sync> DriverModule<BlockI2c<T>>
+    for Bme280DriverModule
+{
     type Data = Bme280Config;
     fn probe(dev: &crate::devices::DeviceData) -> crate::drivers::Result<Self::Data> {
         match dev {

@@ -27,7 +27,7 @@ use crate::{
             ESP_FLASH_SECTOR_SIZE,
         },
     },
-    sync::SpinLock,
+    sync::SpinLockIrq,
 };
 use alloc::{string::String, sync::Arc};
 use embedded_io::ErrorKind;
@@ -154,7 +154,7 @@ enum Esp32FlashState {
 pub struct Esp32FlashDevice {
     name: String,
     region: InternalFlashRegion,
-    state: SpinLock<Esp32FlashState>,
+    state: SpinLockIrq<Esp32FlashState>,
 }
 
 impl Esp32FlashDevice {
@@ -162,12 +162,12 @@ impl Esp32FlashDevice {
         Self {
             name: String::from(name),
             region,
-            state: SpinLock::new(Esp32FlashState::Idle),
+            state: SpinLockIrq::new(Esp32FlashState::Idle),
         }
     }
 
     fn begin_flash_operation(&self) -> Result<(), ErrorKind> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         match &*state {
             Esp32FlashState::Idle => {
                 *state = Esp32FlashState::Busy;
@@ -179,7 +179,7 @@ impl Esp32FlashDevice {
     }
 
     fn finish_flash_operation(&self) {
-        *self.state.irqsave_lock() = Esp32FlashState::Idle;
+        *self.state.lock() = Esp32FlashState::Idle;
     }
 
     fn ioctl_erase_range(&self, arg: usize) -> Result<(), ErrorKind> {
@@ -269,7 +269,7 @@ impl Esp32FlashDevice {
             let out = core::ptr::addr_of_mut!((*(arg as *mut MapExecRequest)).mapped_address);
             core::ptr::write_volatile(out, mapping.segment_address as u32);
         }
-        *self.state.irqsave_lock() = Esp32FlashState::Mapped {
+        *self.state.lock() = Esp32FlashState::Mapped {
             irom: mapping,
             drom: None,
         };
@@ -302,7 +302,7 @@ impl Esp32FlashDevice {
 
         // Require a live I-bus mapping (map_exec first) and no existing DROM.
         {
-            let state = self.state.irqsave_lock();
+            let state = self.state.lock();
             match &*state {
                 Esp32FlashState::Mapped {
                     irom: _,
@@ -327,7 +327,7 @@ impl Esp32FlashDevice {
             let out = core::ptr::addr_of_mut!((*(arg as *mut MapDromRequest)).mapped_address);
             core::ptr::write_volatile(out, mapping.drom_vaddr as u32);
         }
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         match core::mem::replace(&mut *state, Esp32FlashState::Busy) {
             Esp32FlashState::Mapped { irom, drom: None } => {
                 *state = Esp32FlashState::Mapped {
@@ -347,7 +347,7 @@ impl Esp32FlashDevice {
     /// Release both mappings (DROM first, then IROM). Caller must not access
     /// either range after.
     fn ioctl_unmap(&self) -> Result<(), ErrorKind> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         let old = core::mem::replace(&mut *state, Esp32FlashState::Busy);
         let (irom, drom) = match old {
             Esp32FlashState::Mapped { irom, drom } => (irom, drom),
@@ -362,11 +362,11 @@ impl Esp32FlashDevice {
             let r = with_internal_flash_exclusive(|| flash_mmap::unmap_drom(dm));
             if let Ok(Err(error)) = r {
                 // Roll back: restore full Mapped state.
-                *self.state.irqsave_lock() = Esp32FlashState::Mapped { irom, drom };
+                *self.state.lock() = Esp32FlashState::Mapped { irom, drom };
                 return Err(map_mmap_err(error));
             }
             if let Err(error) = r {
-                *self.state.irqsave_lock() = Esp32FlashState::Mapped { irom, drom };
+                *self.state.lock() = Esp32FlashState::Mapped { irom, drom };
                 return Err(map_flash_err(error));
             }
         }
@@ -378,11 +378,11 @@ impl Esp32FlashDevice {
             }
             Ok(Err(error)) => {
                 // I-bus unmap failed; DROM already gone. Restore I-bus-only Mapped.
-                *self.state.irqsave_lock() = Esp32FlashState::Mapped { irom, drom: None };
+                *self.state.lock() = Esp32FlashState::Mapped { irom, drom: None };
                 Err(map_mmap_err(error))
             }
             Err(error) => {
-                *self.state.irqsave_lock() = Esp32FlashState::Mapped { irom, drom: None };
+                *self.state.lock() = Esp32FlashState::Mapped { irom, drom: None };
                 Err(map_flash_err(error))
             }
         }
@@ -413,7 +413,7 @@ impl Device for Esp32FlashDevice {
     }
 
     fn read(&self, pos: u64, buf: &mut [u8], _is_nonblocking: bool) -> Result<usize, ErrorKind> {
-        if matches!(*self.state.irqsave_lock(), Esp32FlashState::Busy) {
+        if matches!(*self.state.lock(), Esp32FlashState::Busy) {
             return Err(ErrorKind::Other);
         }
         if pos >= self.region.size() as u64 {
@@ -630,7 +630,7 @@ mod tests {
     #[test]
     fn mapped_state_rejects_flash_mutation() {
         let dev = Esp32FlashDevice::new(ESP32_FLASH_DEVICE_NAME, region());
-        *dev.state.irqsave_lock() = Esp32FlashState::Mapped {
+        *dev.state.lock() = Esp32FlashState::Mapped {
             irom: ExecMapping::for_test(),
             drom: None,
         };

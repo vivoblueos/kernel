@@ -156,13 +156,9 @@ static ARM_PL011_ISR: ArmPl011Isr<0x40070000, crate::drivers::serial::Serial> =
 
 pub(crate) fn init_i2c_bus() {
     use crate::{devices::bus::Bus, drivers::InitDriver};
-    use alloc::sync::Arc;
 
     if let Ok(block_i2c) = BlockI2c::new(get_device!(i2c0)) {
-        let i2c0_bus = Arc::new(Bus::new(block_i2c));
-        for device in crate::boards::get_bus_devices!(i2c0_bus) {
-            i2c0_bus.register_device(device).unwrap();
-        }
+        let i2c0_bus = Bus::new(block_i2c, crate::boards::get_bus_devices!(i2c0_bus));
         #[cfg(bme280)]
         if let Ok(d) = i2c0_bus.probe_driver(&crate::drivers::sensor::bme280::Bme280DriverModule) {
             if let Err(e) = d.init(&i2c0_bus) {

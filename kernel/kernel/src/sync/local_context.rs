@@ -14,7 +14,9 @@
 
 //! CPU-local execution leases. All bookkeeping is protected by the kernel IRQ
 //! mask. No allocation, thread reference counting, or atomic RMW is required.
-use crate::{arch, support::PerCpu, types::NotSend};
+#[cfg(smp)]
+use crate::types::NotSend;
+use crate::{arch, support::PerCpu, types::NotThreadSafe};
 use core::{
     cell::Cell,
     sync::atomic::{compiler_fence, Ordering},
@@ -24,8 +26,13 @@ const CPUS: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
 #[cfg(not(smp))]
 const _: () = assert!(CPUS == 1, "the local lock backend requires exactly one CPU");
 
-// Each CPU accesses only its own slot with kernel IRQs masked.
-static STATES: PerCpu<CpuState, CPUS> = PerCpu::new([const { CpuState::new() }; CPUS]);
+struct CpuStates(PerCpu<CpuState, CPUS>);
+
+// SAFETY: each CPU accesses only its own cells via state(), with kernel
+// IRQs masked. Boot code only takes the address of its assigned slot.
+unsafe impl Sync for CpuStates {}
+
+static STATES: CpuStates = CpuStates(PerCpu::new([const { CpuState::new() }; CPUS]));
 
 struct CpuState {
     irq_depth: Cell<usize>,
@@ -42,6 +49,40 @@ impl CpuState {
             saved_irq_state: Cell::new(0),
             reschedule_pending: Cell::new(false),
         }
+    }
+
+    #[inline(always)]
+    fn record_irq(&self, old: usize) {
+        let depth = self
+            .irq_depth
+            .get()
+            .checked_add(1)
+            .unwrap_or_else(|| invalid_context());
+        self.irq_depth.set(depth);
+        if depth == 1 {
+            self.saved_irq_state.set(old);
+        }
+    }
+
+    #[inline(always)]
+    fn disable_preempt(&self) {
+        let depth = self
+            .preempt_depth
+            .get()
+            .checked_add(1)
+            .unwrap_or_else(|| invalid_context());
+        self.preempt_depth.set(depth);
+    }
+
+    #[inline(always)]
+    fn enable_preempt(&self) -> bool {
+        let remaining = self
+            .preempt_depth
+            .get()
+            .checked_sub(1)
+            .expect("unbalanced preemption lease");
+        self.preempt_depth.set(remaining);
+        self.take_pending_reschedule()
     }
 
     /// Consume a deferred yield only after the last execution guard is released.
@@ -116,7 +157,7 @@ pub(crate) fn init_el1_cpu_state() {
     if id >= CPUS {
         invalid_context();
     }
-    let slot = core::ptr::from_ref(STATES.get(id));
+    let slot = core::ptr::from_ref(STATES.0.get(id));
     unsafe {
         core::arch::asm!(
             "msr tpidr_el1, {}",
@@ -133,7 +174,7 @@ pub(crate) fn init_el1_cpu_state() {
 unsafe fn state() -> &'static CpuState {
     // This kernel runs at EL1 or EL2. Testing the upper EL bit keeps the
     // common EL1 path to a single conditional branch.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", smp))]
     if core::intrinsics::likely(arch::aarch64::virt::get_current_el() < 2) {
         let slot: *const CpuState;
         // Each host CPU installs its own slot at boot and restores it on guest exit.
@@ -143,86 +184,133 @@ unsafe fn state() -> &'static CpuState {
         }
     }
 
-    // EL2 uses an identity mapping and TPIDR_EL1 can still belong to the guest.
-    STATES.get(arch::current_cpu_id())
+    // On AArch64 EL2, TPIDR_EL1 can still belong to the guest.
+    // UP has one slot. Skip hart ID and EL checks while IRQs are masked.
+    #[cfg(not(smp))]
+    {
+        debug_assert_eq!(arch::current_cpu_id(), 0);
+        STATES.0.get(0)
+    }
+    #[cfg(smp)]
+    STATES.0.get(arch::current_cpu_id())
 }
 
 #[inline(always)]
-pub(crate) fn enter_irq() {
+fn mask_irqs() -> usize {
     #[cfg(cortex_m)]
     admit();
+    arch::disable_local_irq_save()
+}
 
-    let old = arch::disable_local_irq_save();
-    // SAFETY: mask established before selecting the CPU slot.
-    let s = unsafe { state() };
-    let depth = s
-        .irq_depth
-        .get()
-        .checked_add(1)
-        .unwrap_or_else(|| invalid_context());
-    s.irq_depth.set(depth);
-    if depth == 1 {
-        s.saved_irq_state.set(old);
+/// One CPU-local, counted mask of kernel interrupts. A borrow proves the mask
+/// stays active. The last owner restores the state saved by the first.
+#[derive(Debug)]
+#[must_use]
+pub struct DisableInterruptGuard(NotThreadSafe);
+
+impl DisableInterruptGuard {
+    #[cfg_attr(smp, inline(always))]
+    #[cfg_attr(not(smp), inline)]
+    pub fn new() -> Self {
+        let old = mask_irqs();
+        // SAFETY: kernel IRQs are masked on this CPU.
+        unsafe { state() }.record_irq(old);
+        Self(NotThreadSafe)
+    }
+
+    /// A busy UP lock needs no depth change or deferred yield.
+    #[cfg(not(smp))]
+    #[inline(always)]
+    pub(super) fn try_lock_local(held: &Cell<bool>) -> Option<Self> {
+        let old = mask_irqs();
+        if held.get() {
+            // SAFETY: this restores the mask just saved on this CPU.
+            unsafe { arch::enable_local_irq_restore(old) };
+            return None;
+        }
+        held.set(true);
+        // SAFETY: kernel IRQs are masked on this CPU.
+        unsafe { state() }.record_irq(old);
+        Some(Self(NotThreadSafe))
     }
 }
 
-#[inline(always)]
-pub(crate) fn exit_irq() {
-    #[cfg(cortex_m)]
-    admit();
+impl Drop for DisableInterruptGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        #[cfg(cortex_m)]
+        admit();
 
-    let s = unsafe { state() };
-    let n = s.irq_depth.get();
-    assert!(n != 0, "unbalanced IRQ lease");
-    s.irq_depth.set(n - 1);
-    if n != 1 {
-        return;
-    }
-    let old = s.saved_irq_state.get();
-    let kick = s.take_pending_reschedule();
-    compiler_fence(Ordering::SeqCst);
-    unsafe { arch::enable_local_irq_restore(old) };
-    if kick {
-        crate::scheduler::yield_me_now_or_later();
+        // SAFETY: this guard owns a counted mask on its original CPU.
+        let s = unsafe { state() };
+        let n = s.irq_depth.get();
+        assert!(n != 0, "unbalanced IRQ lease");
+        s.irq_depth.set(n - 1);
+        if n != 1 {
+            return;
+        }
+        let old = s.saved_irq_state.get();
+        let kick = s.take_pending_reschedule();
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: the final owner restores the mask saved by the first.
+        unsafe { arch::enable_local_irq_restore(old) };
+        if kick {
+            crate::scheduler::yield_me_now_or_later();
+        }
     }
 }
 
 /// Keeps the current CPU in this execution context while permitting kernel IRQs.
+#[cfg(smp)]
 #[derive(Debug)]
 #[must_use]
 pub struct PreemptDisabled(NotSend);
 
+#[cfg(smp)]
 impl PreemptDisabled {
     #[inline(always)]
-    pub(crate) fn new() -> Self {
-        with_masked_state(|s, _| {
-            s.preempt_depth.set(
-                s.preempt_depth
-                    .get()
-                    .checked_add(1)
-                    .unwrap_or_else(|| invalid_context()),
-            );
-        });
-
+    pub(super) fn new() -> Self {
+        with_masked_state(|s, _| s.disable_preempt());
         Self(NotSend)
     }
 }
 
+#[cfg(smp)]
 impl Drop for PreemptDisabled {
     #[inline(always)]
     fn drop(&mut self) {
-        let kick = with_masked_state(|s, _| {
-            let remaining = s
-                .preempt_depth
-                .get()
-                .checked_sub(1)
-                .expect("unbalanced preemption lease");
-            s.preempt_depth.set(remaining);
-            s.take_pending_reschedule()
-        });
-        if kick {
+        if with_masked_state(|s, _| s.enable_preempt()) {
             crate::scheduler::yield_me_now_or_later();
         }
+    }
+}
+
+// On UP, serialize the busy bit with IRQ-side try_lock in the same short
+// masked interval as the depth update. IRQs may run during the payload borrow.
+#[cfg(not(smp))]
+#[inline(always)]
+pub(super) fn try_lock_preempt(held: &Cell<bool>) -> bool {
+    with_masked_state(|s, _| {
+        if held.get() {
+            return false;
+        }
+        s.disable_preempt();
+        held.set(true);
+        true
+    })
+}
+
+/// # Safety
+/// End exactly one successful `try_lock_preempt` on this CPU, with the same
+/// flag, after the last use of the protected data.
+#[cfg(not(smp))]
+#[inline(always)]
+pub(super) unsafe fn unlock_preempt(held: &Cell<bool>) {
+    if with_masked_state(|s, _| {
+        held.set(false);
+        s.enable_preempt()
+    }) {
+        crate::scheduler::yield_me_now_or_later();
     }
 }
 
@@ -244,10 +332,7 @@ pub(crate) unsafe fn with_saved_irq_flags<R>(f: impl FnOnce(usize) -> R) -> R {
         }
     }
 
-    #[cfg(cortex_m)]
-    admit();
-
-    let flags = RestoreFlags(arch::disable_local_irq_save());
+    let flags = RestoreFlags(mask_irqs());
     f(flags.0)
 }
 
@@ -285,6 +370,26 @@ pub(crate) fn assert_irqs_can_enable() {
     );
 }
 
+pub(crate) fn assert_can_suspend(queue_owns_irq: bool) {
+    let ok = with_masked_state(|s, old| {
+        let resume_mask = if queue_owns_irq {
+            s.saved_irq_state.get()
+        } else {
+            old
+        };
+        #[cfg(cortex_m)]
+        let resumes_enabled = resume_mask == 0;
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+        let resumes_enabled = resume_mask & (1 << 3) != 0;
+        #[cfg(target_arch = "aarch64")]
+        let resumes_enabled = resume_mask & (1 << 7) == 0;
+        s.irq_depth.get() == usize::from(queue_owns_irq)
+            && s.preempt_depth.get() == 0
+            && resumes_enabled
+    });
+    assert!(ok, "cannot suspend while other execution leases are held");
+}
+
 pub(crate) fn assert_can_switch() {
     assert!(
         !execution_guard_held(),
@@ -295,7 +400,7 @@ pub(crate) fn assert_can_switch() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::support::DisableInterruptGuard;
+    use crate::sync::SpinLock;
     use blueos_test_macro::test;
 
     #[test]
@@ -311,13 +416,26 @@ mod tests {
             });
         }
         assert!(arch::local_irq_enabled());
+
+        let semaphore = crate::sync::Semaphore::new();
+        assert!(semaphore.init(0));
+        let irq = DisableInterruptGuard::new();
+        assert!(defer_if_held());
+        semaphore.release();
+        assert_eq!(semaphore.count(), 1);
+        assert!(!arch::local_irq_enabled());
+        assert!(with_masked_state(|s, _| s.reschedule_pending.get()));
+        drop(irq);
+        assert!(arch::local_irq_enabled());
+        assert!(!with_masked_state(|s, _| s.reschedule_pending.get()));
     }
 
     #[test]
     fn test_cpu_local_guard_counts() {
+        let lock = SpinLock::new(());
         assert!(arch::local_irq_enabled());
         let irq = DisableInterruptGuard::new();
-        let preempt = PreemptDisabled::new();
+        let preempt = lock.lock();
         let inner = DisableInterruptGuard::new();
         drop(irq);
         assert!(!arch::local_irq_enabled());
@@ -330,7 +448,7 @@ mod tests {
         assert!(!with_masked_state(|s, _| s.reschedule_pending.get()));
 
         let irq = DisableInterruptGuard::new();
-        let preempt = PreemptDisabled::new();
+        let preempt = lock.lock();
         assert!(defer_if_held());
         drop(preempt);
         assert!(!arch::local_irq_enabled());

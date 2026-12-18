@@ -24,7 +24,7 @@ use blueos::{
     scheduler,
     scheduler::{wait_queue, wait_queue::WaitEntry, InsertToEnd},
     support::DisableInterruptGuard,
-    sync::SpinLock,
+    sync::SpinLockIrq,
     thread::{Entry, Stack, ThreadNode, SUSPENDED},
     time::Tick,
     types::{Arc, ThreadPriority},
@@ -178,12 +178,12 @@ impl SchedulerImplementation for BkScheduler {
 /// The kernel's `WaitQueue` (`Ilist<WaitEntry, OffsetOfWait>`) is an intrusive linked list.
 /// The queue is shared by task and ISR wake paths, so all intrusive-list access
 /// must use the same IRQ-safe lock.
-struct EspWaitQueue(SpinLock<wait_queue::WaitQueue>);
+struct EspWaitQueue(SpinLockIrq<wait_queue::WaitQueue>);
 
 impl WaitQueueImplementation for EspWaitQueue {
     fn create() -> WaitQueuePtr {
-        let wq = Box::new(EspWaitQueue(SpinLock::new(wait_queue::WaitQueue::new())));
-        wq.0.irqsave_lock().init();
+        let wq = Box::new(EspWaitQueue(SpinLockIrq::new(wait_queue::WaitQueue::new())));
+        wq.0.lock().init();
         let ptr = Box::into_raw(wq);
         NonNull::new(ptr as *mut ()).unwrap()
     }
@@ -198,20 +198,20 @@ impl WaitQueueImplementation for EspWaitQueue {
         let this = unsafe { &*(queue.as_ptr() as *const EspWaitQueue) };
         let this_thread = scheduler::current_thread();
         let deadline = deadline_instant.map(Tick::from_micros).unwrap_or(Tick::MAX);
-        let mut w = this.0.irqsave_lock();
+        let mut w = this.0.lock();
         with_iou!(|borrowed_wait_entry| {
             let mut wait_entry = WaitEntry::new(this_thread.clone());
             borrowed_wait_entry =
                 wait_queue::insert(&mut w, &mut wait_entry, InsertToEnd::MODE).unwrap();
             let _ = scheduler::suspend_me_until(deadline, Some(w));
-            w = this.0.irqsave_lock();
+            w = this.0.lock();
             borrowed_wait_entry = w.pop(borrowed_wait_entry).unwrap();
         });
     }
 
     unsafe fn notify(queue: WaitQueuePtr) {
         let this = unsafe { &*(queue.as_ptr() as *const EspWaitQueue) };
-        let w = this.0.irqsave_lock();
+        let w = this.0.lock();
         let mut woke = false;
         for entry in w.iter() {
             let t = entry.thread.clone();
@@ -228,7 +228,7 @@ impl WaitQueueImplementation for EspWaitQueue {
 
     unsafe fn notify_from_isr(queue: WaitQueuePtr, mut higher_prio_task_waken: Option<&mut bool>) {
         let this = unsafe { &*(queue.as_ptr() as *const EspWaitQueue) };
-        let w = this.0.irqsave_lock();
+        let w = this.0.lock();
         let mut woke = false;
         for entry in w.iter() {
             let t = entry.thread.clone();

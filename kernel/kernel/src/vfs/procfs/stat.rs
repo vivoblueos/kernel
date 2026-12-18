@@ -116,14 +116,12 @@ fn format_cpu_time() -> String {
         for cpu_id in 0..NUM_CORES {
             let idle_thread = scheduler::get_idle_thread(cpu_id);
             #[cfg(thread_stats)]
+            let stats = idle_thread.stats();
+            #[cfg(thread_stats)]
             let idle_cycle = if idle_thread.state() == thread::RUNNING {
-                running_idle_cycles(
-                    idle_thread.get_cycles(),
-                    total_cycle,
-                    idle_thread.start_cycles(),
-                )
+                running_idle_cycles(stats.get_cycles(), total_cycle, stats.start_cycles())
             } else {
-                idle_thread.get_cycles()
+                stats.get_cycles()
             };
             #[cfg(not(thread_stats))]
             let idle_cycle = 0;

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::sync::spinlock::SpinLock;
+use crate::sync::spinlock::SpinLockIrq;
 use allocator_crate::{slab::SlabHeap as Slab, MemoryInfo};
 use core::{alloc::Layout, ptr::NonNull};
 
@@ -29,7 +29,7 @@ pub struct SlabHeap<
     const S512: usize,
     const S1024: usize,
 > {
-    heap: SpinLock<Slab<S8, S16, S32, S64, S96, S128, S192, S256, S512, S1024>>,
+    heap: SpinLockIrq<Slab<S8, S16, S32, S64, S96, S128, S192, S256, S512, S1024>>,
 }
 
 impl<
@@ -48,7 +48,7 @@ impl<
     // Create a new UNINITIALIZED heap allocator
     pub const fn new() -> Self {
         SlabHeap {
-            heap: SpinLock::new(
+            heap: SpinLockIrq::new(
                 Slab::<S8, S16, S32, S64, S96, S128, S192, S256, S512, S1024>::new(),
             ),
         }
@@ -57,27 +57,27 @@ impl<
     // Initializes the heap
     // Safety: the memory start address and size must be valid.
     pub unsafe fn init(&self, start_addr: usize, size: usize) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         unsafe { heap.init(start_addr, size) };
     }
 
     // try to allocate memory with the given layout
     pub fn alloc(&self, layout: Layout) -> Option<NonNull<u8>> {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         heap.allocate(&layout)
     }
 
     // deallocate the memory pointed by ptr with the given layout
     // Safety: the ptr must be a valid pointer.
     pub unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         unsafe { heap.deallocate(NonNull::new_unchecked(ptr), &layout) };
     }
 
     // deallocate the memory pointed by ptr with out align
     // Safety: the ptr must be a valid pointer.
     pub unsafe fn deallocate_unknown_align(&self, ptr: *mut u8) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         unsafe { heap.deallocate_unknown_align(NonNull::new_unchecked(ptr)) };
     }
 
@@ -90,7 +90,7 @@ impl<
         new_size: usize,
     ) -> Option<NonNull<u8>> {
         let new_layout = Layout::from_size_align(new_size, layout.align()).ok()?;
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         unsafe { heap.reallocate(NonNull::new_unchecked(ptr), &new_layout) }
     }
 
@@ -101,13 +101,13 @@ impl<
         ptr: *mut u8,
         new_size: usize,
     ) -> Option<NonNull<u8>> {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         unsafe { heap.reallocate_unknown_align(NonNull::new_unchecked(ptr), new_size) }
     }
 
     // Retrieves various statistics about the current state of the heap's memory usage.
     pub fn memory_info(&self) -> MemoryInfo {
-        let heap = self.heap.irqsave_lock();
+        let heap = self.heap.lock();
         MemoryInfo {
             total: heap.total(),
             used: heap.allocated(),
@@ -116,7 +116,7 @@ impl<
     }
 
     pub fn sys_memory_info(&self) -> MemoryInfo {
-        let heap = self.heap.irqsave_lock();
+        let heap = self.heap.lock();
         MemoryInfo {
             total: heap.total() - heap.slab_total_size,
             used: heap.system_allocator.allocated() - heap.slab_total_size,
@@ -125,7 +125,7 @@ impl<
     }
 
     pub fn slab_memory_info(&self) -> MemoryInfo {
-        let heap = self.heap.irqsave_lock();
+        let heap = self.heap.lock();
         MemoryInfo {
             total: heap.slab_total_size,
             used: heap.allocated() + heap.slab_total_size - heap.system_allocator.allocated(),
@@ -137,7 +137,7 @@ impl<
         // Static slab doesn't support detailed stats, just print basic info
         let (total, used);
         {
-            let heap = self.heap.irqsave_lock();
+            let heap = self.heap.lock();
             total = heap.total();
             used = heap.allocated();
         }
@@ -145,18 +145,18 @@ impl<
     }
 
     pub fn size_of_allocation(&self, ptr: NonNull<u8>) -> usize {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         heap.size_of_allocation(ptr).unwrap_or(0)
     }
 
     pub fn get_max_free_block_size(&self) -> usize {
-        let heap = self.heap.irqsave_lock();
+        let heap = self.heap.lock();
         heap.get_max_free_block_size()
     }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// DynamicSlabHeap — SpinLock wrapper (mirrors SlabHeap pattern above)
+// DynamicSlabHeap — SpinLockIrq wrapper (mirrors SlabHeap pattern above)
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[cfg(allocator = "slab_dynamic")]
@@ -218,7 +218,7 @@ type DynHeap = RawDynHeap;
 
 #[cfg(allocator = "slab_dynamic")]
 pub struct DynamicSlabHeap {
-    heap: SpinLock<DynHeap>,
+    heap: SpinLockIrq<DynHeap>,
 }
 
 #[cfg(allocator = "slab_dynamic")]
@@ -230,35 +230,35 @@ impl DynamicSlabHeap {
         let heap = RawDynHeap::new();
 
         DynamicSlabHeap {
-            heap: SpinLock::new(heap),
+            heap: SpinLockIrq::new(heap),
         }
     }
 
     /// # Safety
     /// `start_addr..start_addr+size` must be valid, exclusively owned, writable memory.
     pub unsafe fn init(&self, start_addr: usize, size: usize) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         // SAFETY: The caller supplies the persistent backing range and ensures
         // the selected backend owns all memory it can allocate from that range.
         unsafe { heap.init(start_addr, size) };
     }
 
     pub fn alloc(&self, layout: Layout) -> Option<NonNull<u8>> {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         heap.allocate(&layout)
     }
 
     /// # Safety
     /// `ptr` must have been returned by `alloc` on this heap.
     pub unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         unsafe { heap.deallocate(NonNull::new_unchecked(ptr), &layout) };
     }
 
     /// # Safety
     /// `ptr` must have been returned by `alloc` on this heap.
     pub unsafe fn deallocate_unknown_align(&self, ptr: *mut u8) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         unsafe { heap.deallocate_unknown_align(NonNull::new_unchecked(ptr)) };
     }
 
@@ -271,7 +271,7 @@ impl DynamicSlabHeap {
         new_size: usize,
     ) -> Option<NonNull<u8>> {
         let new_layout = Layout::from_size_align(new_size, layout.align()).ok()?;
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         unsafe { heap.reallocate(NonNull::new_unchecked(ptr), &new_layout) }
     }
 
@@ -282,12 +282,12 @@ impl DynamicSlabHeap {
         ptr: *mut u8,
         new_size: usize,
     ) -> Option<NonNull<u8>> {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         unsafe { heap.reallocate_unknown_align(NonNull::new_unchecked(ptr), new_size) }
     }
 
     pub fn memory_info(&self) -> allocator_crate::MemoryInfo {
-        let heap = self.heap.irqsave_lock();
+        let heap = self.heap.lock();
         allocator_crate::MemoryInfo {
             total: heap.total(),
             used: heap.allocated(),
@@ -296,12 +296,12 @@ impl DynamicSlabHeap {
     }
 
     pub fn size_of_allocation(&self, ptr: NonNull<u8>) -> usize {
-        let heap = self.heap.irqsave_lock();
+        let heap = self.heap.lock();
         heap.size_of_allocation(ptr).unwrap_or(0)
     }
 
     pub fn get_max_free_block_size(&self) -> usize {
-        let heap = self.heap.irqsave_lock();
+        let heap = self.heap.lock();
         heap.get_max_free_block_size()
     }
 
@@ -309,7 +309,7 @@ impl DynamicSlabHeap {
         use crate::kprintln;
 
         let (data, pool_total, pool_max) = {
-            let heap = self.heap.irqsave_lock();
+            let heap = self.heap.lock();
             heap.get_slab_stat()
         };
 
@@ -332,7 +332,7 @@ impl DynamicSlabHeap {
     /// Used in tests for accurate memory leak detection.
     #[cfg(allocator = "slab_dynamic")]
     pub fn reclaim_page_pool(&self) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         heap.reclaim_page_pool();
     }
 
@@ -340,7 +340,7 @@ impl DynamicSlabHeap {
     /// Can be called by idle thread for proactive memory reclaim.
     #[cfg(allocator = "slab_dynamic")]
     pub fn check_memory_pressure(&self) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         heap.check_memory_pressure();
     }
 }

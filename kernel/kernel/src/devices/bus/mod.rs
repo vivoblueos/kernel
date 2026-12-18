@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::sync::SpinLock;
-use alloc::boxed::Box;
-use blueos_infra::tinyarc::TinyArc;
+use super::{io_lock::DeviceLock, DeviceData};
+use alloc::sync::Arc;
 
-pub struct BusWrapper<B: BusInterface>(pub(crate) TinyArc<SpinLock<B>>);
+pub struct BusWrapper<B: BusInterface>(pub(crate) Arc<DeviceLock<B>>);
 
 impl<B: BusInterface> Clone for BusWrapper<B> {
     fn clone(&self) -> Self {
@@ -25,34 +24,18 @@ impl<B: BusInterface> Clone for BusWrapper<B> {
 }
 
 pub struct Bus<B: BusInterface> {
-    devices: SpinLock<super::DeviceList>,
-    // FIXME: SpinLock is not a efficient way to protect bus interface
+    devices: &'static [&'static DeviceData],
     pub intf: BusWrapper<B>,
 }
-
-unsafe impl<B: BusInterface> Send for Bus<B> {}
-unsafe impl<B: BusInterface> Sync for Bus<B> {}
 
 pub trait BusInterface: Sized {}
 
 impl<B: BusInterface> Bus<B> {
-    pub fn new(intf: B) -> Self {
+    pub fn new(intf: B, devices: &'static [&'static DeviceData]) -> Self {
         Self {
-            devices: SpinLock::new(super::DeviceList::new()),
-            intf: BusWrapper(TinyArc::new(SpinLock::new(intf))),
+            devices,
+            intf: BusWrapper(Arc::new(DeviceLock::new(intf))),
         }
-    }
-
-    /// # Safety
-    ///
-    /// The caller must ensure limited number of devices are registered to the bus,
-    /// and the devices won't be unregistered.
-    pub fn register_device(&self, dev: &'static super::DeviceData) -> crate::drivers::Result<()> {
-        let mut devices = self.devices.write();
-
-        let device_node = Box::leak(Box::new(super::DeviceDataNode::new(dev)));
-        super::DeviceList::insert_after(&mut devices, &mut device_node.node);
-        Ok(())
     }
 
     pub fn probe_driver<
@@ -60,16 +43,57 @@ impl<B: BusInterface> Bus<B> {
         M: crate::drivers::DriverModule<B, Data = T>,
     >(
         &self,
-        dev: &M,
+        _module: &M,
     ) -> crate::drivers::Result<T> {
-        let devices = self.devices.read();
-        let it = super::DeviceListIterator::new(&devices, None);
-        for node in it {
-            if let Ok(driver) = M::probe(unsafe { node.as_ref() }.owner().data) {
+        // Registration used to prepend each device. Keep last-listed-first probing.
+        for device in self.devices.iter().rev() {
+            if let Ok(driver) = M::probe(device) {
                 return Ok(driver);
             }
         }
 
         Err(crate::error::code::ENODEV)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{scheduler, sync, thread, time::Tick};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[blueos_test_macro::test]
+    fn shared_bus_transaction_allows_sleep_and_serializes_waiters() {
+        struct Controller(u32);
+        impl BusInterface for Controller {}
+
+        let bus = Bus::new(Controller(0), &[]);
+        let done = alloc::sync::Arc::new(AtomicUsize::new(0));
+        let mut first = bus.intf.0.lock();
+        first.0 = 1;
+        let peer = bus.intf.clone();
+        let worker_done = done.clone();
+        let worker = thread::spawn(move || {
+            let mut second = peer.0.lock();
+            assert_eq!(second.0, 2);
+            second.0 = 3;
+            drop(second);
+            worker_done.store(1, Ordering::Release);
+            sync::wake(&worker_done);
+        })
+        .unwrap();
+
+        let deadline = Tick::after(Tick(100));
+        scheduler::suspend_me_for::<()>(Tick(1), None);
+        while worker.state() != thread::SUSPENDED {
+            assert!(!deadline.is_elapsed(), "device waiter did not block");
+            scheduler::suspend_me_for::<()>(Tick(1), None);
+        }
+        assert!(!sync::execution_guard_held());
+        assert_eq!(first.0, 1);
+        first.0 = 2;
+        drop(first);
+        sync::wait_until(1, &done);
+        assert_eq!(bus.intf.0.lock().0, 3);
     }
 }
