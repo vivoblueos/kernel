@@ -22,7 +22,7 @@
 use super::{FrameAllocator, FrameDeallocationError, FrameStats, FrameUsage};
 use crate::{
     mm::{kernel_phys_to_virt, memory_bank::MemoryRegion, paging::PageFormat, PhysicalAddress},
-    sync::SpinLock,
+    sync::SpinLockIrq,
 };
 use core::ptr::addr_of_mut;
 
@@ -61,7 +61,7 @@ struct AllocatorState {
 /// the kernel, metadata, or other live objects must not be marked free.
 /// Independently constructed allocators must own disjoint backing memory.
 pub struct FirstFitFrameAllocator {
-    state: SpinLock<Option<AllocatorState>>,
+    state: SpinLockIrq<Option<AllocatorState>>,
 }
 
 static FIRST_FIT: FirstFitFrameAllocator = FirstFitFrameAllocator::new();
@@ -69,7 +69,7 @@ static FIRST_FIT: FirstFitFrameAllocator = FirstFitFrameAllocator::new();
 impl FirstFitFrameAllocator {
     pub const fn new() -> Self {
         Self {
-            state: SpinLock::new(None),
+            state: SpinLockIrq::new(None),
         }
     }
 
@@ -114,7 +114,7 @@ impl FirstFitFrameAllocator {
             }
         }
 
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         if state.is_some() {
             return None;
         }
@@ -145,7 +145,7 @@ impl FirstFitFrameAllocator {
     }
 
     pub fn usage(&self) -> Option<FrameUsage> {
-        let state = self.state.irqsave_lock();
+        let state = self.state.lock();
         let state = state.as_ref()?;
         Some(FrameUsage::new(
             state.states.len() - state.free,
@@ -155,7 +155,7 @@ impl FirstFitFrameAllocator {
 
     /// Snapshot the physical frame counts under the allocator lock.
     pub fn frame_stats(&self) -> Option<FrameStats> {
-        let state = self.state.irqsave_lock();
+        let state = self.state.lock();
         let state = state.as_ref()?;
         Some(FrameStats {
             total: state.states.len(),
@@ -168,7 +168,7 @@ impl FirstFitFrameAllocator {
 
     /// Return the longest contiguous free run, in pages.
     pub fn largest_free_run(&self) -> Option<usize> {
-        let state = self.state.irqsave_lock();
+        let state = self.state.lock();
         let state = state.as_ref()?;
         let mut largest = 0;
         let mut run = 0;
@@ -202,7 +202,7 @@ impl FirstFitFrameAllocator {
         count: usize,
         align_pages: usize,
     ) -> Option<PhysicalAddress> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         let state = state.as_mut()?;
         if count == 0 || count > state.free || !align_pages.is_power_of_two() {
             return None;
@@ -265,7 +265,7 @@ impl FirstFitFrameAllocator {
         frame: PhysicalAddress,
         count: usize,
     ) -> Result<(), FrameDeallocationError> {
-        let mut state = self.state.irqsave_lock();
+        let mut state = self.state.lock();
         let state = state
             .as_mut()
             .ok_or(FrameDeallocationError::NotInitialized)?;
@@ -315,7 +315,7 @@ impl FirstFitFrameAllocator {
     /// Clearing finishes before ownership is returned to the caller.
     pub fn alloc_zeroed_frame(&self) -> Option<FrameAllocation<'_>> {
         let frame = self.alloc_owned_frames(1)?;
-        let page_size = self.state.irqsave_lock().as_ref()?.page_size;
+        let page_size = self.state.lock().as_ref()?.page_size;
         let ptr = kernel_phys_to_virt(frame.start).into_raw() as *mut u8;
         // SAFETY: init guarantees writable direct-map backing; frame owns it.
         unsafe { ptr.write_bytes(0, page_size) };

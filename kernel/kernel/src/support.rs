@@ -12,14 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub use crate::sync::local_context::DisableInterruptGuard;
 use crate::{
     arch,
-    sync::{
-        local_context,
-        spinlock::{SpinLock, SpinLockGuard},
-    },
+    sync::spinlock::{SpinLockIrq, SpinLockIrqGuard},
     thread::ThreadNode,
-    types::{Arc, ArcList, AtomicUint, IntrusiveAdapter, NotThreadSafe, Uint},
+    types::{Arc, ArcList, AtomicUint, IntrusiveAdapter, Uint},
 };
 pub use blueos_infra::storage::Storage;
 use core::{
@@ -28,27 +26,6 @@ use core::{
     ptr::NonNull,
     sync::atomic::{compiler_fence, AtomicUsize, Ordering},
 };
-
-/// One CPU-local, counted mask of kernel interrupts. A borrow proves the mask
-/// stays active. The last owner restores the state saved by the first.
-#[derive(Debug)]
-#[must_use]
-pub struct DisableInterruptGuard(NotThreadSafe);
-
-impl DisableInterruptGuard {
-    #[inline(always)]
-    pub fn new() -> Self {
-        local_context::enter_irq();
-        Self(NotThreadSafe)
-    }
-}
-
-impl Drop for DisableInterruptGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        local_context::exit_irq();
-    }
-}
 
 #[derive(Default, Copy, Debug, Clone)]
 pub(crate) struct Region {
@@ -258,7 +235,7 @@ impl Drop for PerCpuVarAccessGuard {
 }
 
 pub struct ArcBufferingQueue<T: Sized, A: IntrusiveAdapter<T>, const N: usize> {
-    queues: [SpinLock<ArcList<T, A>>; N],
+    queues: [SpinLockIrq<ArcList<T, A>>; N],
     active: AtomicUint,
 }
 
@@ -272,7 +249,7 @@ impl<T: Sized, A: IntrusiveAdapter<T>, const N: usize> ArcBufferingQueue<T, A, N
     #[inline]
     pub const fn new() -> Self {
         Self {
-            queues: [const { SpinLock::new(ArcList::new()) }; N],
+            queues: [const { SpinLockIrq::new(ArcList::new()) }; N],
             active: AtomicUint::new(0),
         }
     }
@@ -291,16 +268,16 @@ impl<T: Sized, A: IntrusiveAdapter<T>, const N: usize> ArcBufferingQueue<T, A, N
 
     #[inline]
     #[allow(clippy::unnecessary_cast)]
-    pub fn advance_active_queue(&self) -> SpinLockGuard<'_, ArcList<T, A>> {
+    pub fn advance_active_queue(&self) -> SpinLockIrqGuard<'_, ArcList<T, A>> {
         let i = self.active.fetch_add(1, Ordering::AcqRel) as usize;
-        self.queues[i % N].irqsave_lock()
+        self.queues[i % N].lock()
     }
 
     #[inline]
     #[allow(clippy::unnecessary_cast)]
-    pub fn get_active_queue(&self) -> SpinLockGuard<'_, ArcList<T, A>> {
+    pub fn get_active_queue(&self) -> SpinLockIrqGuard<'_, ArcList<T, A>> {
         let i = self.active.load(Ordering::Acquire) as usize;
-        self.queues[i % N].irqsave_lock()
+        self.queues[i % N].lock()
     }
 }
 
@@ -308,12 +285,11 @@ pub trait Init {
     fn init(&mut self) -> bool;
 }
 
+/// Storage indexed by CPU. Sharing requires `T: Sync` because `get` allows
+/// any caller to access any slot.
 pub struct PerCpu<T: Sized, const N: usize> {
     data: [T; N],
 }
-
-unsafe impl<T: Sized, const N: usize> Send for PerCpu<T, N> {}
-unsafe impl<T: Sized, const N: usize> Sync for PerCpu<T, N> {}
 
 impl<T: Sized, const N: usize> PerCpu<T, N> {
     pub const fn new(data: [T; N]) -> Self {

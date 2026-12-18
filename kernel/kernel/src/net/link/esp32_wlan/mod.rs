@@ -307,8 +307,7 @@ extern "C" fn wifi_inner_init() {
 
 impl Esp32WlanLink {
     pub fn new() -> Self {
-        static mut WIFI_INIT_STORAGE: SystemThreadStorage =
-            SystemThreadStorage::new(ThreadKind::Normal);
+        static mut WIFI_INIT_STORAGE: SystemThreadStorage = SystemThreadStorage::new();
         static mut WIFI_INIT: MaybeUninit<ThreadNode> = MaybeUninit::zeroed();
 
         // Spawn a thread to initialize the Wi-Fi API adapter and start the Wi-Fi.

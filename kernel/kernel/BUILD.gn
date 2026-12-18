@@ -133,6 +133,36 @@ if (_exec_app_embed_enabled) {
       get_label_info(_launcher_label, "root_out_dir") + "/bin/exec_launcher"
 }
 
+# Opt-in benchmark images for the UP and SMP QEMU reference boards.
+if (syscall_mode == "swi" &&
+    (board == "qemu_mps2_an385" || board == "qemu_virt64_aarch64")) {
+  build_rust("semaphore_bench") {
+    testonly = true
+    crate_type = "bin"
+    sources = [ "benches/semaphore.rs" ]
+    configs += [ "//build/boards/${board}:kernel_config" ]
+    deps = board_deps + [
+             ":blueos",
+             "//kernel/rsrt",
+             "//libs/libc",
+             "//libs/librs",
+           ]
+    linker_script = default_linker_script
+  }
+
+  gen_qemu_runner("semaphore_bench_runner") {
+    testonly = true
+    semihosting = true
+    img = ":semaphore_bench"
+    qemu = qemu_exe
+    machine = qemu_machine
+    qemu_args = qemu_extra_args
+    net_args = qemu_net_args
+    block_img = "semaphore_bench_block.img"
+    block_args = qemu_block_args
+  }
+}
+
 build_rust("kernel_unittest") {
   testonly = true
   crate_name = "kernel_unittest"

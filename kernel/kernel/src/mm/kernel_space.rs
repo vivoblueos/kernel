@@ -25,7 +25,7 @@ use super::{
     },
     MemAttribute, MemFlags, MemType, PhysicalAddress,
 };
-use crate::{arch::page::PageEntry, sync::SpinLock};
+use crate::{arch::page::PageEntry, sync::SpinLockIrq};
 use spin::Once;
 
 // Disjoint image, boot-data, available RAM and MMIO regions prepared at boot.
@@ -41,7 +41,7 @@ static KERNEL_SPACE: Once<KernelAddressSpace> = Once::new();
 #[must_use]
 pub struct KernelAddressSpace {
     regions: [Option<Vma>; REGION_COUNT],
-    mapper: SpinLock<PageMapper<&'static FirstFitFrameAllocator, PageEntry>>,
+    mapper: SpinLockIrq<PageMapper<&'static FirstFitFrameAllocator, PageEntry>>,
 }
 
 impl KernelAddressSpace {
@@ -50,13 +50,13 @@ impl KernelAddressSpace {
     }
 
     pub fn root_address(&self) -> PhysicalAddress {
-        self.mapper.irqsave_lock().root_address()
+        self.mapper.lock().root_address()
     }
 
     #[cfg(test)]
     pub(crate) fn leaf_descriptor(&self, addr: usize) -> Option<usize> {
         self.find_region(addr)?;
-        self.mapper.irqsave_lock().leaf_descriptor(addr)
+        self.mapper.lock().leaf_descriptor(addr)
     }
 
     pub fn find_region(&self, addr: usize) -> Option<Vma> {
@@ -74,7 +74,7 @@ impl KernelAddressSpace {
         // A root-table walk alone cannot distinguish the TTBR0 and TTBR1
         // halves. Only static regions or the reserved heap window are valid.
         self.find_region(addr)?;
-        self.mapper.irqsave_lock().translate(addr)
+        self.mapper.lock().translate(addr)
     }
 
     pub(crate) fn map_heap(&self, start: usize, pages: usize) -> Result<(), &'static str> {
@@ -87,7 +87,7 @@ impl KernelAddressSpace {
         }
         // SAFETY: page source exclusively reserves this unmapped VA interval.
         unsafe {
-            self.mapper.irqsave_lock().map_owned_range(
+            self.mapper.lock().map_owned_range(
                 super::VirtualAddress::new(start),
                 len,
                 MemAttribute {
@@ -106,7 +106,7 @@ impl KernelAddressSpace {
         let len = pages.checked_mul(PageEntry::PAGE_SIZE).expect("heap size");
         assert!(start >= HEAP_START && start.checked_add(len).is_some_and(|end| end <= HEAP_END));
         unsafe {
-            self.mapper.irqsave_lock().release_owned_range(
+            self.mapper.lock().release_owned_range(
                 super::VirtualAddress::new(start),
                 len,
                 crate::arch::mmu::sync_kernel_mappings,
@@ -135,7 +135,7 @@ impl KernelAddressSpace {
             .into_raw()
             .checked_add(len)
             .ok_or("kernel mapping overflow")?;
-        self.mapper.irqsave_lock().map_range(
+        self.mapper.lock().map_range(
             virt,
             start,
             len,
@@ -182,7 +182,7 @@ pub(crate) fn init_kernel_space(regions: &[MemoryRegion]) -> Result<(), &'static
         let mapper = unsafe { PageMapper::create(allocator)? };
         let mut space = KernelAddressSpace {
             regions: [None; REGION_COUNT],
-            mapper: SpinLock::new(mapper),
+            mapper: SpinLockIrq::new(mapper),
         };
         for region in regions {
             let end = region
@@ -199,7 +199,7 @@ pub(crate) fn init_kernel_space(regions: &[MemoryRegion]) -> Result<(), &'static
         }
         // Retain the completed tables permanently before publishing them for
         // activation by each CPU during board initialization.
-        space.mapper.irqsave_lock().retain_tables();
+        space.mapper.lock().retain_tables();
         Ok(space)
     })?;
     Ok(())
@@ -266,7 +266,7 @@ mod tests {
             unsafe { space.release_heap(start, 1) };
             space
                 .mapper
-                .irqsave_lock()
+                .lock()
                 .map_range(
                     super::super::VirtualAddress::new(start),
                     replacement,

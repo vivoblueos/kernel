@@ -15,7 +15,6 @@
 // Implement a lock based on UnsafeCell to optimize performance on single core.
 // The APIs of this lock should be compatible with that in tinyrwlock.
 
-use crate::intrusive::Adapter;
 use core::{
     cell::UnsafeCell,
     marker::PhantomData,
@@ -113,38 +112,6 @@ unsafe impl<T: ?Sized + Send + Sync> Send for NoLockWriteGuard<'_, T> {}
 unsafe impl<T: ?Sized + Send + Sync> Sync for NoLockWriteGuard<'_, T> {}
 unsafe impl<T: ?Sized + Sync> Send for NoLockReadGuard<'_, T> {}
 unsafe impl<T: ?Sized + Sync> Sync for NoLockReadGuard<'_, T> {}
-
-#[derive(Default, Debug)]
-pub struct INoLock<T: Sized, A: Adapter<T>> {
-    lock: NoLock<()>,
-    _a: PhantomData<(T, A)>,
-}
-
-impl<T: Sized, A: Adapter<T>> INoLock<T, A> {
-    #[inline]
-    pub const fn new() -> Self {
-        Self {
-            lock: NoLock::new(()),
-            _a: PhantomData,
-        }
-    }
-
-    #[inline]
-    fn this_mut(&self) -> &mut T {
-        let ptr = (&raw const *self).cast::<u8>().cast_mut();
-        let base = unsafe { ptr.sub(A::offset()) as *mut T };
-        unsafe { &mut *base }
-    }
-
-    #[inline]
-    pub fn write(&self) -> NoLockWriteGuard<'_, T> {
-        let inner = self.this_mut() as *mut T;
-        NoLockWriteGuard {
-            inner,
-            _a: PhantomData,
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
