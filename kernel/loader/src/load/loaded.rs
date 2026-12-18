@@ -49,6 +49,11 @@ impl<A: ImageMapping> LoadedImage<A> {
         &self.allocation
     }
 
+    /// Transfer the finalized mapping to its runtime owner.
+    pub fn into_allocation(self) -> A {
+        self.allocation
+    }
+
     /// Runtime entry address. Executable requests always return Some, even
     /// when the runtime address is zero; a shared object may have no entry.
     pub const fn entry(&self) -> Option<TargetAddress> {
@@ -71,10 +76,6 @@ impl<A: ImageMapping> LoadedImage<A> {
     pub fn protection_level(&self) -> ProtectionLevel {
         self.allocation.protection_level()
     }
-
-    pub(crate) fn into_allocation(self) -> A {
-        self.allocation
-    }
 }
 
 /// Owns both mappings and describes the entry point for process startup.
@@ -92,6 +93,16 @@ impl<A: ImageMapping> LoadedExecutable<A> {
     /// CPU entry point, which is in the interpreter when PT_INTERP is present.
     pub const fn entry(&self) -> TargetAddress {
         self.entry
+    }
+
+    /// Let the host publish both mappings after the loader finished them.
+    /// The callback runs for the executable first and the interpreter last.
+    pub fn publish<E>(&self, mut publish: impl FnMut(&A) -> Result<(), E>) -> Result<(), E> {
+        publish(&self._executable)?;
+        if let Some(interpreter) = &self._interpreter {
+            publish(interpreter)?;
+        }
+        Ok(())
     }
 
     /// Main program entry for AT_ENTRY.

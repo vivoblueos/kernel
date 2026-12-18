@@ -15,7 +15,7 @@
 //! The kernel shared virtual address space and permanent page tables.
 
 use super::{
-    address_space::Vma,
+    address_space::vma::Vma,
     kernel_phys_to_virt,
     memory_bank::MemoryRegion,
     paging::{
@@ -67,7 +67,7 @@ impl KernelAddressSpace {
             .iter()
             .flatten()
             .find(|region| region.contains(addr))
-            .copied()
+            .cloned()
     }
 
     pub fn translate(&self, addr: usize) -> Option<PhysicalAddress> {
@@ -181,7 +181,7 @@ pub(crate) fn init_kernel_space(regions: &[MemoryRegion]) -> Result<(), &'static
         // and these tables are retained permanently by KERNEL_SPACE.
         let mapper = unsafe { PageMapper::create(allocator)? };
         let mut space = KernelAddressSpace {
-            regions: [None; REGION_COUNT],
+            regions: [const { None }; REGION_COUNT],
             mapper: SpinLock::new(mapper),
         };
         for region in regions {
@@ -261,16 +261,17 @@ mod tests {
             phase.store(4 * iteration + 1, Ordering::Release);
             wait(&phase, 4 * iteration + 2);
             let old = space.translate(start).unwrap();
-            let replacement = FirstFitFrameAllocator::instance().alloc_frame().unwrap();
-            assert_ne!(old, replacement);
+            let replacement = FirstFitFrameAllocator::instance()
+                .alloc_owned_frame()
+                .unwrap();
+            assert_ne!(old, replacement.address());
             unsafe { space.release_heap(start, 1) };
             space
                 .mapper
                 .irqsave_lock()
-                .map_range(
+                .map_owned_frame(
                     super::super::VirtualAddress::new(start),
                     replacement,
-                    PageEntry::PAGE_SIZE,
                     MemAttribute {
                         flags: MemFlags::READ | MemFlags::WRITE | MemFlags::GLOBAL,
                         memory_type: MemType::Normal(super::super::CachePolicy::WriteBack),
