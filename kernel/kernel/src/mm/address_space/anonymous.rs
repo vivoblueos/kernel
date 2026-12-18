@@ -48,7 +48,7 @@ impl AddressSpace {
     }
 
     pub(crate) fn resolve_page_fault(&self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
-        self.state.irqsave_lock().resolve_page_fault(fault)
+        self.state.lock().resolve_page_fault(fault)
     }
 }
 
@@ -222,7 +222,7 @@ mod tests {
         parent.release_image(start, 2 * p);
         parent.write_image(end - 1, &[0xa5]).unwrap();
         parent.resolve_page_fault(&last).unwrap();
-        assert_eq!(parent.state.irqsave_lock().anonymous_pages.len(), 1);
+        assert_eq!(parent.state.lock().anonymous_pages.len(), 1);
 
         // The ordinary reservation carries no backing and is not part of this fork.
         parent.remove(2 * p).unwrap();
@@ -234,7 +234,7 @@ mod tests {
         child.write_image(end - 1, &[1]).unwrap();
         parent.read_image(end - 1, &mut byte).unwrap();
         assert_eq!(byte, [0xa5]);
-        assert_eq!(child.state.irqsave_lock().anonymous_pages.len(), 1);
+        assert_eq!(child.state.lock().anonymous_pages.len(), 1);
         child
             .resolve_page_fault(&translation(start, FaultAccess::Read))
             .unwrap();
@@ -266,7 +266,7 @@ mod tests {
         }
         start.wait();
         done.wait();
-        let state = space.state.irqsave_lock();
+        let state = space.state.lock();
         assert_eq!(state.anonymous_pages.as_slice(), &[base]);
         assert!(state.mapper.translate(base).is_some());
     }

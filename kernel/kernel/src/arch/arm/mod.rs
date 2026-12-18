@@ -618,6 +618,7 @@ pub extern "C" fn disable_irq_when_retiring() {
 
 #[coverage(off)]
 #[cfg_attr(debug, inline(never))]
+#[cfg_attr(not(debug), inline(always))]
 pub extern "C" fn disable_local_irq_save() -> usize {
     let old: usize;
     unsafe {
@@ -640,6 +641,7 @@ pub extern "C" fn disable_local_irq_save() -> usize {
 
 #[coverage(off)]
 #[cfg_attr(debug, inline(never))]
+#[cfg_attr(not(debug), inline(always))]
 /// # Safety
 /// Restore only a matching mask saved on this CPU, respecting live IRQ guards.
 pub unsafe extern "C" fn enable_local_irq_restore(old: usize) {

@@ -286,8 +286,8 @@ mod tests {
 
     #[test]
     fn test_spinlock() {
-        let lock = sync::spinlock::SpinLock::new(0);
-        let mut w = lock.irqsave_lock();
+        let lock = sync::SpinLockIrq::new(0);
+        let mut w = lock.lock();
         *w = 1;
         drop(w);
 
@@ -295,21 +295,21 @@ mod tests {
         scheduler::yield_me_now_or_later();
         assert!(scheduler::current_thread().validate_sp());
 
-        let r = lock.irqsave_lock();
+        let r = lock.lock();
         assert_eq!(*r, 1);
     }
 
     #[test]
     fn test_spinlock_loop() {
-        let lock = sync::spinlock::SpinLock::new(0);
+        let lock = sync::SpinLockIrq::new(0);
         loop {
-            let mut w = lock.irqsave_lock();
+            let mut w = lock.lock();
             *w += 1;
             drop(w);
 
             scheduler::yield_me_now_or_later();
 
-            let r = lock.irqsave_lock();
+            let r = lock.lock();
             if *r == 100 {
                 break;
             }

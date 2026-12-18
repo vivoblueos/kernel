@@ -14,7 +14,7 @@
 
 extern crate alloc;
 
-use crate::{arch::current_cpu_id, sync::SpinLock};
+use crate::{arch::current_cpu_id, sync::SpinLockIrq};
 use alloc::boxed::Box;
 pub use arm_gic::Trigger as IrqTrigger;
 use arm_gic::{gicv3::*, IntId};
@@ -38,7 +38,7 @@ const SPI_START: u32 = 32;
 const SPECIAL_START: u32 = 1020;
 const SPECIAL_END: u32 = 1024;
 
-static GIC: Once<SpinLock<GicV3>> = Once::new();
+static GIC: Once<SpinLockIrq<GicV3>> = Once::new();
 
 #[derive(Debug, Copy, Clone, Eq, Ord, PartialOrd, PartialEq)]
 #[repr(transparent)]
@@ -80,17 +80,17 @@ pub unsafe fn init(gicd: u64, gicr: u64, num_cores: usize, is_v4: bool) {
                 is_v4,
             )
         };
-        SpinLock::new(gic)
+        SpinLockIrq::new(gic)
     });
 }
 
 pub fn cpu_init() {
-    let mut gic = get_gic().irqsave_lock();
+    let mut gic = get_gic().lock();
     gic.setup(current_cpu_id());
     set_priority_mask(0xff);
 }
 
-fn get_gic() -> &'static SpinLock<GicV3<'static>> {
+fn get_gic() -> &'static SpinLockIrq<GicV3<'static>> {
     GIC.get().unwrap()
 }
 
@@ -98,7 +98,7 @@ pub const INTERRUPT_TABLE_LEN: usize = 1024;
 
 pub struct IrqContext {
     pub irq: IrqNumber,
-    pub handler: Box<dyn IsrDesc>,
+    pub handler: Box<dyn IsrDesc + Send>,
 }
 
 impl core::fmt::Display for IrqContext {
@@ -108,7 +108,7 @@ impl core::fmt::Display for IrqContext {
 }
 
 impl IrqContext {
-    fn new(irq: IrqNumber, handler: Box<dyn IsrDesc>) -> Self {
+    fn new(irq: IrqNumber, handler: Box<dyn IsrDesc + Send>) -> Self {
         Self { irq, handler }
     }
 }
@@ -117,7 +117,7 @@ pub struct IrqManager {
     pub contexts: [Option<IrqContext>; INTERRUPT_TABLE_LEN],
 }
 
-pub static IRQ_MANAGER: SpinLock<IrqManager> = SpinLock::new(IrqManager::new());
+pub static IRQ_MANAGER: SpinLockIrq<IrqManager> = SpinLockIrq::new(IrqManager::new());
 
 impl IrqManager {
     const fn new() -> Self {
@@ -130,7 +130,7 @@ impl IrqManager {
     fn register_handler(
         &mut self,
         irq: IrqNumber,
-        handler: Box<dyn IsrDesc>,
+        handler: Box<dyn IsrDesc + Send>,
     ) -> Result<(), &'static str> {
         if u32::from(irq) >= INTERRUPT_TABLE_LEN as u32 {
             return Err("IRQ number out of range");
@@ -149,7 +149,10 @@ impl IrqManager {
 }
 
 // Register interrupt handler
-pub fn register_handler(irq: IrqNumber, handler: Box<dyn IsrDesc>) -> Result<(), &'static str> {
+pub fn register_handler(
+    irq: IrqNumber,
+    handler: Box<dyn IsrDesc + Send>,
+) -> Result<(), &'static str> {
     IRQ_MANAGER.lock().register_handler(irq, handler)
 }
 
@@ -160,28 +163,26 @@ pub fn trigger_irq(irq: IrqNumber) -> Result<(), &'static str> {
 
 // enable interrupt
 pub fn enable_irq_with_priority(irq: IrqNumber, cpu_id: usize, priority: Priority) {
-    let mut gic = get_gic().irqsave_lock();
+    let mut gic = get_gic().lock();
     gic.set_interrupt_priority(irq.0, Some(cpu_id), priority as u8);
     gic.enable_interrupt(irq.0, Some(cpu_id), true);
 }
 
 pub fn enable_irq(irq: IrqNumber, cpu_id: usize) {
-    get_gic()
-        .irqsave_lock()
-        .enable_interrupt(irq.0, Some(cpu_id), true);
+    get_gic().lock().enable_interrupt(irq.0, Some(cpu_id), true);
 }
 
 // disable interrupt
 pub fn disable_irq(irq: IrqNumber, cpu_id: usize) {
     get_gic()
-        .irqsave_lock()
+        .lock()
         .enable_interrupt(irq.0, Some(cpu_id), false);
 }
 
 // Set interrupt priority
 pub fn set_irq_priority(irq: IrqNumber, cpu_id: usize, priority: u8) {
     get_gic()
-        .irqsave_lock()
+        .lock()
         .set_interrupt_priority(irq.0, Some(cpu_id), priority);
 }
 
@@ -192,9 +193,7 @@ pub fn set_priority_mask(priority: u8) {
 
 // Configures the trigger type for the interrupt with the given ID
 pub fn set_trigger(irq: IrqNumber, cpu_id: usize, trigger: IrqTrigger) {
-    get_gic()
-        .irqsave_lock()
-        .set_trigger(irq.0, Some(cpu_id), trigger);
+    get_gic().lock().set_trigger(irq.0, Some(cpu_id), trigger);
 }
 
 // Get and acknowledge pending interrupt

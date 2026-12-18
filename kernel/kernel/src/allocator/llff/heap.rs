@@ -12,39 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::sync::SpinLock;
+use crate::sync::SpinLockIrq;
 use allocator_crate::{llff::Heap, MemoryInfo};
 use core::{alloc::Layout, ptr::NonNull};
 
 pub struct LlffHeap {
-    heap: SpinLock<Heap>,
+    heap: SpinLockIrq<Heap>,
 }
 
 impl LlffHeap {
     pub const fn new() -> Self {
         Self {
-            heap: SpinLock::new(Heap::empty()),
+            heap: SpinLockIrq::new(Heap::empty()),
         }
     }
 
     pub unsafe fn init(&self, start_addr: usize, size: usize) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         (*heap).init(start_addr, size);
     }
 
     pub fn alloc(&self, layout: Layout) -> Option<NonNull<u8>> {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         let ptr = (*heap).allocate_first_fit(&layout);
         ptr
     }
 
     pub unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         (*heap).deallocate(NonNull::new_unchecked(ptr), &layout);
     }
 
     pub unsafe fn deallocate_unknown_align(&self, ptr: *mut u8) {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         (*heap).deallocate_unknown_align(NonNull::new_unchecked(ptr));
     }
 
@@ -54,7 +54,7 @@ impl LlffHeap {
         layout: Layout,
         new_size: usize,
     ) -> Option<NonNull<u8>> {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         let new_ptr = (*heap).realloc(NonNull::new_unchecked(ptr), &layout, new_size);
         new_ptr
     }
@@ -64,13 +64,13 @@ impl LlffHeap {
         ptr: *mut u8,
         new_size: usize,
     ) -> Option<NonNull<u8>> {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         let new_ptr = (*heap).realloc_unknown_align(NonNull::new_unchecked(ptr), new_size);
         new_ptr
     }
 
     pub fn memory_info(&self) -> MemoryInfo {
-        let heap = self.heap.irqsave_lock();
+        let heap = self.heap.lock();
         MemoryInfo {
             total: (*heap).total(),
             used: (*heap).allocated(),
@@ -79,12 +79,12 @@ impl LlffHeap {
     }
 
     pub fn size_of_allocation(&self, ptr: NonNull<u8>) -> usize {
-        let mut heap = self.heap.irqsave_lock();
+        let mut heap = self.heap.lock();
         heap.size_of_allocation(ptr).unwrap_or(0)
     }
 
     pub fn get_max_free_block_size(&self) -> usize {
-        let heap = self.heap.irqsave_lock();
+        let heap = self.heap.lock();
         heap.get_max_free_block_size()
     }
 }
