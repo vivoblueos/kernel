@@ -158,12 +158,11 @@ mod tests {
 
     const NUM_CORES: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
     static mut TEST_THREAD_STORAGES: [SystemThreadStorage; NUM_CORES * K] =
-        [const { SystemThreadStorage::new(ThreadKind::Normal) }; NUM_CORES * K];
+        [const { SystemThreadStorage::new() }; NUM_CORES * K];
     static mut TEST_THREADS: [MaybeUninit<ThreadNode>; NUM_CORES * K] =
         [const { MaybeUninit::zeroed() }; NUM_CORES * K];
 
-    static mut MAIN_THREAD_STORAGE: SystemThreadStorage =
-        SystemThreadStorage::new(ThreadKind::Normal);
+    static mut MAIN_THREAD_STORAGE: SystemThreadStorage = SystemThreadStorage::new();
     static mut MAIN_THREAD: MaybeUninit<ThreadNode> = MaybeUninit::zeroed();
 
     fn reset_and_queue_test_thread(
@@ -175,16 +174,12 @@ mod tests {
             let t = TEST_THREADS[i].assume_init_ref();
             t.set_preempt_count(0);
             let mut w = t.lock();
-            let stack = &mut TEST_THREAD_STORAGES[i].stack;
-            let Some(stack) = thread::Stack::from_raw(stack.rep.as_mut_ptr(), stack.rep.len())
-            else {
-                panic!("Invalid stack");
-            };
-            w.init(stack, thread::Entry::C(entry));
+            w.init(thread::Entry::C(entry));
             if let Some(cleanup) = cleanup {
                 w.set_cleanup(Entry::C(cleanup));
             };
-            let ok = scheduler::queue_ready_thread(w.state(), t.clone());
+            drop(w);
+            let ok = scheduler::queue_ready_thread(t.state(), t.clone());
             assert_eq!(ok, Ok(()));
         }
     }
@@ -286,8 +281,8 @@ mod tests {
 
     #[test]
     fn test_spinlock() {
-        let lock = sync::spinlock::SpinLock::new(0);
-        let mut w = lock.irqsave_lock();
+        let lock = sync::SpinLockIrq::new(0);
+        let mut w = lock.lock();
         *w = 1;
         drop(w);
 
@@ -295,21 +290,21 @@ mod tests {
         scheduler::yield_me_now_or_later();
         assert!(scheduler::current_thread().validate_sp());
 
-        let r = lock.irqsave_lock();
+        let r = lock.lock();
         assert_eq!(*r, 1);
     }
 
     #[test]
     fn test_spinlock_loop() {
-        let lock = sync::spinlock::SpinLock::new(0);
+        let lock = sync::SpinLockIrq::new(0);
         loop {
-            let mut w = lock.irqsave_lock();
+            let mut w = lock.lock();
             *w += 1;
             drop(w);
 
             scheduler::yield_me_now_or_later();
 
-            let r = lock.irqsave_lock();
+            let r = lock.lock();
             if *r == 100 {
                 break;
             }

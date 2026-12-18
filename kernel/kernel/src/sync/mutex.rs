@@ -26,7 +26,7 @@
 // consistency, instead it utilizes a local approach, while keeping the above
 // invariance, to achieve a not bad result.
 
-use super::{SpinLock, SpinLockGuard};
+use super::{SpinLockIrq, SpinLockIrqGuard};
 use crate::{
     irq,
     scheduler::{self, wait_queue, InsertMode, OffsetOfWait, WaitEntry, WaitQueue},
@@ -55,8 +55,8 @@ const CHAIN_LENGTH_LIMIT: usize = 4;
 
 #[derive(Debug)]
 pub struct Mutex {
-    // We let the Spinlock protect the whole Mutex. Sort threads by priority.
-    pending: SpinLock<WaitQueue>,
+    // We let the SpinLockIrq protect the whole Mutex. Sort threads by priority.
+    pending: SpinLockIrq<WaitQueue>,
     nesting_count: Cell<Uint>,
     // FIXME: Can we reduce atomic ops by replacing it with Option<Cell<ThreadNode>>?
     owner: ArcCas<Thread>,
@@ -66,7 +66,7 @@ pub struct Mutex {
 impl Mutex {
     pub const fn new() -> Self {
         Self {
-            pending: SpinLock::new(WaitQueue::new()),
+            pending: SpinLockIrq::new(WaitQueue::new()),
             nesting_count: Cell::new(0),
             owner: ArcCas::new(None),
             mutex_node: MutexNode::new(),
@@ -74,15 +74,15 @@ impl Mutex {
     }
 
     pub fn init(&self) -> bool {
-        self.pending.irqsave_lock().init()
+        self.pending.lock().init()
     }
 
-    pub fn waitqueue_guard(&self) -> SpinLockGuard<'_, WaitQueue> {
-        self.pending.irqsave_lock()
+    pub fn waitqueue_guard(&self) -> SpinLockIrqGuard<'_, WaitQueue> {
+        self.pending.lock()
     }
 
     pub fn count(&self) -> Uint {
-        let _w = self.pending.irqsave_lock();
+        let _w = self.pending.lock();
         self.nesting_count.get()
     }
 
@@ -137,7 +137,7 @@ impl Mutex {
             self as *const _
         );
         let mut start = Tick::now();
-        let mut w = self.pending.irqsave_lock();
+        let mut w = self.pending.lock();
         #[cfg(debugging_scheduler)]
         crate::trace!(
             "[PEND_FOR] TH:0x{:x} has got the spinlock of mutex {:?}",
@@ -149,10 +149,10 @@ impl Mutex {
                 self.increment_nesting_count();
                 let old = self.replace_owner(Some(this_thread.clone()));
                 debug_assert!(old.is_none());
-                let mut guard = this_thread.lock();
-                let ok = guard.add_acquired_mutex(this_mutex.clone());
+                let _guard = this_thread.lock();
+                let ok = this_thread.add_acquired_mutex(this_mutex.clone());
                 debug_assert!(ok);
-                let _ = guard.replace_pending_blocker(None);
+                let _ = this_thread.replace_pending_blocker(None);
                 #[cfg(debugging_scheduler)]
                 crate::trace!(
                     "TH:0x{:x} @ P{} has got mutex {:?}",
@@ -204,10 +204,10 @@ impl Mutex {
     fn inner_pend_for<'a>(
         ticks: Tick,
         this_mutex: &'a Arc<Self>,
-        mut this_lock: SpinLockGuard<'a, WaitQueue>,
+        mut this_lock: SpinLockIrqGuard<'a, WaitQueue>,
         this_thread: &'a ThreadNode,
         owner_thread: &ThreadNode,
-    ) -> (bool, SpinLockGuard<'a, WaitQueue>) {
+    ) -> (bool, SpinLockIrqGuard<'a, WaitQueue>) {
         // Publish the wait edge before propagating priority. A concurrent donor
         // either sees this edge and follows it, or promotes us before we acquire
         // our thread lock below, so this walk observes the inherited priority.
@@ -250,7 +250,7 @@ impl Mutex {
             // This prevents race conditions in SMP environments.
             let this_guard = this_thread.lock();
             let mut scanning_guard = scanning_thread.lock();
-            let scanning_prio = scanning_guard.priority();
+            let scanning_prio = scanning_thread.priority();
 
             // Re-read current_priority after acquiring scanning_thread's lock
             // to get the most up-to-date value. Another thread might have
@@ -262,7 +262,7 @@ impl Mutex {
             // Skip if the target thread already has a higher priority (lower number)
             // than what we're trying to promote to. This handles the case where
             // another thread in the PI chain has already promoted the target.
-            if current_priority < scanning_guard.priority() {
+            if current_priority < scanning_thread.priority() {
                 scanning_guard.promote_priority_to(current_priority);
             }
             drop(scanning_guard);
@@ -284,7 +284,7 @@ impl Mutex {
             if Arc::is(this_mutex, other_mutex_ref) {
                 panic!("Cycle mutex detected!");
             }
-            other_lock = Some(other_mutex_ref.pending.irqsave_lock());
+            other_lock = Some(other_mutex_ref.pending.lock());
             let Some(other_lock_ref) = &mut other_lock else {
                 break;
             };
@@ -315,7 +315,7 @@ impl Mutex {
             )
             .unwrap();
             timeout = scheduler::suspend_me_for(ticks, Some(this_lock));
-            this_lock = this_mutex.pending.irqsave_lock();
+            this_lock = this_mutex.pending.lock();
             borrowed_wait_entry = this_lock.pop(borrowed_wait_entry).unwrap();
         });
         (timeout, this_lock)
@@ -325,7 +325,7 @@ impl Mutex {
         _target_prio: ThreadPriority,
         who: &ThreadNode,
         mutex: &Arc<Self>,
-        mutex_lock: &mut SpinLockGuard<'_, WaitQueue>,
+        mutex_lock: &mut SpinLockIrqGuard<'_, WaitQueue>,
     ) -> bool {
         // Bind to a local: `pending_blocker()` returns an `Arc` by value that
         // the deref borrows from.
@@ -350,7 +350,7 @@ impl Mutex {
                 Thread::id(&this_thread),
                 self as *const _
             );
-            let mut this_lock = self.pending.irqsave_lock();
+            let mut this_lock = self.pending.lock();
             #[cfg(debugging_scheduler)]
             crate::trace!(
                 "TH:0x{:x} has got the spinlock of mutex {:?}",
@@ -368,8 +368,8 @@ impl Mutex {
             }
             let mut this_mutex = unsafe { MutexList::clone_from(&self.mutex_node) };
             for we in this_lock.iter() {
-                let t = we.thread.clone();
-                if scheduler::queue_ready_thread(thread::SUSPENDED, t).is_ok() {
+                if scheduler::wake_suspended_thread_with(&we.thread, this_lock.irq_guard()).is_ok()
+                {
                     break;
                 }
             }
@@ -412,7 +412,7 @@ impl Mutex {
     /// is disabled — so robust exit drains every acquired mutex before the
     /// retiring thread finally switches away.
     pub fn reset(&self) {
-        let mut this_lock = self.pending.irqsave_lock();
+        let mut this_lock = self.pending.lock();
         let owner = self.owner();
         self.nesting_count.set(0);
         if let Some(ref owner) = owner {
@@ -448,16 +448,11 @@ impl Mutex {
             }
             debug_assert_ne!(mutex as *const _, Arc::as_ptr(this_mutex));
             #[cfg(debugging_scheduler)]
-            crate::trace!(
-                "Trying to get read lock of mutex {:?}, estimated R {}, W {}",
-                mutex as *const _,
-                mutex.pending.reader_count(),
-                mutex.pending.writer_count(),
-            );
-            let read = mutex.pending.irqsave_read();
+            crate::trace!("Trying to lock mutex {:?}", mutex as *const _,);
+            let pending = mutex.pending.lock();
             #[cfg(debugging_scheduler)]
-            crate::trace!("Got the read lock of mutex {:?}", mutex as *const _);
-            let Some(front) = read.front() else {
+            crate::trace!("Locked wait queue of mutex {:?}", mutex as *const _);
+            let Some(front) = pending.front() else {
                 continue;
             };
             prio = core::cmp::min(prio, front.thread.priority());
@@ -762,7 +757,7 @@ mod tests {
         assert_eq!(mutex.nesting_count(), 1);
         sync1.wait();
         // Spin until consumer thread has suspended on the mutex.
-        while mutex.pending.irqsave_lock().is_empty() {
+        while mutex.pending.lock().is_empty() {
             scheduler::yield_me();
             core::hint::spin_loop();
         }
@@ -835,7 +830,7 @@ mod tests {
                     loop {
                         let queued = mutex
                             .pending
-                            .irqsave_lock()
+                            .lock()
                             .iter()
                             .any(|entry| Arc::is(&entry.thread, waiter));
                         if queued {

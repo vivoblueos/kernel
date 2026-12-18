@@ -93,7 +93,10 @@ impl Tick {
     }
 
     pub fn interrupt_at(n: Tick) {
-        let _guard = DisableInterruptGuard::new();
+        Self::interrupt_at_with(n, &DisableInterruptGuard::new());
+    }
+
+    fn interrupt_at_with(n: Tick, _irq: &DisableInterruptGuard) {
         if n == Self::MAX {
             ClockImpl::stop();
             return;
@@ -104,16 +107,16 @@ impl Tick {
 }
 
 pub(crate) extern "C" fn handle_clock_interrupt() {
-    let _guard = DisableInterruptGuard::new();
+    let irq = DisableInterruptGuard::new();
     let now = Tick::now();
-    match timer::expire_timers(now) {
+    match timer::expire_timers(now, &irq) {
         timer::ExpireTimersResult::NextDeadline(next_deadline) => {
-            Tick::interrupt_at(next_deadline);
+            Tick::interrupt_at_with(next_deadline, &irq);
         }
         timer::ExpireTimersResult::Idle => ClockImpl::stop(),
         timer::ExpireTimersResult::BarrierBusy => {
             // Keep this hart's clock running and retry expiration after a short delay.
-            Tick::interrupt_at(now.add(Tick(1)));
+            Tick::interrupt_at_with(now.add(Tick(1)), &irq);
         }
     };
     if !scheduler::need_reschedule_at(now) {

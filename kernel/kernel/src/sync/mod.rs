@@ -21,12 +21,14 @@ pub use local_context::execution_guard_held;
 pub mod mqueue;
 pub mod mutex;
 pub mod posix_mqueue;
+pub mod rwspinlock;
 pub mod semaphore;
 pub mod spinlock;
 pub use mqueue::MessageQueue;
 pub use mutex::{Mutex, MutexGuard};
+pub use rwspinlock::{RwSpinLock, RwSpinLockGuard, RwSpinLockReadGuard, RwSpinLockWriteGuard};
 pub use semaphore::Semaphore;
-pub use spinlock::{ISpinLock, SpinLock, SpinLockGuard, SpinLockReadGuard, SpinLockWriteGuard};
+pub use spinlock::{SpinLock, SpinLockGuard, SpinLockIrq, SpinLockIrqGuard};
 pub mod barrier;
 pub use barrier::ConstBarrier;
 #[cfg(event_flags)]

@@ -293,7 +293,12 @@ fn init_spi2_bus() -> crate::drivers::Result<&'static alloc::sync::Arc<Spi2Bus>>
             blueos_hal::err::HalError::Timeout => crate::error::code::ETIMEDOUT,
             _ => crate::error::code::EIO,
         })?;
-    SPI2_BUS.call_once(|| alloc::sync::Arc::new(Bus::new(block_spi)));
+    SPI2_BUS.call_once(|| {
+        alloc::sync::Arc::new(Bus::new(
+            block_spi,
+            crate::boards::get_bus_devices!(spi2_bus),
+        ))
+    });
     SPI2_BUS.get().ok_or(crate::error::code::EIO)
 }
 
@@ -331,11 +336,6 @@ pub(crate) fn init_spi_bus() {
     use crate::drivers::InitDriver;
 
     let spi2_bus = init_spi2_bus().expect("Failed to init SPI2 bus");
-    for device in crate::boards::get_bus_devices!(spi2_bus) {
-        spi2_bus
-            .register_device(device)
-            .expect("Failed to register SPI device");
-    }
 
     #[cfg(enable_block)]
     {

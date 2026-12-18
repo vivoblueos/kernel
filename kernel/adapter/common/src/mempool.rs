@@ -17,7 +17,7 @@ use blueos::{
     allocator, irq, scheduler,
     scheduler::InsertToEnd,
     support::Storage,
-    sync::{Semaphore, SpinLock},
+    sync::{Semaphore, SpinLockIrq},
     time::Tick,
     types::{Arc, Uint},
 };
@@ -115,26 +115,26 @@ impl Block {
 pub struct MemoryPool {
     // Arc-loaded: blocking get/put paths call `arc_self`.
     sema: Arc<Semaphore>,
-    inner: SpinLock<MemoryPoolInner>,
+    inner: SpinLockIrq<MemoryPoolInner>,
 }
 
 impl MemoryPool {
     pub fn new() -> Self {
         Self {
             sema: Semaphore::create(),
-            inner: SpinLock::new(MemoryPoolInner::new()),
+            inner: SpinLockIrq::new(MemoryPoolInner::new()),
         }
     }
 
     pub fn init(&mut self, block_count: usize, block_size: usize, at: Option<&mut [u8]>) {
         self.sema.init(block_count as Uint);
-        let mut inner = self.inner.irqsave_lock();
+        let mut inner = self.inner.lock();
         inner.init(block_count, block_size, at);
     }
 
     #[inline]
     pub fn init_blocks(&mut self, init: impl Fn(*mut u8)) {
-        let mut inner = self.inner.irqsave_lock();
+        let mut inner = self.inner.lock();
         let mut it = BlockListIterator::new(&inner.free_list, None);
         for mut block in it {
             init(unsafe { block.as_mut().owner_mut().base() });
@@ -154,7 +154,7 @@ impl MemoryPool {
         if !ok {
             return core::ptr::null_mut();
         }
-        let mut inner = self.inner.irqsave_lock();
+        let mut inner = self.inner.lock();
         let mut it = BlockListIterator::new(&inner.free_list, None);
         let Some(mut node) = it.next() else {
             debug_assert_eq!(inner.free_blocks, 0);
@@ -177,7 +177,7 @@ impl MemoryPool {
     pub fn put_block(&self, block: *mut core::ffi::c_void) -> bool {
         let block = block as *mut u8;
         self.sema.acquire_notimeout::<InsertToEnd>();
-        let mut inner = self.inner.irqsave_lock();
+        let mut inner = self.inner.lock();
         let mut recycled: Option<*mut Block> = None;
         for mut b in BlockListIterator::new(&inner.busy_list, None) {
             unsafe {
@@ -206,7 +206,7 @@ impl MemoryPool {
     // should be put back to the pool.
     pub fn clear(&self) {
         const ALIGN: usize = core::mem::align_of::<Block>();
-        let mut inner = self.inner.irqsave_lock();
+        let mut inner = self.inner.lock();
         debug_assert_eq!(inner.free_blocks, inner.total_blocks);
         let it = BlockListIterator::new(&inner.free_list, None);
         for mut block in it {
@@ -219,17 +219,17 @@ impl MemoryPool {
     }
 
     pub fn total_blocks(&self) -> usize {
-        let inner = self.inner.irqsave_lock();
+        let inner = self.inner.lock();
         inner.total_blocks
     }
 
     pub fn free_blocks(&self) -> usize {
-        let inner = self.inner.irqsave_lock();
+        let inner = self.inner.lock();
         inner.free_blocks
     }
 
     pub fn block_size(&self) -> usize {
-        let inner = self.inner.irqsave_lock();
+        let inner = self.inner.lock();
         inner.block_size
     }
 

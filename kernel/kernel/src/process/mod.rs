@@ -20,12 +20,13 @@ use crate::{
     error::Error,
     mm::address_space::AddressSpace,
     scheduler,
-    sync::SpinLock,
+    sync::SpinLockIrq,
     thread::{Thread, ThreadList, ThreadNode},
 };
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Once;
@@ -42,18 +43,22 @@ pub fn current_process() -> Option<Arc<Process>> {
 }
 
 pub struct ProcessTable {
-    table: SpinLock<BTreeMap<Pid, Arc<Process>>>,
+    // Serializes publication, unlinking, and adoption. Writers acquire this
+    // before a process topology lock and hold at most one topology lock at a time.
+    entries: SpinLockIrq<BTreeMap<Pid, Arc<Process>>>,
 }
 
 impl ProcessTable {
     pub const fn new() -> Self {
         Self {
-            table: SpinLock::new(BTreeMap::new()),
+            entries: SpinLockIrq::new(BTreeMap::new()),
         }
     }
 
-    pub fn insert(&self, process: Arc<Process>) -> Arc<Process> {
-        let mut t = self.table.irqsave_lock();
+    /// Mutating an independent table requires exclusive access. Managed
+    /// processes are published together with their parent link.
+    pub fn insert(&mut self, process: Arc<Process>) -> Arc<Process> {
+        let mut t = self.entries.lock();
         let pid = process.pid();
         assert!(
             t.insert(pid, Arc::clone(&process)).is_none(),
@@ -64,13 +69,13 @@ impl ProcessTable {
     }
 
     pub fn get(&self, pid: Pid) -> Option<Arc<Process>> {
-        self.table.irqsave_lock().get(&pid).cloned()
+        self.entries.lock().get(&pid).cloned()
     }
 
     /// Remove a process from the table, dropping the table's strong ref.
     /// `None` if the pid was absent.
-    pub fn remove(&self, pid: Pid) -> Option<Arc<Process>> {
-        self.table.irqsave_lock().remove(&pid)
+    pub fn remove(&mut self, pid: Pid) -> Option<Arc<Process>> {
+        self.entries.lock().remove(&pid)
     }
 }
 
@@ -83,7 +88,7 @@ pub struct ProcessManager {
 impl ProcessManager {
     fn new() -> Self {
         let root = Process::new(ROOT_PID, Weak::new()).expect("create root process failed!");
-        let manager = Self {
+        let mut manager = Self {
             next_pid: AtomicU32::new(2),
             root: root.clone(),
             table: ProcessTable::new(),
@@ -106,23 +111,49 @@ impl ProcessManager {
         &self.table
     }
 
+    /// A child whose requested parent has already been unlinked is adopted by
+    /// root. An empty parent reference explicitly creates a parentless process.
     pub fn create_process(&self, parent: Weak<Process>) -> Result<Arc<Process>, Error> {
         let pid = self.alloc_pid();
-        let process = Process::new(pid, parent.clone())?;
-        let inserted = self.table.insert(process);
-        if let Some(parent_arc) = parent.upgrade() {
-            parent_arc.add_child(inserted.pid(), Arc::downgrade(&inserted));
-        }
-        Ok(inserted)
+        let process = Process::new(pid, parent)?;
+        Ok(self.register_process(process))
     }
 
     /// Allocate a PID and register a forked child of `parent`.
     pub fn fork_process(&self, parent: &Arc<Process>) -> Result<Arc<Process>, Error> {
         let pid = self.alloc_pid();
         let process = Process::fork(pid, parent)?;
-        let inserted = self.table.insert(process);
-        parent.add_child(inserted.pid(), Arc::downgrade(&inserted));
-        Ok(inserted)
+        Ok(self.register_process(process))
+    }
+
+    fn register_process(&self, process: Arc<Process>) -> Arc<Process> {
+        // Process construction (including address-space duplication) runs
+        // outside the table lock. The requested parent may have exited since.
+        let requested = process.topology.lock().parent.clone();
+        let parent = requested.upgrade();
+        let mut entries = self.table.entries.lock();
+        if !requested.ptr_eq(&Weak::new()) {
+            let parent = match parent.as_ref() {
+                Some(p)
+                    if entries
+                        .get(&p.pid())
+                        .is_some_and(|entry| Arc::ptr_eq(entry, p)) =>
+                {
+                    p
+                }
+                _ => {
+                    process.set_parent(Arc::downgrade(&self.root));
+                    &self.root
+                }
+            };
+            parent.add_child(process.pid(), Arc::downgrade(&process));
+        }
+        assert!(
+            entries.insert(process.pid(), process.clone()).is_none(),
+            "duplicate pid {:?} in process table",
+            process.pid(),
+        );
+        process
     }
 
     pub fn destroy_process(&self, pid: Pid) -> Option<Arc<Process>> {
@@ -135,13 +166,13 @@ impl ProcessManager {
             ProcessState::Alive => {
                 proc.become_zombie();
                 if proc.has_no_threads() {
-                    return self.finalize_destroy(&proc);
+                    return self.finalize_destroy(proc);
                 }
                 None
             }
             ProcessState::Zombie => {
                 if proc.has_no_threads() {
-                    return self.finalize_destroy(&proc);
+                    return self.finalize_destroy(proc);
                 }
                 None
             }
@@ -149,17 +180,51 @@ impl ProcessManager {
         }
     }
 
-    pub(crate) fn finalize_destroy(&self, proc: &Arc<Process>) -> Option<Arc<Process>> {
-        let removed = self.table.remove(proc.pid());
-        let p = removed.as_ref()?;
-        if let Some(parent) = p.parent() {
-            parent.remove_child(p.pid());
+    fn finalize_destroy(&self, process: Arc<Process>) -> Option<Arc<Process>> {
+        let orphans = self.unlink_exiting_process(&process)?;
+        self.adopt_orphans(&process, orphans);
+        process.become_dead();
+        Some(process)
+    }
+
+    fn unlink_exiting_process(
+        &self,
+        process: &Arc<Process>,
+    ) -> Option<BTreeMap<Pid, Weak<Process>>> {
+        let mut entries = self.table.entries.lock();
+        if !Arc::ptr_eq(entries.get(&process.pid())?, process) {
+            return None;
         }
-        if p.pid() != ROOT_PID {
-            reparent_orphans_to_root(&self.root, p);
+        entries.remove(&process.pid());
+        if let Some(parent) = process.parent() {
+            parent.remove_child(process.pid());
         }
-        p.become_dead();
-        removed
+        // Move the map in O(1). New children can no longer register under
+        // this parent, and each existing child can be adopted separately.
+        Some(core::mem::take(&mut process.topology.lock().children))
+    }
+
+    fn adopt_orphans(&self, old_parent: &Arc<Process>, orphans: BTreeMap<Pid, Weak<Process>>) {
+        let old_parent = Arc::downgrade(old_parent);
+        for (pid, orphan) in orphans {
+            let entries = self.table.entries.lock();
+            let Some(child) = entries.get(&pid) else {
+                continue;
+            };
+            // A child may have exited since its parent's map was detached.
+            // PID equality alone would also match a replacement process.
+            if !orphan.ptr_eq(&Arc::downgrade(child)) {
+                continue;
+            }
+            {
+                let mut topo = child.topology.lock();
+                if !topo.parent.ptr_eq(&old_parent) {
+                    continue;
+                }
+                topo.parent = Arc::downgrade(&self.root);
+            }
+            self.root.add_child(pid, orphan);
+        }
     }
 
     pub fn alloc_pid(&self) -> Pid {
@@ -195,21 +260,6 @@ impl ProcessManager {
 
 static PROCESS_MANAGER: Once<ProcessManager> = Once::new();
 
-/// Reparent `proc`'s surviving children to `root` (the init/reaper process).
-#[inline(never)]
-fn reparent_orphans_to_root(root: &Arc<Process>, proc_: &Process) {
-    let orphans: alloc::vec::Vec<Arc<Process>> = {
-        let mut v = alloc::vec::Vec::new();
-        proc_.for_each_child(|c| v.push(Arc::clone(c)));
-        v
-    };
-    for child in orphans {
-        proc_.remove_child(child.pid());
-        child.set_parent(Arc::downgrade(root));
-        root.add_child(child.pid(), Arc::downgrade(&child));
-    }
-}
-
 /// Lifecycle state of a process
 ///
 /// - `Alive`: created, may own threads, findable in the table and parent.
@@ -231,23 +281,22 @@ struct ProcessTopology {
     parent: Weak<Process>,
     // Children of this process: Pid -> Weak<Process>.
     children: BTreeMap<Pid, Weak<Process>>,
-    // Lifecycle state. Read under `irqsave_read()`,
+    // Lifecycle state.
     state: ProcessState,
 }
 
 pub struct Process {
     pid: Pid,
-    // Parent/child topology. Read with `irqsave_read()`, mutate with
-    // `irqsave_write()`. Never hold two processes' topology locks at once
+    // Never hold two processes' topology locks at once
     // (see `ProcessManager::create_process`/`destroy_process`).
-    topology: SpinLock<ProcessTopology>,
+    topology: SpinLockIrq<ProcessTopology>,
     // The threads owned by this process.
-    threads: SpinLock<ThreadList>,
+    threads: SpinLockIrq<ThreadList>,
     // This process's independent address space.
     address_space: Arc<AddressSpace>,
     // This process's open-file table.
     #[cfg(enable_vfs)]
-    fd_manager: SpinLock<FdManager>,
+    fd_manager: SpinLockIrq<FdManager>,
 }
 
 // SAFETY: `Process` would otherwise be `!Send` only because `threads` holds a
@@ -255,9 +304,9 @@ pub struct Process {
 // a raw `NonNull`). A process never actually migrates across cores by being
 // *moved* as a Rust value: once created it is pinned behind an `Arc` whose
 // storage is never moved or dropped, and every field that can be touched
-// concurrently (`topology`, `threads`, `fd_manager`) is already guarded by a
-// `SpinLock` whose irqsave read/write guards serialize access. The remaining
-// fields (`pid`, `address_space`) are `Send + Sync`. So it is sound to move the owning
+// concurrently (`topology`, `threads`, `fd_manager`) is guarded by an IRQ-safe
+// lock. The remaining fields (`pid`, `address_space`) are `Send + Sync`.
+// So it is sound to move the owning
 // `Arc<Process>` between threads and to share `&Process` across cores — which
 // the scheduler already relies on for the root process. This unlocks
 // `Once<Arc<Process>>` (the `root` field) and `Once<ProcessManager>` as
@@ -269,25 +318,25 @@ impl Process {
     pub fn new(pid: Pid, parent: Weak<Process>) -> Result<Arc<Self>, crate::error::Error> {
         let arc = Arc::new(Self {
             pid,
-            topology: SpinLock::new(ProcessTopology {
+            topology: SpinLockIrq::new(ProcessTopology {
                 parent,
                 children: BTreeMap::new(),
                 state: ProcessState::Alive,
             }),
-            threads: SpinLock::new(ThreadList::new()),
+            threads: SpinLockIrq::new(ThreadList::new()),
             address_space: Arc::new(AddressSpace::new()?),
 
             #[cfg(enable_vfs)]
-            fd_manager: SpinLock::new(FdManager::new()),
+            fd_manager: SpinLockIrq::new(FdManager::new()),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable by any
         // other thread, so this `&mut Process` aliases no live reference.
         let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
         #[cfg(enable_vfs)]
         {
-            p.fd_manager.irqsave_lock().init_stdio()?;
+            p.fd_manager.lock().init_stdio()?;
         }
-        p.threads.irqsave_lock().init();
+        p.threads.lock().init();
         Ok(arc)
     }
 
@@ -297,19 +346,19 @@ impl Process {
         AddressSpace::duplicate_from(&child_as, &parent.address_space)?;
         let arc = Arc::new(Self {
             pid,
-            topology: SpinLock::new(ProcessTopology {
+            topology: SpinLockIrq::new(ProcessTopology {
                 parent: Arc::downgrade(parent),
                 children: BTreeMap::new(),
                 state: ProcessState::Alive,
             }),
-            threads: SpinLock::new(ThreadList::new()),
+            threads: SpinLockIrq::new(ThreadList::new()),
             address_space: child_as,
             #[cfg(enable_vfs)]
-            fd_manager: SpinLock::new(parent.fd_manager.irqsave_lock().clone()),
+            fd_manager: SpinLockIrq::new(parent.fd_manager.lock().clone()),
         });
         // SAFETY: `arc` is the sole strong ref and is not yet observable.
         let p = unsafe { Arc::as_ptr(&arc).cast_mut().as_mut().unwrap() };
-        p.threads.irqsave_lock().init();
+        p.threads.lock().init();
         Ok(arc)
     }
 
@@ -318,23 +367,23 @@ impl Process {
     }
 
     pub fn parent(&self) -> Option<Arc<Process>> {
-        self.topology.irqsave_read().parent.upgrade()
+        self.topology.lock().parent.upgrade()
     }
 
     /// Set this process's parent pointer
-    pub fn set_parent(&self, parent: Weak<Process>) {
-        self.topology.irqsave_write().parent = parent;
+    fn set_parent(&self, parent: Weak<Process>) {
+        self.topology.lock().parent = parent;
     }
 
     /// Current lifecycle state. See [`ProcessState`].
     pub fn state(&self) -> ProcessState {
-        self.topology.irqsave_read().state
+        self.topology.lock().state
     }
 
     /// Transition `Alive -> Zombie`. Returns the *previous* state so a caller
     /// can detect a duplicate/racing destroy request.
     fn become_zombie(&self) -> ProcessState {
-        let mut topo = self.topology.irqsave_write();
+        let mut topo = self.topology.lock();
         let prev = topo.state;
         if prev == ProcessState::Alive {
             topo.state = ProcessState::Zombie;
@@ -343,54 +392,47 @@ impl Process {
     }
 
     fn become_dead(&self) {
-        let mut topo = self.topology.irqsave_write();
+        let mut topo = self.topology.lock();
         topo.state = ProcessState::Dead;
     }
 
     /// Look up a child of this process by pid.
     pub fn child(&self, pid: Pid) -> Option<Arc<Process>> {
-        let topo = self.topology.irqsave_read();
+        let topo = self.topology.lock();
         topo.children.get(&pid).and_then(|w| w.upgrade())
     }
 
     /// Number of child processes.
     pub fn child_count(&self) -> usize {
-        self.topology.irqsave_read().children.len()
+        self.topology.lock().children.len()
     }
 
     pub fn has_no_children(&self) -> bool {
-        self.topology.irqsave_read().children.is_empty()
+        self.topology.lock().children.is_empty()
     }
 
-    /// Invoke `f` for each child process (as `Arc<Process>`).
-    ///
-    /// The topology read lock is held for the duration of the call, so `f`
-    /// must not recursively take this process's topology write lock.
-    pub fn for_each_child<F: FnMut(&Arc<Process>)>(&self, mut f: F) {
-        let topo = self.topology.irqsave_read();
-        for weak in topo.children.values() {
-            if let Some(arc) = weak.upgrade() {
-                f(&arc);
-            }
-        }
+    /// Collect children in PID order. Each reference keeps the child alive;
+    /// its parent and lifecycle state may change after this method returns.
+    pub fn children_snapshot(&self) -> Vec<Arc<Process>> {
+        let topo = self.topology.lock();
+        let mut children = Vec::with_capacity(topo.children.len());
+        children.extend(topo.children.values().filter_map(Weak::upgrade));
+        children
     }
 
     /// Register a child under this process's children map.
     fn add_child(&self, child_pid: Pid, child: Weak<Process>) {
-        self.topology
-            .irqsave_write()
-            .children
-            .insert(child_pid, child);
+        self.topology.lock().children.insert(child_pid, child);
     }
 
     /// Remove a child entry. Returns the removed weak ref, if any.
     fn remove_child(&self, child_pid: Pid) -> Option<Weak<Process>> {
-        self.topology.irqsave_write().children.remove(&child_pid)
+        self.topology.lock().children.remove(&child_pid)
     }
 
     /// This process's open-file table. Only present when VFS is enabled.
     #[cfg(enable_vfs)]
-    pub fn fd_manager(&self) -> &SpinLock<FdManager> {
+    pub fn fd_manager(&self) -> &SpinLockIrq<FdManager> {
         &self.fd_manager
     }
 
@@ -422,7 +464,7 @@ impl Process {
             return false;
         }
         let weak = Arc::downgrade(self);
-        let mut list = self.threads.irqsave_lock();
+        let mut list = self.threads.lock();
         if !list.push_back(thread) {
             return false;
         }
@@ -437,7 +479,7 @@ impl Process {
     ///
     /// Returns `false` if the thread is not currently linked to this process.
     pub fn remove_thread(&self, thread: &mut ThreadNode) -> bool {
-        let _guard = self.threads.irqsave_lock();
+        let _guard = self.threads.lock();
         let removed = ThreadList::detach(thread);
         if removed {
             thread.lock().set_process(Weak::new());
@@ -446,11 +488,11 @@ impl Process {
     }
 
     pub fn has_no_threads(&self) -> bool {
-        self.threads.irqsave_lock().is_empty()
+        self.threads.lock().is_empty()
     }
 
     pub fn thread_count(&self) -> usize {
-        self.threads.irqsave_lock().iter().count()
+        self.threads.lock().iter().count()
     }
 
     /// Invoke `f` for every thread owned by this process.
@@ -460,7 +502,7 @@ impl Process {
     /// obtained through `f` are invalidated once `f` returns, since the lock
     /// is dropped.
     pub fn for_each_thread<F: FnMut(&Thread)>(&self, mut f: F) {
-        let list = self.threads.irqsave_lock();
+        let list = self.threads.lock();
         for t in list.iter() {
             f(t);
         }
@@ -532,10 +574,10 @@ mod tests {
             // `Process::new` initializes stdio (stdin/stdout/stderr) for every
             // process, so both root and child have 3 fds and `get_file_ops(0)`
             // is `Some`.
-            assert_eq!(root.fd_manager().irqsave_lock().count(), 3);
-            assert!(root.fd_manager().irqsave_lock().get_file_ops(0).is_some());
-            assert_eq!(child.fd_manager().irqsave_lock().count(), 3);
-            assert!(child.fd_manager().irqsave_lock().get_file_ops(0).is_some());
+            assert_eq!(root.fd_manager().lock().count(), 3);
+            assert!(root.fd_manager().lock().get_file_ops(0).is_some());
+            assert_eq!(child.fd_manager().lock().count(), 3);
+            assert!(child.fd_manager().lock().get_file_ops(0).is_some());
             // Root and child do not share a fd table.
             assert!(!core::ptr::eq(
                 root.fd_manager() as *const _,
@@ -620,7 +662,7 @@ mod tests {
 
     #[test]
     fn process_table_insert_get_remove() {
-        let table = ProcessTable::new();
+        let mut table = ProcessTable::new();
 
         let root = Process::new(ROOT_PID, Weak::new()).expect("Process::new failed");
         let child = Process::new(Pid(0), Arc::downgrade(&root)).expect("Process::new failed");
@@ -736,6 +778,34 @@ mod tests {
     }
 
     #[test]
+    fn process_child_exit_during_parent_reparenting() {
+        let mgr = ProcessManager::new();
+        let parent = mgr.create_process(Arc::downgrade(&mgr.root)).unwrap();
+        let exiting = mgr.create_process(Arc::downgrade(&parent)).unwrap();
+        let survivor = mgr.create_process(Arc::downgrade(&parent)).unwrap();
+
+        // Pause the parent's exit after unlinking, before adopting its children.
+        parent.become_zombie();
+        let orphans = mgr.unlink_exiting_process(&parent).unwrap();
+        assert!(mgr.destroy_process(exiting.pid()).is_some());
+        assert_eq!(exiting.state(), ProcessState::Dead);
+        // A creator holding a reference to the unlinked parent must also
+        // publish its new child under a live parent.
+        let late = mgr.create_process(Arc::downgrade(&parent)).unwrap();
+        mgr.adopt_orphans(&parent, orphans);
+        parent.become_dead();
+
+        assert!(mgr.table.get(exiting.pid()).is_none());
+        assert!(mgr.root.child(exiting.pid()).is_none());
+        assert!(parent.has_no_children());
+        assert_eq!(mgr.root.child_count(), 2);
+        for child in [survivor, late] {
+            assert!(Arc::ptr_eq(&mgr.root.child(child.pid()).unwrap(), &child));
+            assert!(Arc::ptr_eq(&child.parent().unwrap(), &mgr.root));
+        }
+    }
+
+    #[test]
     fn process_root_has_no_parent() {
         let root = ProcessManager::get().root_process().clone();
         assert!(root.parent().is_none());
@@ -756,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn process_for_each_child() {
+    fn process_children_snapshot_survives_removal() {
         let mgr = ProcessManager::get();
         let root = mgr.root_process().clone();
 
@@ -767,18 +837,16 @@ mod tests {
             .create_process(Arc::downgrade(&root))
             .expect("create_process failed");
 
-        let mut visited: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
-        root.for_each_child(|c| visited.push(c.pid()));
-        visited.sort();
+        let snapshot = root.children_snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert!(snapshot.iter().any(|c| Arc::ptr_eq(c, &c1)));
+        assert!(snapshot.iter().any(|c| Arc::ptr_eq(c, &c2)));
 
-        let mut expected = alloc::vec![c1.pid(), c2.pid()];
-        expected.sort();
-        assert_eq!(visited, expected);
-
-        // Clean up so the global root is not polluted for later tests that
-        // assert `root.has_no_children()` at entry.
-        mgr.destroy_process(c1.pid());
-        mgr.destroy_process(c2.pid());
+        for child in &snapshot {
+            mgr.destroy_process(child.pid()).unwrap();
+            assert!(root.child(child.pid()).is_none());
+            assert_eq!(child.state(), ProcessState::Dead);
+        }
         assert!(root.has_no_children());
     }
 
@@ -816,52 +884,43 @@ mod tests {
             ROLE_REMOVER => {
                 // Destroy child processes that the adder created
                 for _ in 0..ITERS {
-                    // Collect at most one target pid under the read lock.
-                    let target: Option<Pid> = {
-                        let mut found: Option<Pid> = None;
-                        root.for_each_child(|c| {
-                            if found.is_none() {
-                                found = Some(c.pid());
-                            }
-                        });
-                        found
-                    };
-                    if let Some(pid) = target {
+                    if let Some(child) = root.children_snapshot().first() {
+                        let pid = child.pid();
                         let _ = mgr.destroy_process(pid);
                     }
                     crate::scheduler::yield_me();
                 }
             }
             _ => {
-                // Reader: iterate `for_each_child` while adder/remover mutate
+                // Reader: snapshot the children while adder/remover mutate
                 // the same root's children map.
                 let mut read_iters = 0usize;
                 for _ in 0..ITERS {
                     let mut seen: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
-                    root.for_each_child(|c| {
+                    for c in root.children_snapshot() {
                         let parent = c.parent();
                         assert!(
                             parent.is_some(),
-                            "for_each_child observed a child with no parent"
+                            "children_snapshot observed a child with no parent"
                         );
                         assert!(
                             Arc::ptr_eq(parent.as_ref().unwrap(), &root),
-                            "for_each_child observed a child whose parent is not root"
+                            "children_snapshot observed a child whose parent is not root"
                         );
                         seen.push(c.pid());
-                    });
+                    }
                     let mut sorted = seen.clone();
                     sorted.sort_unstable();
                     sorted.dedup();
                     assert_eq!(
                         seen.len(),
                         sorted.len(),
-                        "for_each_child observed duplicate pids in one snapshot"
+                        "children_snapshot observed duplicate pids in one snapshot"
                     );
                     read_iters += 1;
                     crate::scheduler::yield_me();
                 }
-                assert!(read_iters > 0, "reader never iterated for_each_child");
+                assert!(read_iters > 0, "reader never took a snapshot");
             }
         }
     }

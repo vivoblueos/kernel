@@ -22,7 +22,7 @@ use crate::{
     scheduler::WaitQueue,
     static_arc,
     support::ArcBufferingQueue,
-    sync::{atomic_wait, SpinLock, SpinLockGuard},
+    sync::{atomic_wait, SpinLockIrq, SpinLockIrqGuard},
     thread::{self, Entry, SystemThreadStorage, ThreadKind, ThreadNode},
     time::Tick,
     types::{impl_simple_intrusive_adapter, Arc, IlistHead},
@@ -40,7 +40,7 @@ impl_simple_intrusive_adapter!(TaskletNode, Tasklet, node);
 
 pub struct Tasklet {
     node: IlistHead<Tasklet, TaskletNode>,
-    inner: SpinLock<TaskletInner>,
+    inner: SpinLockIrq<TaskletInner>,
     state: AtomicUsize,
 }
 
@@ -53,7 +53,7 @@ impl Tasklet {
     fn new(future: Pin<Box<dyn Future<Output = ()>>>) -> Self {
         Self {
             node: IlistHead::new(),
-            inner: SpinLock::new(TaskletInner {
+            inner: SpinLockIrq::new(TaskletInner {
                 future: Some(future),
                 blocked: None,
             }),
@@ -61,8 +61,8 @@ impl Tasklet {
         }
     }
 
-    fn lock_inner(&self) -> SpinLockGuard<'_, TaskletInner> {
-        self.inner.irqsave_lock()
+    fn lock_inner(&self) -> SpinLockIrqGuard<'_, TaskletInner> {
+        self.inner.lock()
     }
 }
 
@@ -73,7 +73,7 @@ const TASKLET_POLLING: usize = 2;
 const TASKLET_WOKEN: usize = 3;
 const TASKLET_COMPLETED: usize = 4;
 
-static mut POLLER_STORAGE: SystemThreadStorage = SystemThreadStorage::new(ThreadKind::AsyncPoller);
+static mut POLLER_STORAGE: SystemThreadStorage = SystemThreadStorage::new();
 static mut POLLER: MaybeUninit<ThreadNode> = MaybeUninit::zeroed();
 static POLLER_WAKER: AtomicUsize = AtomicUsize::new(0);
 static_arc! {
