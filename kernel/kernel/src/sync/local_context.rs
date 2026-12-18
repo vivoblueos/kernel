@@ -380,7 +380,7 @@ pub(crate) fn assert_can_switch() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::support::DisableInterruptGuard;
+    use crate::sync::SpinLock;
     use blueos_test_macro::test;
 
     #[test]
@@ -400,9 +400,10 @@ mod tests {
 
     #[test]
     fn test_cpu_local_guard_counts() {
+        let lock = SpinLock::new(());
         assert!(arch::local_irq_enabled());
         let irq = DisableInterruptGuard::new();
-        let preempt = PreemptDisabled::new();
+        let preempt = lock.lock();
         let inner = DisableInterruptGuard::new();
         drop(irq);
         assert!(!arch::local_irq_enabled());
@@ -415,7 +416,7 @@ mod tests {
         assert!(!with_masked_state(|s, _| s.reschedule_pending.get()));
 
         let irq = DisableInterruptGuard::new();
-        let preempt = PreemptDisabled::new();
+        let preempt = lock.lock();
         assert!(defer_if_held());
         drop(preempt);
         assert!(!arch::local_irq_enabled());
