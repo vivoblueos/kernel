@@ -262,24 +262,22 @@ pub(crate) fn clock_nanosleep(
         return -EINVAL as c_long;
     }
     let request = unsafe { &*rqtp };
-    let remaining_ns = if (flags & TIMER_ABSTIME) != 0 {
+    let is_absolute = flags & TIMER_ABSTIME != 0;
+    let remaining_ns = if is_absolute {
         remaining_ns_for_absolute(clock_id, request)
     } else {
         remaining_ns_for_relative(request)
     };
     let remaining_ns = match remaining_ns {
         Ok(ns) => ns,
-        Err(errno) => {
-            return errno;
-        }
+        Err(errno) => return errno,
     };
-    if remaining_ns <= 0 {
-        clear_remaining_time(rmtp);
-        return 0;
+    if remaining_ns > 0 {
+        sleep_for_ticks(ticks_from_ns(remaining_ns));
     }
-    let ticks = ticks_from_ns(remaining_ns);
-    sleep_for_ticks(ticks);
-    clear_remaining_time(rmtp);
+    if !is_absolute {
+        clear_remaining_time(rmtp);
+    }
     0
 }
 
