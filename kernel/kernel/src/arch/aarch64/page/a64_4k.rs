@@ -89,7 +89,8 @@ impl<const LEVELS: u8> PageFormat for PageEntry<LEVELS> {
     const VIRT_ADDR_BITS: u8 = 12 + 9 * LEVELS;
     // Matches TCR_EL1.IPS configured by the AArch64 MMU setup.
     const PHYS_ADDR_BITS: u8 = 32;
-
+    // Stage 1 page descriptor bits [58:55] are available to software.
+    const MANAGED: usize = 1 << 55;
     fn table_descriptor(base: usize) -> usize {
         (base & OUTPUT_ADDR_MASK) | 0b11
     }
@@ -162,9 +163,12 @@ impl<const LEVELS: u8> PageFormat for PageEntry<LEVELS> {
         }
         value
     }
-    fn get_index(base: usize, level: u8) -> usize {
+    fn level_shift(level: u8) -> u8 {
         assert!(level < LEVELS, "Invalid page table level");
-        let shift = 12 + 9 * (LEVELS - 1 - level);
-        (base >> shift) & 0x1ff
+        12 + 9 * (LEVELS - 1 - level)
+    }
+
+    fn get_index(base: usize, level: u8) -> usize {
+        (base >> Self::level_shift(level)) & 0x1ff
     }
 }
