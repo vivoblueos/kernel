@@ -116,8 +116,16 @@ pub trait PageFormat {
     const LEVELS: u8;
     const VIRT_ADDR_BITS: u8;
     const PHYS_ADDR_BITS: u8;
+    /// Software-only leaf bits, disjoint from addresses and hardware flags.
+    /// COW implies MANAGED and a hardware write-protected mapping.
+    const MANAGED: usize;
+    const COW: usize;
+    fn user_writable(entry: usize) -> bool;
+    fn write_protect(entry: usize) -> usize;
 
     fn get_translate(base: usize, att: MemAttribute, is_block: bool) -> usize;
+    /// Number of low address bits covered by one entry at this level.
+    fn level_shift(level: u8) -> u8;
     fn get_index(base: usize, level: u8) -> usize;
     /// Encode a descriptor pointing to the next page-table level.
     fn table_descriptor(base: usize) -> usize;
@@ -187,6 +195,9 @@ pub unsafe trait FrameAllocator {
     /// The caller must own this live allocation, with no remaining users or
     /// hardware translations, and must release it exactly once.
     fn free_frame(&self, frame: PhysicalAddress) -> Result<(), FrameDeallocationError>;
+
+    /// Add one owner to a live frame shared by multiple mappings.
+    fn retain_frame(&self, frame: PhysicalAddress) -> Result<(), FrameDeallocationError>;
 
     fn usage(&self) -> FrameUsage;
 }
