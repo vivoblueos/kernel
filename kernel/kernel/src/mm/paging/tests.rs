@@ -249,7 +249,7 @@ fn frame_statistics_track_initial_allocations_and_empty_free_runs() {
     assert_eq!(fresh.frame_stats(), None);
     assert_eq!(fresh.largest_free_run(), None);
     use FrameState::{Allocated as A, Reserved as R};
-    let fixture = Fixture::new([R, A]);
+    let fixture = Fixture::new([R, A(1)]);
     let allocator = &fixture.allocator;
     assert_eq!(
         allocator.frame_stats(),

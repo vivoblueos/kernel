@@ -14,7 +14,7 @@
 
 //! Initial user-stack backing and layout for inactive address spaces.
 
-use super::{AddressSpace, AddressSpaceState, PageEntry, Vma};
+use super::{vma::MemoryBackend, AddressSpace, AddressSpaceState, PageEntry, Vma};
 use crate::{
     error,
     mm::{
@@ -75,10 +75,12 @@ impl UserStackLayout {
 }
 
 impl<F: FrameAllocator> AddressSpaceState<F> {
-    /// Validate every destination page before a write. The caller holds the
-    /// state lock across this check and the copy, so mappings cannot disappear.
-    pub(super) fn validate_stack_write(
-        &self,
+    /// Make every destination stack page writable by this space. Each page
+    /// must already be backed; one shared with a forked child is replaced by a
+    /// private copy. The caller holds the state lock across this step and the
+    /// copy, so mappings cannot disappear.
+    pub(super) fn prepare_stack_write(
+        &mut self,
         destination: usize,
         len: usize,
     ) -> Result<(), error::Error> {
@@ -95,9 +97,19 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         {
             return Err(error::code::EIO);
         }
+        self.prepare_write_pages(destination, end, vma.flags())
+    }
+
+    fn prepare_write_pages(
+        &mut self,
+        destination: usize,
+        end: usize,
+        flags: MemFlags,
+    ) -> Result<(), error::Error> {
         let mut cursor = destination;
         while cursor < end {
             self.mapper.translate(cursor).ok_or(error::code::EIO)?;
+            self.make_page_private(cursor & !(PageEntry::PAGE_SIZE - 1), flags)?;
             cursor += (PageEntry::PAGE_SIZE - cursor % PageEntry::PAGE_SIZE).min(end - cursor);
         }
         Ok(())
@@ -112,7 +124,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .checked_add(bytes.len())
             .ok_or(error::code::EINVAL)?;
         self.ensure_stack_pages(destination, end)?;
-        self.validate_stack_write(destination, bytes.len())?;
+        self.prepare_stack_write(destination, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
             let va = destination + copied;
@@ -181,7 +193,9 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     }
 
     pub(super) fn manages_vma(&self, start: usize) -> bool {
-        self.vmas.get(&start).is_some_and(|vma| vma.anonymous)
+        self.vmas
+            .get(&start)
+            .is_some_and(|vma| vma.backend != MemoryBackend::Reserved)
             || self
                 .user_stack
                 .is_some_and(|layout| start == layout.guard_start() || start == layout.bottom())
@@ -196,7 +210,11 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             mapper,
             user_stack: None,
             stack_pages: alloc::vec::Vec::new(),
-            anonymous_pages: alloc::vec::Vec::new(),
+            private_pages: alloc::vec::Vec::new(),
+            cow_pages: alloc::vec::Vec::new(),
+            fork_shared_pages: alloc::vec::Vec::new(),
+            heap_start: 0,
+            heap_break: 0,
         })
     }
 
@@ -259,115 +277,34 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         None
     }
 
-    /// Back an exclusively reserved `[start, start+len)` image range with
-    /// zeroed, user read/write frames and register its VMA. The table stays
-    /// inactive. On failure no VMA or mapping is left behind.
-    pub(super) fn load_image_range(
-        &mut self,
-        start: usize,
+    pub(super) fn find_free_range_high(
+        &self,
+        floor: usize,
+        ceil: usize,
         len: usize,
-        flags: MemFlags,
-    ) -> Result<(), error::Error> {
-        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
-        if AddressSpace::overlaps(&self.vmas, start, end) {
-            return Err(error::code::EEXIST);
+        align: usize,
+    ) -> Option<usize> {
+        if len == 0 || align == 0 || !align.is_power_of_two() || ceil < floor {
+            return None;
         }
-        let vma = Vma::new(start, end, flags)?;
-        self.vmas.insert(start, vma);
-        // SAFETY: the caller serialized this state, the range was just reserved
-        // exclusively, has no users, and this table was never active.
-        let mapped = unsafe {
-            self.mapper.map_owned_range(
-                VirtualAddress::new(start),
-                len,
-                MemAttribute {
-                    flags,
-                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                },
-                FrameInit::Zeroed,
-                || {},
-            )
-        };
-        if mapped.is_err() {
-            self.vmas.remove(&start);
-            return Err(error::code::ENOMEM);
+        let mut cursor = ceil;
+        for (&start, vma) in self.vmas.range(..ceil).rev() {
+            let candidate = cursor.checked_sub(len)? & !(align - 1);
+            if candidate >= vma.end() && candidate >= floor {
+                return Some(candidate);
+            }
+            cursor = start;
         }
-        Ok(())
+        cursor
+            .checked_sub(len)
+            .map(|value| value & !(align - 1))
+            .filter(|candidate| *candidate >= floor)
     }
 
-    /// Release a loaded image range: retire its mappings and drop its VMA.
-    pub(super) fn release_image(&mut self, start: usize, len: usize) {
-        // An image handle owns one whole reservation. A stale handle must
-        // never release the backing of a new anonymous VMA at the same VA.
-        if !self
-            .vmas
-            .get(&start)
-            .is_some_and(|vma| !vma.anonymous && vma.len() == len)
-        {
-            return;
-        }
-        // SAFETY: the caller exclusively owns this range and serializes the
-        // state; tables have never been active.
-        unsafe {
-            self.mapper
-                .release_owned_range(VirtualAddress::new(start), len, || {});
-        }
-        self.vmas.remove(&start);
-    }
-
-    /// Rewrite the access attributes of a loaded image range in place.
-    /// `flags` with no READ/WRITE/EXECUTE revokes access (NONE) while retaining
-    /// backing; otherwise the range becomes accessible with `flags`.
-    ///
-    /// The image is backed by one VMA spanning the whole allocation, while this
-    /// call narrows per-segment sub-ranges. The VMA is a bounds reservation, not
-    /// a per-page permission record: the page table is the live authority, and
-    /// `translate` (used by read/write/zero) succeeds only while a leaf is valid.
-    /// So the VMA's flags are left at the loader's initial READ|WRITE|USER and
-    /// are not rewritten here — `validate_image_read`/`validate_image_write`
-    /// additionally require a valid leaf on every page, which is the real gate.
-    pub(super) fn protect_image(
-        &mut self,
-        start: usize,
-        len: usize,
-        flags: MemFlags,
-    ) -> Result<(), error::Error> {
-        if len == 0 {
-            return Ok(());
-        }
-        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
-        let in_image = self
-            .vmas
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(_, vma)| !vma.anonymous && end <= vma.end());
-        if !in_image {
-            return Err(error::code::EINVAL);
-        }
-        // SAFETY: the caller serializes this state and exclusively owns the
-        // range; the table is inactive.
-        unsafe {
-            self.mapper.reprotect_range(
-                VirtualAddress::new(start),
-                len,
-                MemAttribute {
-                    flags,
-                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                },
-                || {},
-            )
-        }
-        .map_err(|e| {
-            log::warn!("reprotect_range({:#x}, {}, {:?}): {}", start, len, flags, e);
-            error::code::EIO
-        })
-    }
-
-    /// Read bytes from a loaded image range into a kernel buffer, checking the
-    /// source VMA and every backing page before reading. Mirrors `write_image`.
-    /// The page table is the live permission authority: a `translate` succeeds
-    /// only while a leaf is valid, so a NONE-revoked range correctly rejects
-    /// reads even though the backing PFN is retained.
+    /// Read bytes from resident user pages into a kernel buffer. The range must
+    /// lie in one user-readable VMA and every page must already be backed: this
+    /// never faults a page in. The page table is the live permission authority,
+    /// so a page without a valid leaf rejects the read.
     pub(super) fn read_image(&self, source: usize, bytes: &mut [u8]) -> Result<(), error::Error> {
         self.validate_image_read(source, bytes.len())?;
         let mut copied = 0;
@@ -385,14 +322,16 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         Ok(())
     }
 
-    /// Copy kernel bytes into a loaded image range, checking the destination
-    /// VMA and every backing page before writing. Mirrors `write_user_stack`.
+    /// Copy kernel bytes into resident user pages. The range must lie in one
+    /// user-writable VMA and every page must already be backed; a page shared
+    /// with a forked child is replaced by a private copy first. This never
+    /// faults a page in.
     pub(super) fn write_image(
         &mut self,
         destination: usize,
         bytes: &[u8],
     ) -> Result<(), error::Error> {
-        self.validate_image_write(destination, bytes.len())?;
+        self.prepare_image_write(destination, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
             let va = destination + copied;
@@ -409,29 +348,10 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         Ok(())
     }
 
-    /// Zero `len` bytes of a loaded image range starting at `destination`.
-    pub(super) fn zero_image(
-        &mut self,
-        destination: usize,
-        len: usize,
-    ) -> Result<(), error::Error> {
-        self.validate_image_write(destination, len)?;
-        let mut zeroed = 0;
-        while zeroed < len {
-            let va = destination + zeroed;
-            let chunk = (PageEntry::PAGE_SIZE - va % PageEntry::PAGE_SIZE).min(len - zeroed);
-            let physical = self.mapper.translate(va).expect("validated image page");
-            let target = kernel_phys_to_virt(physical).into_raw() as *mut u8;
-            // SAFETY: same exclusivity and validation as write_image.
-            unsafe { core::ptr::write_bytes(target, 0, chunk) };
-            zeroed += chunk;
-        }
-        Ok(())
-    }
-
-    /// Validate every destination page before an image write. The caller holds
-    /// the state lock across this check and the copy, so mappings cannot vanish.
-    fn validate_image_write(&self, destination: usize, len: usize) -> Result<(), error::Error> {
+    /// Check the destination VMA and make every destination page private
+    /// before a kernel write. The caller holds the state lock across this step
+    /// and the copy, so mappings cannot vanish.
+    fn prepare_image_write(&mut self, destination: usize, len: usize) -> Result<(), error::Error> {
         if len == 0 {
             return Ok(());
         }
@@ -440,7 +360,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .vmas
             .range(..=destination)
             .next_back()
-            .map(|(_, vma)| *vma)
+            .map(|(_, vma)| vma)
             .filter(|vma| vma.contains(destination) && vma.end() >= end)
             .ok_or(error::code::EIO)?;
         if !vma
@@ -449,19 +369,12 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         {
             return Err(error::code::EIO);
         }
-        let mut cursor = destination;
-        while cursor < end {
-            self.mapper.translate(cursor).ok_or(error::code::EIO)?;
-            cursor += (PageEntry::PAGE_SIZE - cursor % PageEntry::PAGE_SIZE).min(end - cursor);
-        }
-        Ok(())
+        self.prepare_write_pages(destination, end, vma.flags())
     }
 
-    /// Validate every source page before an image read. The caller holds the
-    /// state lock across this check and the copy, so mappings cannot vanish.
-    /// The VMA must cover the range and be a user image mapping; the page table
-    /// is the live permission authority, so a valid leaf (`translate` succeeds)
-    /// is required on every page — a NONE-revoked page correctly fails here.
+    /// Check that a user-readable VMA covers the range and every page has a
+    /// valid leaf. The caller holds the state lock across this check and the
+    /// copy, so mappings cannot vanish.
     fn validate_image_read(&self, source: usize, len: usize) -> Result<(), error::Error> {
         if len == 0 {
             return Ok(());
@@ -471,7 +384,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .vmas
             .range(..=source)
             .next_back()
-            .map(|(_, vma)| *vma)
+            .map(|(_, vma)| vma)
             .filter(|vma| vma.contains(source) && vma.end() >= end)
             .ok_or(error::code::EIO)?;
         if !vma.flags().contains(MemFlags::READ | MemFlags::USER) {
@@ -493,7 +406,16 @@ impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
         // Both activate_user_table and deactivate_user_table explicitly
         // invalidate translations across CPUs after replacing TTBR0.
         // No further invalidation is needed during final teardown.
-        for addr in self.anonymous_pages.drain(..) {
+        for addr in self.private_pages.drain(..) {
+            unsafe {
+                self.mapper.release_owned_range(
+                    VirtualAddress::new(addr),
+                    PageEntry::PAGE_SIZE,
+                    || {},
+                );
+            }
+        }
+        for addr in self.fork_shared_pages.drain(..) {
             unsafe {
                 self.mapper.release_owned_range(
                     VirtualAddress::new(addr),
@@ -592,7 +514,7 @@ mod tests {
             let allocator = fixture.frame_allocator();
             let mut state = AddressSpaceState::new(allocator).unwrap();
             let original = Vma::new(0x1000, 0x2000, MemFlags::READ).unwrap();
-            state.vmas.insert(original.start(), original);
+            state.vmas.insert(original.start(), original.clone());
             let held = allocator.alloc_owned_frames(15 - budget).unwrap();
             let before = allocator.frame_stats().unwrap();
             state.init_user_stack(TOP, 2 * P).unwrap();

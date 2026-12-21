@@ -23,19 +23,23 @@ use blueos_loader::{
     ElfReader, LoadError, LoadResult,
 };
 
-/// An opened regular file used as the source of one image load.
+/// An opened regular file that supplies the bytes of a demand-paged image.
 ///
 /// This reader retains the file object and its initial length, and reads
-/// directly into the loader's buffers without moving the file cursor. It
+/// directly into the caller's buffer without moving the file cursor. It
 /// neither copies the complete file nor allocates an integer descriptor.
 ///
-/// The caller must keep the file contents and length unchanged throughout the
-/// load attempt, as required by `ElfReader`. Owning the file retains its inode
-/// even if its path is removed, but does not prevent other handles from writing
-/// or truncating it. This adapter does not provide a filesystem snapshot.
-#[must_use = "retain the open ELF file until its positional reads finish"]
+/// The loader keeps this reader for as long as the image is mapped, and every
+/// page fault reads the faulting page's bytes through it. The file's contents
+/// and length must therefore stay unchanged while any process runs the image.
+/// Owning the file retains its inode even if its path is removed, but does not
+/// prevent other handles from writing or truncating it. This adapter does not
+/// provide a filesystem snapshot.
+#[must_use = "retain the open ELF file while its image may still fault"]
 pub struct VfsElfReader {
     file: File,
+    // Disk inodes refer weakly to their mount. Demand faults can outlive the fd.
+    _filesystem: Option<alloc::sync::Arc<dyn crate::vfs::FileSystem>>,
     len: u64,
 }
 
@@ -48,7 +52,12 @@ impl VfsElfReader {
         let len = file
             .file_len()
             .map_err(|error| file_error(error, 0, 0, 0))?;
-        Ok(Self { file, len })
+        let filesystem = file.dcache().inode().fs();
+        Ok(Self {
+            file,
+            len,
+            _filesystem: filesystem,
+        })
     }
 }
 
