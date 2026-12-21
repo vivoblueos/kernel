@@ -19,7 +19,7 @@ use crate::{
     scheduler,
     scheduler::{wait_queue, InsertMode, WaitEntry, WaitQueue},
     static_arc, support,
-    sync::SpinLock,
+    sync::SpinLockIrq,
     thread,
     thread::{Thread, ThreadNode},
     time::Tick,
@@ -46,7 +46,7 @@ type EntryListHead = UniqueListHead<AtomicWaitEntry, Sync, SyncEntry>;
 pub struct SyncEntry;
 
 impl const StaticListOwner<AtomicWaitEntry, Sync> for SyncEntry {
-    fn get() -> &'static Arc<SpinLock<Head>> {
+    fn get() -> &'static Arc<SpinLockIrq<Head>> {
         &SYNC_ENTRIES
     }
 }
@@ -55,12 +55,12 @@ impl const StaticListOwner<AtomicWaitEntry, Sync> for SyncEntry {
 pub struct AtomicWaitEntry {
     sync_node: EntryListHead,
     addr: usize,
-    pending: SpinLock<WaitQueue>,
+    pending: SpinLockIrq<WaitQueue>,
 }
 
 impl AtomicWaitEntry {
     pub fn init(&self) -> bool {
-        return self.pending.irqsave_lock().init();
+        return self.pending.lock().init();
     }
 
     pub fn addr(&self) -> usize {
@@ -71,13 +71,13 @@ impl AtomicWaitEntry {
         Self {
             sync_node: EntryListHead::new(),
             addr,
-            pending: SpinLock::new(WaitQueue::new()),
+            pending: SpinLockIrq::new(WaitQueue::new()),
         }
     }
 }
 
 static_arc! {
-    SYNC_ENTRIES(SpinLock<Head>, SpinLock::new(Head::new())),
+    SYNC_ENTRIES(SpinLockIrq<Head>, SpinLockIrq::new(Head::new())),
 }
 
 pub fn atomic_wait(atom: &AtomicUsize, val: usize, timeout: Tick) -> Result<(), Error> {
@@ -109,9 +109,9 @@ pub fn atomic_wait(atom: &AtomicUsize, val: usize, timeout: Tick) -> Result<(), 
         },
         |e| unsafe { Arc::clone_from(e) },
     );
-    let t = scheduler::current_thread();
+    let t = scheduler::current_thread_with(w.get_guard_mut().irq_guard());
     let mut we = entry.pending.lock();
-    we.take_irq_guard(w.get_guard_mut());
+
     drop(w);
     #[cfg(debugging_scheduler)]
     crate::trace!(
@@ -162,10 +162,10 @@ pub fn atomic_wake(atom: &AtomicUsize, how_many: usize) -> Result<usize, Error> 
         return Ok(woken);
     };
     let mut we = entry.pending.lock();
-    we.take_irq_guard(w.get_guard_mut());
+
     drop(w);
     for next in we.iter() {
-        if scheduler::queue_ready_thread(thread::SUSPENDED, next.thread.clone()).is_err() {
+        if scheduler::wake_suspended_thread_with(&next.thread, we.irq_guard()).is_err() {
             continue;
         }
         #[cfg(debugging_scheduler)]
