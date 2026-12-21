@@ -18,10 +18,10 @@
 use super::decode::DecodedImage;
 use crate::{
     cache::publish_segments,
-    elf::{DynamicInfo, ElfHeaderInfo, LoadSegmentInfo, RelocationRecord},
+    elf::{DynamicInfo, ElfClass, ElfHeaderInfo, LoadSegmentInfo, RelocationRecord},
     error::{ErrorContext, LimitKind, LoadErrorKind, LoadStage},
     memory::{AllocationOffset, ImageMapping, TargetAddress, TargetRange},
-    CodeCache, LoadError, LoadRequest, LoadResult, ProgramHeaderTable,
+    relocation, CodeCache, LoadError, LoadRequest, LoadResult, ProgramHeaderTable,
 };
 use alloc::vec::Vec;
 
@@ -39,13 +39,27 @@ pub(crate) struct MappedImage<A: ImageMapping> {
     pub(super) entry: Option<TargetAddress>,
 }
 
-/// The mapping and startup addresses retained after publishing its code.
-#[must_use = "keep the published image mapped until its allocation is transferred"]
-pub(crate) struct PublishedImage<A: ImageMapping> {
+/// Compact ownership while preparing the other image in the same address space.
+#[must_use = "retain both mappings until the executable is ready for handoff"]
+pub(crate) struct InterpretedImage<A: ImageMapping> {
     pub(crate) allocation: A,
-    pub(crate) entry: Option<TargetAddress>,
+    pub(crate) entry: TargetAddress,
     pub(crate) program_headers: Option<ProgramHeaderTable>,
     pub(crate) load_bias: i128,
+    image_start: TargetAddress,
+    segments: Vec<LoadSegmentInfo>,
+}
+
+impl<A: ImageMapping> InterpretedImage<A> {
+    pub(crate) fn publish(&self, cache: &mut (impl CodeCache + ?Sized)) -> LoadResult<()> {
+        publish_segments(
+            cache,
+            &self.segments,
+            self.allocation.base(),
+            self.image_start,
+        )
+        .map_err(|error| error.at_stage(LoadStage::Seal))
+    }
 }
 
 impl<A: ImageMapping> MappedImage<A> {
@@ -58,29 +72,27 @@ impl<A: ImageMapping> MappedImage<A> {
         self.entry
     }
 
-    /// Publish executable segments before an external runtime takes over.
-    pub(crate) fn hand_off<C: CodeCache + ?Sized>(
-        self,
-        cache: &mut C,
-    ) -> LoadResult<PublishedImage<A>> {
+    /// Leave relocation and RELRO to the interpreter. Delay code publication
+    /// until both mappings have been prepared and checked.
+    pub(crate) fn into_interpreted(self) -> LoadResult<InterpretedImage<A>> {
         self.request
-            .profile()
             .check_protection_level(self.allocation.protection_level())
-            .and_then(|()| {
-                publish_segments(
-                    cache,
-                    &self.segments,
-                    self.allocation.base(),
-                    self.image_range.start(),
-                )
-            })
             .map_err(|error| error.at_stage(LoadStage::Seal))?;
-        let load_bias = self.load_bias();
-        Ok(PublishedImage {
+        let entry = self.entry.ok_or_else(|| {
+            LoadError::new(LoadErrorKind::BadElf, ErrorContext::None).at_stage(LoadStage::Plan)
+        })?;
+        // AT_BASE is an unsigned target word, even for a negative displacement.
+        let load_bias = match self.header.class() {
+            ElfClass::Elf32 => i128::from(self.load_bias() as u32),
+            ElfClass::Elf64 => self.load_bias(),
+        };
+        Ok(InterpretedImage {
             allocation: self.allocation,
-            entry: self.entry,
+            entry,
             program_headers: self.program_headers,
             load_bias,
+            image_start: self.image_range.start(),
+            segments: self.segments,
         })
     }
 
@@ -101,6 +113,7 @@ impl<A: ImageMapping> MappedImage<A> {
     fn decode_inner(self) -> LoadResult<DecodedImage<A>> {
         let mut relocations = Vec::new();
         if let Some(dynamic) = &self.dynamic {
+            relocation::check_formats(dynamic, self.header.machine())?;
             let class = self.header.class();
             let mut total = 0u64;
             for table in dynamic.relocation_tables() {

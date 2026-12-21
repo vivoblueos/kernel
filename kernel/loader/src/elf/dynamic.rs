@@ -17,11 +17,9 @@
 
 use alloc::vec::Vec;
 use goblin::elf::dynamic::{
-    DF_1_NOW, DF_1_PIE, DF_BIND_NOW, DT_BIND_NOW, DT_FINI, DT_FINI_ARRAY, DT_FINI_ARRAYSZ,
-    DT_FLAGS, DT_FLAGS_1, DT_GNU_HASH, DT_HASH, DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_JMPREL,
-    DT_NEEDED, DT_NULL, DT_PLTREL, DT_PLTRELSZ, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, DT_REL,
-    DT_RELA, DT_RELAENT, DT_RELASZ, DT_RELENT, DT_RELSZ, DT_SONAME, DT_STRSZ, DT_STRTAB, DT_SYMENT,
-    DT_SYMTAB,
+    DF_1_PIE, DT_FINI, DT_FINI_ARRAY, DT_FINI_ARRAYSZ, DT_FLAGS_1, DT_INIT, DT_INIT_ARRAY,
+    DT_INIT_ARRAYSZ, DT_JMPREL, DT_NEEDED, DT_NULL, DT_PLTREL, DT_PLTRELSZ, DT_PREINIT_ARRAY,
+    DT_PREINIT_ARRAYSZ, DT_REL, DT_RELA, DT_RELAENT, DT_RELASZ, DT_RELENT, DT_RELSZ,
 };
 
 use super::{
@@ -32,8 +30,7 @@ use super::{
 use crate::{
     error::{ErrorContext, LoadErrorKind},
     memory::{MemoryPermissions, TargetAddress, TargetRange},
-    profile::{LoadLimits, LoadProfile},
-    ElfReader, LoadError, LoadResult,
+    ElfReader, ElfTarget, LoadError, LoadLimits, LoadResult,
 };
 
 #[derive(Debug)]
@@ -42,13 +39,25 @@ struct DynamicEntry {
     value: u64,
 }
 
+// Only the local relocation and lifecycle tables need unique tags here.
+// Preserve other entries in file order for their consumers.
+fn singleton_bit(tag: u64) -> u64 {
+    match tag {
+        DT_REL | DT_RELSZ | DT_RELENT | DT_RELA | DT_RELASZ | DT_RELAENT | DT_JMPREL
+        | DT_PLTRELSZ | DT_PLTREL | DT_INIT | DT_FINI | DT_INIT_ARRAY | DT_INIT_ARRAYSZ
+        | DT_FINI_ARRAY | DT_FINI_ARRAYSZ | DT_PREINIT_ARRAY | DT_PREINIT_ARRAYSZ => 1 << tag,
+        _ => 0,
+    }
+}
+
 const LIFECYCLE_ARRAYS: [(u64, u64); 3] = [
     (DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ),
     (DT_INIT_ARRAY, DT_INIT_ARRAYSZ),
     (DT_FINI_ARRAY, DT_FINI_ARRAYSZ),
 ];
 
-/// Validated raw metadata; symbol and dependency decoding follow later.
+/// Bounded dynamic entries with checked local relocation and lifecycle tables.
+/// Symbol, string and hash table pointers are opaque until a linker uses them.
 /// Tag addresses remain in the ELF virtual address space, not runtime addresses.
 #[derive(Debug)]
 pub(crate) struct DynamicInfo {
@@ -57,6 +66,11 @@ pub(crate) struct DynamicInfo {
 }
 
 impl DynamicInfo {
+    /// Yield dynamic tags and values in file order.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.entries.iter().map(|entry| (entry.tag, entry.value))
+    }
+
     pub(crate) fn value(&self, tag: u64) -> Option<u64> {
         self.entries
             .iter()
@@ -72,15 +86,32 @@ impl DynamicInfo {
             .map(|entry| entry.value)
     }
 
-    pub(crate) fn is_pie(&self) -> bool {
-        self.value(DT_FLAGS_1).unwrap_or(0) & DF_1_PIE != 0
-    }
-
-    /// Whether any dynamic entry explicitly requests immediate binding.
-    pub(crate) fn bind_now(&self) -> bool {
-        self.value(DT_BIND_NOW).is_some()
-            || self.value(DT_FLAGS).unwrap_or(0) & DF_BIND_NOW != 0
-            || self.value(DT_FLAGS_1).unwrap_or(0) & DF_1_NOW != 0
+    // TODO: Revisit moving this check to dependency discovery when the built-in
+    // dynamic linker lands. Only tests currently request LoadPurpose::SharedObject.
+    /// PIE and preinitialization are executable-only semantics.
+    pub(crate) fn check_shared_object(&self) -> LoadResult<()> {
+        // Only shared-object admission interprets DT_FLAGS_1. Reject duplicates
+        // before using either value to decide whether the image is a PIE.
+        let mut seen_flags = false;
+        let mut unsupported = None;
+        for (tag, value) in self.entries() {
+            if tag == DT_FLAGS_1 {
+                if seen_flags {
+                    return Err(dynamic_error(tag, value));
+                }
+                seen_flags = true;
+            }
+            if tag == DT_PREINIT_ARRAY || (tag == DT_FLAGS_1 && value & DF_1_PIE != 0) {
+                unsupported.get_or_insert((tag, value));
+            }
+        }
+        if let Some((tag, value)) = unsupported {
+            return Err(LoadError::new(
+                LoadErrorKind::Unsupported,
+                ErrorContext::DynamicTag { tag, value },
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn relocation_tables(&self) -> impl Iterator<Item = &RelocationTable> {
@@ -102,10 +133,10 @@ pub(crate) fn read_dynamic(
     reader: &impl ElfReader,
     header: &ProgramHeaderInfo,
     segments: &[LoadSegmentInfo],
-    profile: &LoadProfile,
+    target: ElfTarget,
     limits: &LoadLimits,
 ) -> LoadResult<DynamicInfo> {
-    let class = profile.class();
+    let class = target.class();
     let entry_size = match class {
         ElfClass::Elf32 => 8,
         ElfClass::Elf64 => 16,
@@ -126,51 +157,10 @@ pub(crate) fn read_dynamic(
         return Err(dynamic_range_error(header.vaddr(), bytes));
     }
     let mut info = DynamicInfo {
-        entries: Vec::new(),
+        entries: read_entries(reader, file, target, entry_size, limits)?,
         tables: [None; 3],
     };
-    let mut seen = 0u64;
-    let mut raw = [0; 16];
-    let mut terminated = false;
-    for index in 0..bytes / entry_size {
-        // Check before reading or reserving: padding must not drive allocation.
-        limits.check_dynamic_entry_count(index + 1)?;
-        let offset = index
-            .checked_mul(entry_size)
-            .and_then(|n| file.offset().checked_add(n))
-            .ok_or_else(|| dynamic_range_error(header.vaddr(), bytes))?;
-        reader.read_exact_at(offset, &mut raw[..entry_size as usize])?;
-        let (tag, value) = match class {
-            ElfClass::Elf32 => (
-                u64::from(read_u32(&raw, 0, profile.endian())?),
-                u64::from(read_u32(&raw, 4, profile.endian())?),
-            ),
-            ElfClass::Elf64 => (
-                read_u64(&raw, 0, profile.endian())?,
-                read_u64(&raw, 8, profile.endian())?,
-            ),
-        };
-        if tag == DT_NULL {
-            terminated = true;
-            break;
-        }
-        let bit = profile.check_dynamic_tag(tag, value)?;
-        if tag != DT_NEEDED && seen & bit != 0 {
-            return Err(dynamic_error(tag, value));
-        }
-        seen |= bit;
-        info.entries.try_reserve(1).map_err(|_| {
-            LoadError::new(
-                LoadErrorKind::OutOfMemory,
-                ErrorContext::DynamicTag { tag, value },
-            )
-        })?;
-        info.entries.push(DynamicEntry { tag, value });
-    }
-    if !terminated {
-        return Err(dynamic_error(DT_NULL, bytes));
-    }
-    validate_metadata(&info, segments, class, limits)?;
+    validate_lifecycle(&info, segments, class, limits)?;
     info.tables = relocation_tables(&info, segments, class)?;
     let mut total = 0u64;
     for table in info.relocation_tables() {
@@ -183,50 +173,66 @@ pub(crate) fn read_dynamic(
     Ok(info)
 }
 
-fn validate_metadata(
+// Batch small VFS reads without allocating for the declared table size. Stop
+// at the first terminator, even if the rest of the block contains padding.
+fn read_entries(
+    reader: &impl ElfReader,
+    file: FileRange,
+    target: ElfTarget,
+    entry_size: u64,
+    limits: &LoadLimits,
+) -> LoadResult<Vec<DynamicEntry>> {
+    let mut entries = Vec::new();
+    let mut seen = 0u64;
+    let mut buffer = [0; 128];
+    let count = file.len() / entry_size;
+    let mut consumed = 0;
+    while consumed < count {
+        let available = limits.remaining_dynamic_entries(consumed)?;
+        let batch = (count - consumed)
+            .min(available)
+            .min(buffer.len() as u64 / entry_size);
+        let block = &mut buffer[..(batch * entry_size) as usize];
+        // The entire file range was checked against the backing PT_LOAD.
+        reader.read_exact_at(file.offset() + consumed * entry_size, block)?;
+        for raw in block.chunks_exact(entry_size as usize) {
+            let (tag, value) = match target.class() {
+                ElfClass::Elf32 => (
+                    u64::from(read_u32(raw, 0, target.endian())?),
+                    u64::from(read_u32(raw, 4, target.endian())?),
+                ),
+                ElfClass::Elf64 => (
+                    read_u64(raw, 0, target.endian())?,
+                    read_u64(raw, 8, target.endian())?,
+                ),
+            };
+            if tag == DT_NULL {
+                return Ok(entries);
+            }
+            let bit = singleton_bit(tag);
+            if seen & bit != 0 {
+                return Err(dynamic_error(tag, value));
+            }
+            seen |= bit;
+            entries.try_reserve(1).map_err(|_| {
+                LoadError::new(
+                    LoadErrorKind::OutOfMemory,
+                    ErrorContext::DynamicTag { tag, value },
+                )
+            })?;
+            entries.push(DynamicEntry { tag, value });
+        }
+        consumed += batch;
+    }
+    Err(dynamic_error(DT_NULL, file.len()))
+}
+
+fn validate_lifecycle(
     info: &DynamicInfo,
     segments: &[LoadSegmentInfo],
     class: ElfClass,
     limits: &LoadLimits,
 ) -> LoadResult<()> {
-    let strtab = info.value(DT_STRTAB);
-    let strsz = info.value(DT_STRSZ);
-    match (strtab, strsz) {
-        (None, None) => {}
-        (Some(address), Some(len)) => {
-            if len != 0 {
-                vaddr_to_file_range(segments, TargetAddress::new(address), len)
-                    .map_err(|_| dynamic_error(DT_STRTAB, address))?;
-            }
-        }
-        _ => return Err(dynamic_error(DT_STRTAB, 0)),
-    }
-    for offset in info.needed().chain(info.value(DT_SONAME)) {
-        if strtab.is_none() || offset >= strsz.unwrap_or(0) {
-            return Err(dynamic_error(DT_STRTAB, offset));
-        }
-    }
-    match (info.value(DT_SYMTAB), info.value(DT_SYMENT)) {
-        (None, None) => {}
-        (Some(address), Some(size)) => {
-            let expected = match class {
-                ElfClass::Elf32 => 16,
-                ElfClass::Elf64 => 24,
-            };
-            if size != expected {
-                return Err(dynamic_error(DT_SYMENT, size));
-            }
-            vaddr_to_file_range(segments, TargetAddress::new(address), size)
-                .map_err(|_| dynamic_error(DT_SYMTAB, address))?;
-        }
-        _ => return Err(dynamic_error(DT_SYMTAB, 0)),
-    }
-    for (tag, len) in [(DT_HASH, 8), (DT_GNU_HASH, 16)] {
-        if let Some(address) = info.value(tag) {
-            vaddr_to_file_range(segments, TargetAddress::new(address), len)
-                .map_err(|_| dynamic_error(tag, address))?;
-        }
-    }
     let word_size = match class {
         ElfClass::Elf32 => 4,
         ElfClass::Elf64 => 8,

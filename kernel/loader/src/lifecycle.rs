@@ -23,8 +23,7 @@ use crate::{
     elf::{read_u32, read_u64, DynamicInfo, LoadSegmentInfo},
     error::{ErrorContext, LoadErrorKind},
     memory::{AllocationOffset, MemoryPermissions, TargetAddress, TargetRange},
-    profile::{ElfClass, LoadProfile},
-    ImageMapping, LoadError, LoadResult,
+    ElfClass, ElfTarget, ImageMapping, LoadError, LoadResult,
 };
 use alloc::vec::Vec;
 use goblin::elf::dynamic::{DT_FINI, DT_FINI_ARRAY, DT_INIT, DT_INIT_ARRAY, DT_PREINIT_ARRAY};
@@ -43,7 +42,7 @@ pub struct LifecyclePlan {
 impl LifecyclePlan {
     pub(crate) fn build(
         allocation: &impl ImageMapping,
-        profile: &LoadProfile,
+        target: ElfTarget,
         segments: &[LoadSegmentInfo],
         image_range: TargetRange,
         dynamic: Option<&DynamicInfo>,
@@ -54,7 +53,7 @@ impl LifecyclePlan {
         };
         let reader = LifecycleReader {
             allocation,
-            profile,
+            target,
             segments,
             image_range,
         };
@@ -84,7 +83,7 @@ impl LifecyclePlan {
 
 struct LifecycleReader<'a, A> {
     allocation: &'a A,
-    profile: &'a LoadProfile,
+    target: ElfTarget,
     segments: &'a [LoadSegmentInfo],
     image_range: TargetRange,
 }
@@ -120,7 +119,7 @@ impl<A: ImageMapping> LifecycleReader<'_, A> {
         if range.is_empty() {
             return Ok(());
         }
-        let (word_size, sentinel) = match self.profile.class() {
+        let (word_size, sentinel) = match self.target.class() {
             ElfClass::Elf32 => (4, u64::from(u32::MAX)),
             ElfClass::Elf64 => (8, u64::MAX),
         };
@@ -151,9 +150,9 @@ impl<A: ImageMapping> LifecycleReader<'_, A> {
                         value: range.start().get() + index * word_size,
                     })
                 })?;
-            let value = match self.profile.class() {
-                ElfClass::Elf32 => u64::from(read_u32(&raw, 0, self.profile.endian())?),
-                ElfClass::Elf64 => read_u64(&raw, 0, self.profile.endian())?,
+            let value = match self.target.class() {
+                ElfClass::Elf32 => u64::from(read_u32(&raw, 0, self.target.endian())?),
+                ElfClass::Elf64 => read_u64(&raw, 0, self.target.endian())?,
             };
             // Preserve the existing loader convention for unused array slots.
             if value == 0 || value == sentinel {
@@ -171,16 +170,14 @@ impl<A: ImageMapping> LifecycleReader<'_, A> {
         tag: u64,
         function: TargetAddress,
     ) -> LoadResult<()> {
-        let mode = self.profile.entry_mode();
-        let alignment = u64::from(mode.instruction_alignment());
-        if function.get().checked_rem(alignment) != Some(0) {
+        let size = self.target.instruction_size();
+        if !function.get().is_multiple_of(size) {
             return Err(lifecycle_error(
                 LoadErrorKind::InvalidAlignment,
                 tag,
                 function.get(),
             ));
         }
-        let size = u64::from(mode.minimum_instruction_size());
         let vaddr = function
             .get()
             .checked_sub(self.allocation.base().get())

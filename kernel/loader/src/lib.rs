@@ -23,14 +23,22 @@
 //! Call [`load_elf`] with a reader, [`LoadRequest`], allocator and code cache
 //! backend to obtain an owning [`LoadedImage`]. Loading prepares callback plans
 //! without executing the entry or init/fini. Internal `elf` and `image` stages
-//! remain crate-private; the complete dynamic linker will reuse those stages.
+//! remain crate-private. An [`ElfTarget`] describes the execution ABI and
+//! [`LoadLimits`] bounds one image. Unknown metadata is preserved during
+//! inspection. The standalone path checks its own runtime requirements.
+//!
+//! For process startup, use [`plan_executable`] to discover PT_INTERP and
+//! [`load_executable`] to map the pair. The interpreter handles dynamic tables,
+//! relocations, TLS and RELRO. Keep [`LoadedExecutable`] alive while either
+//! image is in use. A failed load drops the new mappings before any ELF code
+//! runs. Fixed backing is disposable and its previous bytes are not restored.
 //! Host backends implement [`ElfReader`], [`ImageAllocator`], [`ImageMapping`] and [`CodeCache`],
 //! available directly from the crate root. Memory support types remain in [`memory`].
 
 mod cache;
 pub mod error;
+mod limits;
 pub mod memory;
-pub mod profile;
 pub mod reader;
 pub use cache::CodeCache;
 pub use error::{LoadError, LoadResult};
@@ -44,11 +52,12 @@ mod lifecycle;
 mod load;
 mod relocation;
 
-pub use elf::ProgramHeaderTable;
+pub use elf::{ElfClass, ElfData, ElfMachine, ElfTarget, ProgramHeaderTable};
 pub use lifecycle::LifecyclePlan;
+pub use limits::LoadLimits;
 pub use load::{
-    load_elf, load_executable, plan_executable, ExecutablePlan, LoadRequest, LoadedExecutable,
-    LoadedImage,
+    load_elf, load_executable, plan_executable, ExecutablePlan, LoadPurpose, LoadRequest,
+    LoadedExecutable, LoadedImage,
 };
 
 #[cfg(test)]

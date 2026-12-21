@@ -32,30 +32,20 @@ use blueos_loader::{
     load_executable, plan_executable, LoadError, LoadedExecutable,
 };
 use blueos_loader::{
-    load_elf, profile::LoadLimits, ElfReader, LoadRequest, LoadResult, LoadedImage,
+    load_elf, ElfReader, ElfTarget, LoadLimits, LoadRequest, LoadResult, LoadedImage,
 };
 #[cfg(user_mode)]
 use core::ffi::CStr;
 
-/// Native loader profile selected by the build target.
-#[cfg(target_arch = "riscv32")]
-pub fn board_load_profile() -> blueos_loader::profile::LoadProfile {
-    blueos_loader::profile::LoadProfile::riscv32()
-}
-
-#[cfg(target_arch = "riscv64")]
-pub fn board_load_profile() -> blueos_loader::profile::LoadProfile {
-    blueos_loader::profile::LoadProfile::riscv64()
-}
-
-#[cfg(target_arch = "aarch64")]
-pub fn board_load_profile() -> blueos_loader::profile::LoadProfile {
-    blueos_loader::profile::LoadProfile::aarch64()
-}
-
-/// Default load request using the native profile.
-pub fn load_request() -> LoadRequest {
-    LoadRequest::new(board_load_profile(), LoadLimits::DEFAULT)
+/// Target and resource bounds shared by flat and paged loads.
+pub const fn load_request() -> LoadRequest {
+    #[cfg(target_arch = "riscv32")]
+    let target = ElfTarget::RISCV32;
+    #[cfg(target_arch = "riscv64")]
+    let target = ElfTarget::RISCV64;
+    #[cfg(target_arch = "aarch64")]
+    let target = ElfTarget::AARCH64;
+    LoadRequest::new(target, LoadLimits::DEFAULT)
 }
 
 /// Load and finalize one standalone image through a host-provided reader.
@@ -122,7 +112,7 @@ fn open_interpreter(path: &CStr) -> LoadResult<super::adapters::VfsElfReader> {
 #[cfg(all(user_mode, not(enable_vfs)))]
 fn open_interpreter(_path: &CStr) -> LoadResult<super::adapters::SliceElfReader<'static>> {
     Err(LoadError::new(
-        LoadErrorKind::UnsupportedByProfile,
+        LoadErrorKind::Unsupported,
         ErrorContext::None,
     ))
 }

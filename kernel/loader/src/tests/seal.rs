@@ -15,15 +15,14 @@
 //! Cache publication, final segment/RELRO permissions and allocation lifetime.
 
 use super::{
-    failure, plan, tags, Allocation, Allocator, Fixture, State, BASE, DYNVA, PROFILES, RELVA,
-    TARGET,
+    failure, plan, tags, Allocation, Allocator, Fixture, State, BASE, DYNVA, RELVA, TARGET, TARGETS,
 };
 use crate::{
     error::{ErrorContext, LoadErrorKind, LoadStage},
     image::RelocatedImage,
     memory::{AllocationOffset, MemoryPermissions, ProtectionLevel, TargetAddress, TargetRange},
-    profile::{ElfClass, LoadLimits, LoadProfile, LoadPurpose},
-    CodeCache, ImageMapping, LoadError, LoadResult,
+    CodeCache, ElfClass, ElfTarget, ImageMapping, LoadError, LoadLimits, LoadPurpose, LoadRequest,
+    LoadResult,
 };
 use alloc::{rc::Rc, vec, vec::Vec};
 use blueos_test_macro::test;
@@ -83,7 +82,21 @@ fn relocated(
     base: u64,
     purpose: LoadPurpose,
 ) -> RelocatedImage<Allocation> {
-    plan(fixture, purpose, LoadLimits::DEFAULT, state.clone())
+    relocate_with_request(
+        fixture,
+        state,
+        base,
+        super::request(fixture.target, purpose, LoadLimits::DEFAULT),
+    )
+}
+
+fn relocate_with_request(
+    fixture: &Fixture,
+    state: Rc<State>,
+    base: u64,
+    request: LoadRequest,
+) -> RelocatedImage<Allocation> {
+    super::plan_with_request(fixture, request, state.clone())
         .unwrap()
         .allocate(Allocator { state, base })
         .unwrap()
@@ -96,7 +109,7 @@ fn relocated(
 }
 
 fn flags(fixture: &mut Fixture, index: usize, flags: u32) {
-    let (base, stride, offset) = match fixture.profile.class() {
+    let (base, stride, offset) = match fixture.target.class() {
         ElfClass::Elf32 => (52, 32, 24),
         ElfClass::Elf64 => (64, 56, 4),
     };
@@ -104,13 +117,7 @@ fn flags(fixture: &mut Fixture, index: usize, flags: u32) {
 }
 
 fn relro(fixture: &mut Fixture, start: u64, len: u64) {
-    let (base, stride, count) = match fixture.profile.class() {
-        ElfClass::Elf32 => (52, 32, 44),
-        ElfClass::Elf64 => (64, 56, 56),
-    };
-    fixture.bytes[base + 3 * stride..base + 4 * stride].fill(0);
-    fixture.number(count, 4, 2);
-    fixture.ph(3, 0, u64::from(PT_GNU_RELRO));
+    fixture.add_metadata_header(PT_GNU_RELRO);
     fixture.ph(3, 2, start);
     fixture.ph(3, 4, len);
 }
@@ -126,8 +133,8 @@ fn permission_updates(state: &State) -> Vec<(u64, u64, MemoryPermissions)> {
 
 #[test]
 fn sealing_synchronizes_code_without_reapplying_segment_permissions() {
-    for profile in PROFILES {
-        let fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+    for target in TARGETS {
+        let fixture = Fixture::new(target, &[(DT_NULL, 0)]);
         let state = Rc::new(State::default());
         let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable);
         let writes = state.writes.get();
@@ -170,12 +177,12 @@ fn sealing_synchronizes_code_without_reapplying_segment_permissions() {
 
 #[test]
 fn sealing_relro_removes_only_write_after_relative_relocation() {
-    for profile in PROFILES {
-        let mut dynamic = tags(profile.class(), DT_RELA, RELVA, 1);
+    for target in TARGETS {
+        let mut dynamic = tags(target.class(), DT_RELA, RELVA, 1);
         dynamic.push((DT_NULL, 0));
-        let mut fixture = Fixture::new(profile, &dynamic);
+        let mut fixture = Fixture::new(target, &dynamic);
         relro(&mut fixture, TARGET, 16);
-        let kind = if profile.machine() == LoadProfile::aarch64().machine() {
+        let kind = if target.machine() == ElfTarget::AARCH64.machine() {
             R_AARCH64_RELATIVE
         } else {
             R_RISCV_RELATIVE
@@ -184,7 +191,7 @@ fn sealing_relro_removes_only_write_after_relative_relocation() {
         let state = Rc::new(State::default());
         let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable);
         let mut word = [0; 8];
-        let width = if profile.class() == ElfClass::Elf32 {
+        let width = if target.class() == ElfClass::Elf32 {
             4
         } else {
             8
@@ -210,9 +217,9 @@ fn sealing_relro_removes_only_write_after_relative_relocation() {
 
 #[test]
 fn sealing_handles_relro_at_segment_boundaries_and_empty_relro() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for (start, len) in [(DYNVA, 0x100), (TARGET, 0x100), (DYNVA, 0x900), (TARGET, 0)] {
-            let mut fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+            let mut fixture = Fixture::new(target, &[(DT_NULL, 0)]);
             relro(&mut fixture, start, len);
             let state = Rc::new(State::default());
             let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable);
@@ -235,8 +242,8 @@ fn sealing_handles_relro_at_segment_boundaries_and_empty_relro() {
 
 #[test]
 fn mapping_resets_padding_and_holes_before_applying_segment_permissions() {
-    for profile in PROFILES {
-        let mut fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+    for target in TARGETS {
+        let mut fixture = Fixture::new(target, &[(DT_NULL, 0)]);
         fixture.entry(BASE + 4);
         fixture.ph(0, 1, 0x204);
         fixture.ph(0, 2, BASE + 4);
@@ -272,8 +279,8 @@ fn mapping_resets_padding_and_holes_before_applying_segment_permissions() {
 
 #[test]
 fn sealing_synchronizes_every_executable_segment() {
-    for profile in PROFILES {
-        let mut fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+    for target in TARGETS {
+        let mut fixture = Fixture::new(target, &[(DT_NULL, 0)]);
         flags(&mut fixture, 1, PF_R | PF_X);
         let state = Rc::new(State::default());
         let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable);
@@ -293,8 +300,8 @@ fn sealing_synchronizes_every_executable_segment() {
 
 #[test]
 fn sealing_without_executable_segments_preserves_mapped_permissions() {
-    for profile in PROFILES {
-        let mut fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+    for target in TARGETS {
+        let mut fixture = Fixture::new(target, &[(DT_NULL, 0)]);
         flags(&mut fixture, 0, PF_R);
         fixture.entry(0);
         let state = Rc::new(State::default());
@@ -309,12 +316,12 @@ fn sealing_without_executable_segments_preserves_mapped_permissions() {
 
 #[test]
 fn sealing_uses_runtime_addresses_for_low_and_full_width_bases() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for base in [0, 0x1_0000_8000] {
-            if base > u64::from(u32::MAX) && profile.class() == ElfClass::Elf32 {
+            if base > u64::from(u32::MAX) && target.class() == ElfClass::Elf32 {
                 continue;
             }
-            let fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+            let fixture = Fixture::new(target, &[(DT_NULL, 0)]);
             let state = Rc::new(State::default());
             let image = relocated(&fixture, state.clone(), base, LoadPurpose::Executable);
             let mut cache = Cache::new(state.clone());
@@ -327,18 +334,15 @@ fn sealing_uses_runtime_addresses_for_low_and_full_width_bases() {
 
 #[test]
 fn sealing_rejects_insufficient_protection_before_finalization() {
-    for base in PROFILES {
-        let profile = base.with_required_protection(ProtectionLevel::HardwareEnforced);
-        assert_eq!(
-            profile.required_protection(),
-            ProtectionLevel::HardwareEnforced
-        );
-        let fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+    for target in TARGETS {
+        let request = LoadRequest::new(target, LoadLimits::DEFAULT)
+            .with_required_protection(ProtectionLevel::HardwareEnforced);
+        let fixture = Fixture::new(target, &[(DT_NULL, 0)]);
         let state = Rc::new(State::default());
-        let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable);
+        let image = relocate_with_request(&fixture, state.clone(), 0x8000, request);
         let mut cache = Cache::new(state.clone());
         let error = failure(image.seal(&mut cache));
-        assert_eq!(error.kind(), LoadErrorKind::UnsupportedByProfile);
+        assert_eq!(error.kind(), LoadErrorKind::PermissionConflict);
         assert_eq!(error.stage(), Some(LoadStage::Seal));
         assert!(matches!(
             error.context(),
@@ -356,18 +360,19 @@ fn sealing_rejects_insufficient_protection_before_finalization() {
 
 #[test]
 fn sealing_accepts_and_reports_hardware_enforcement() {
-    for base in PROFILES {
+    for target in TARGETS {
         for required in [
             ProtectionLevel::LogicalOnly,
             ProtectionLevel::HardwareEnforced,
         ] {
-            let profile = base.with_required_protection(required);
-            let fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+            let request =
+                LoadRequest::new(target, LoadLimits::DEFAULT).with_required_protection(required);
+            let fixture = Fixture::new(target, &[(DT_NULL, 0)]);
             let state = Rc::new(State::default());
             state
                 .protection_level
                 .set(ProtectionLevel::HardwareEnforced);
-            let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable)
+            let image = relocate_with_request(&fixture, state.clone(), 0x8000, request)
                 .seal(&mut Cache::new(state))
                 .unwrap();
             assert_eq!(image.protection_level(), ProtectionLevel::HardwareEnforced);
@@ -377,9 +382,9 @@ fn sealing_accepts_and_reports_hardware_enforcement() {
 
 #[test]
 fn sealing_cache_failure_skips_relro_and_drops_the_mapping_once() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for fail_on in [1, 2] {
-            let mut fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+            let mut fixture = Fixture::new(target, &[(DT_NULL, 0)]);
             flags(&mut fixture, 1, PF_R | PF_X);
             let state = Rc::new(State::default());
             let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable);
@@ -401,7 +406,7 @@ fn sealing_cache_failure_skips_relro_and_drops_the_mapping_once() {
 
 #[test]
 fn sealing_preserves_cache_backend_error_context() {
-    let fixture = Fixture::new(LoadProfile::riscv64(), &[(DT_NULL, 0)]);
+    let fixture = Fixture::new(ElfTarget::RISCV64, &[(DT_NULL, 0)]);
     let state = Rc::new(State::default());
     let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable);
     let mut cache = Cache::new(state);
@@ -415,8 +420,8 @@ fn sealing_preserves_cache_backend_error_context() {
 
 #[test]
 fn sealing_relro_failure_keeps_cleanup_responsibility() {
-    for profile in PROFILES {
-        let mut fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+    for target in TARGETS {
+        let mut fixture = Fixture::new(target, &[(DT_NULL, 0)]);
         relro(&mut fixture, TARGET, 16);
         let state = Rc::new(State::default());
         let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable);
@@ -442,9 +447,9 @@ fn sealing_relro_failure_keeps_cleanup_responsibility() {
 
 #[test]
 fn mapping_protection_failure_occurs_after_all_copies_and_releases_the_mapping() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for (index, offset, len) in [(1, 0, 0x1900), (2, 0, 0x100), (3, 0x1000, 0x900)] {
-            let fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+            let fixture = Fixture::new(target, &[(DT_NULL, 0)]);
             let state = Rc::new(State::default());
             state.fail_protect.set(Some(index));
             let error = failure(

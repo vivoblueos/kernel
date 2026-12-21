@@ -17,35 +17,29 @@
 use super::{
     fixture::{ElfFixtureBuilder, ProgramHeaderFixture},
     support::SliceElfReader,
+    TARGETS,
 };
 use crate::{
     error::{ErrorContext, HeaderField, LimitKind, LoadErrorKind, LoadStage, ProgramHeaderField},
     image::{ImageLoader, PlannedImage},
-    memory::{MemoryPermissions, TargetAddress},
-    profile::{ElfClass, ElfMachine, LoadLimits, LoadProfile, SegmentPermissionPolicy},
+    memory::TargetAddress,
     reader::ElfReader,
-    LoadError, LoadRequest, LoadResult,
+    ElfClass, ElfMachine, ElfTarget, LoadError, LoadLimits, LoadRequest, LoadResult,
 };
 use blueos_test_macro::test;
 use core::cell::Cell;
 use goblin::elf::{
     header::{EM_AARCH64, EM_RISCV, ET_DYN, ET_EXEC},
-    program_header::{PF_R, PF_W, PF_X, PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD, PT_NOTE, PT_NULL},
+    program_header::{PF_R, PF_W, PF_X, PT_GNU_RELRO, PT_LOAD, PT_NOTE, PT_NULL},
 };
 
-const PROFILES: [LoadProfile; 3] = [
-    LoadProfile::riscv32(),
-    LoadProfile::riscv64(),
-    LoadProfile::aarch64(),
-];
-
-fn fixture(profile: LoadProfile, kind: u16) -> ElfFixtureBuilder {
-    let machine = match profile.machine() {
+fn fixture(target: ElfTarget, kind: u16) -> ElfFixtureBuilder {
+    let machine = match target.machine() {
         ElfMachine::Riscv => EM_RISCV,
         ElfMachine::Aarch64 => EM_AARCH64,
         ElfMachine::Other(machine) => machine,
     };
-    match profile.class() {
+    match target.class() {
         ElfClass::Elf32 => ElfFixtureBuilder::elf32(machine, kind),
         ElfClass::Elf64 => ElfFixtureBuilder::elf64(machine, kind),
     }
@@ -54,16 +48,13 @@ fn fixture(profile: LoadProfile, kind: u16) -> ElfFixtureBuilder {
 
 fn plan(
     bytes: &[u8],
-    profile: LoadProfile,
+    target: ElfTarget,
     limits: LoadLimits,
 ) -> LoadResult<PlannedImage<SliceElfReader<'_>>> {
-    ImageLoader::new(
-        SliceElfReader::new(bytes),
-        LoadRequest::new(profile, limits),
-    )
-    .admit()?
-    .inspect()?
-    .plan()
+    ImageLoader::new(SliceElfReader::new(bytes), LoadRequest::new(target, limits))
+        .admit()?
+        .inspect()?
+        .plan()
 }
 
 fn failure<T>(result: LoadResult<T>) -> LoadError {
@@ -100,10 +91,39 @@ impl Drop for ObservedReader<'_> {
 }
 
 #[test]
+fn riscv_float_abi_does_not_restrict_local_or_interpreted_planning() {
+    for target in [ElfTarget::RISCV32, ElfTarget::RISCV64] {
+        for flags in [0, 2, 4, 6] {
+            let mut bytes = fixture(target, ET_DYN)
+                .with_flags(flags)
+                .with_program_header(ProgramHeaderFixture {
+                    filesz: 0x100,
+                    ..ProgramHeaderFixture::load()
+                })
+                .build();
+            bytes.resize(0x100, 0);
+            let inspect = || {
+                ImageLoader::new(
+                    SliceElfReader::new(&bytes),
+                    LoadRequest::new(target, LoadLimits::DEFAULT),
+                )
+                .admit()
+                .unwrap()
+                .inspect()
+                .unwrap()
+            };
+            let local = inspect().plan().unwrap();
+            let interpreted = inspect().plan_for_interpreter(16).unwrap();
+            assert_eq!(local.entry(), interpreted.entry());
+        }
+    }
+}
+
+#[test]
 fn planning_sorts_segments_and_preserves_header_indices() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for kind in [ET_DYN, ET_EXEC] {
-            let bytes = fixture(profile, kind)
+            let bytes = fixture(target, kind)
                 .with_program_header(ProgramHeaderFixture {
                     vaddr: TargetAddress::new(0x1100),
                     flags: PF_R | PF_W,
@@ -115,7 +135,7 @@ fn planning_sorts_segments_and_preserves_header_indices() {
                 })
                 .with_program_header(ProgramHeaderFixture::load())
                 .build();
-            let image = plan(&bytes, profile, LoadLimits::DEFAULT).unwrap();
+            let image = plan(&bytes, target, LoadLimits::DEFAULT).unwrap();
             assert_eq!(image.segments().len(), 2);
             assert_eq!(image.segments()[0].index(), 2);
             assert_eq!(image.segments()[1].index(), 0);
@@ -130,15 +150,15 @@ fn planning_sorts_segments_and_preserves_header_indices() {
 
 #[test]
 fn planning_uses_normalized_segment_alignment() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for (align, expected) in [(0, 1), (1, 1), (4, 4)] {
-            let bytes = fixture(profile, ET_DYN)
+            let bytes = fixture(target, ET_DYN)
                 .with_program_header(ProgramHeaderFixture {
                     align,
                     ..ProgramHeaderFixture::load()
                 })
                 .build();
-            let image = plan(&bytes, profile, LoadLimits::DEFAULT).unwrap();
+            let image = plan(&bytes, target, LoadLimits::DEFAULT).unwrap();
             assert_eq!(image.max_alignment(), expected);
             assert_eq!(image.segments()[0].align(), expected);
             assert_eq!(image.image_range().len(), 0x100);
@@ -148,8 +168,8 @@ fn planning_uses_normalized_segment_alignment() {
 
 #[test]
 fn planning_accepts_matching_alignment_remainders() {
-    for profile in PROFILES {
-        let bytes = fixture(profile, ET_DYN)
+    for target in TARGETS {
+        let bytes = fixture(target, ET_DYN)
             .with_entry(0x1004)
             .with_program_header(ProgramHeaderFixture {
                 offset: 4,
@@ -158,7 +178,7 @@ fn planning_accepts_matching_alignment_remainders() {
                 ..ProgramHeaderFixture::load()
             })
             .build();
-        let image = plan(&bytes, profile, LoadLimits::DEFAULT).unwrap();
+        let image = plan(&bytes, target, LoadLimits::DEFAULT).unwrap();
         assert_eq!(image.image_range().start().get(), 0x1000);
         assert_eq!(image.image_range().len(), 0x1000);
         assert_eq!(image.max_alignment(), 0x1000);
@@ -167,19 +187,19 @@ fn planning_accepts_matching_alignment_remainders() {
 
 #[test]
 fn planning_rejects_invalid_segment_alignment() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for (align, vaddr, kind) in [
             (3, 0x1000, LoadErrorKind::InvalidAlignment),
             (4, 0x1002, LoadErrorKind::BadElf),
         ] {
-            let bytes = fixture(profile, ET_DYN)
+            let bytes = fixture(target, ET_DYN)
                 .with_program_header(ProgramHeaderFixture {
                     align,
                     vaddr: TargetAddress::new(vaddr),
                     ..ProgramHeaderFixture::load()
                 })
                 .build();
-            let error = failure(plan(&bytes, profile, LoadLimits::DEFAULT));
+            let error = failure(plan(&bytes, target, LoadLimits::DEFAULT));
             assert_plan_error(&error, kind);
             assert!(
                 matches!(error.context(), ErrorContext::ProgramHeader { index: 0, field: ProgramHeaderField::Align, value } if *value == align)
@@ -190,9 +210,9 @@ fn planning_rejects_invalid_segment_alignment() {
 
 #[test]
 fn planning_ignores_empty_segments_in_layout_geometry() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for (vaddr, align) in [(0, 3), (0x1080, 0), (0x8000_0000, 0x8000_0000)] {
-            let bytes = fixture(profile, ET_DYN)
+            let bytes = fixture(target, ET_DYN)
                 .with_program_header(ProgramHeaderFixture {
                     vaddr: TargetAddress::new(vaddr),
                     align,
@@ -203,7 +223,7 @@ fn planning_ignores_empty_segments_in_layout_geometry() {
                 })
                 .with_program_header(ProgramHeaderFixture::load())
                 .build();
-            let image = plan(&bytes, profile, LoadLimits::DEFAULT).unwrap();
+            let image = plan(&bytes, target, LoadLimits::DEFAULT).unwrap();
             assert_eq!(image.segments().len(), 1);
             assert_eq!(image.segments()[0].index(), 1);
             assert_eq!(image.image_range().start().get(), 0x1000);
@@ -215,16 +235,16 @@ fn planning_ignores_empty_segments_in_layout_geometry() {
 
 #[test]
 fn planning_rejects_missing_and_empty_load_segments() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for bytes in [
-            fixture(profile, ET_EXEC).build(),
-            fixture(profile, ET_DYN)
+            fixture(target, ET_EXEC).build(),
+            fixture(target, ET_DYN)
                 .with_program_header(ProgramHeaderFixture {
                     kind: PT_NOTE,
                     ..ProgramHeaderFixture::load()
                 })
                 .build(),
-            fixture(profile, ET_EXEC)
+            fixture(target, ET_EXEC)
                 .with_program_header(ProgramHeaderFixture {
                     filesz: 0,
                     memsz: 0,
@@ -233,7 +253,7 @@ fn planning_rejects_missing_and_empty_load_segments() {
                 .build(),
         ] {
             assert_plan_error(
-                &failure(plan(&bytes, profile, LoadLimits::DEFAULT)),
+                &failure(plan(&bytes, target, LoadLimits::DEFAULT)),
                 LoadErrorKind::BadElf,
             );
         }
@@ -242,8 +262,8 @@ fn planning_rejects_missing_and_empty_load_segments() {
 
 #[test]
 fn planning_detects_overlap_across_empty_segments() {
-    for profile in PROFILES {
-        let bytes = fixture(profile, ET_DYN)
+    for target in TARGETS {
+        let bytes = fixture(target, ET_DYN)
             .with_program_header(ProgramHeaderFixture {
                 memsz: 0x200,
                 ..ProgramHeaderFixture::load()
@@ -259,7 +279,7 @@ fn planning_detects_overlap_across_empty_segments() {
                 ..ProgramHeaderFixture::load()
             })
             .build();
-        let error = failure(plan(&bytes, profile, LoadLimits::DEFAULT));
+        let error = failure(plan(&bytes, target, LoadLimits::DEFAULT));
         assert_plan_error(&error, LoadErrorKind::BadElf);
         assert!(matches!(
             error.context(),
@@ -274,10 +294,10 @@ fn planning_detects_overlap_across_empty_segments() {
 
 #[test]
 fn metadata_headers_do_not_consume_load_segment_budget() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for count in [33, 128, 129] {
             let mut builder =
-                fixture(profile, ET_DYN).with_program_header(ProgramHeaderFixture::load());
+                fixture(target, ET_DYN).with_program_header(ProgramHeaderFixture::load());
             for index in 1..count {
                 builder = builder.with_program_header(ProgramHeaderFixture {
                     kind: if index % 2 == 0 { PT_NOTE } else { PT_NULL },
@@ -287,7 +307,7 @@ fn metadata_headers_do_not_consume_load_segment_budget() {
             let bytes = builder.build();
             let result = plan(
                 &bytes,
-                profile,
+                target,
                 LoadLimits::DEFAULT.with_max_load_segments(1),
             );
             if count <= 128 {
@@ -310,9 +330,9 @@ fn metadata_headers_do_not_consume_load_segment_budget() {
 
 #[test]
 fn inspection_counts_empty_load_segments_and_stops_at_budget() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for maximum in [0, 1, 2, 32] {
-            let mut builder = fixture(profile, ET_DYN).with_program_header(ProgramHeaderFixture {
+            let mut builder = fixture(target, ET_DYN).with_program_header(ProgramHeaderFixture {
                 kind: PT_NOTE,
                 ..ProgramHeaderFixture::load()
             });
@@ -334,7 +354,7 @@ fn inspection_counts_empty_load_segments_and_stops_at_budget() {
             let error = failure(
                 ImageLoader::new(
                     reader,
-                    LoadRequest::new(profile, LoadLimits::DEFAULT.with_max_load_segments(maximum)),
+                    LoadRequest::new(target, LoadLimits::DEFAULT.with_max_load_segments(maximum)),
                 )
                 .admit()
                 .unwrap()
@@ -353,8 +373,8 @@ fn inspection_counts_empty_load_segments_and_stops_at_budget() {
 
 #[test]
 fn planning_budgets_include_holes_and_alignment_padding() {
-    for profile in PROFILES {
-        let bytes = fixture(profile, ET_DYN)
+    for target in TARGETS {
+        let bytes = fixture(target, ET_DYN)
             .with_program_header(ProgramHeaderFixture {
                 align: 0x1000,
                 ..ProgramHeaderFixture::load()
@@ -377,7 +397,7 @@ fn planning_budgets_include_holes_and_alignment_padding() {
         );
         assert_eq!(LoadLimits::DEFAULT, LoadLimits::default());
         assert_eq!(
-            plan(&bytes, profile, limits).unwrap().image_range().len(),
+            plan(&bytes, target, limits).unwrap().image_range().len(),
             0x3000
         );
         for (limits, resource) in [
@@ -387,7 +407,7 @@ fn planning_budgets_include_holes_and_alignment_padding() {
                 LimitKind::SegmentAlignment,
             ),
         ] {
-            let error = failure(plan(&bytes, profile, limits));
+            let error = failure(plan(&bytes, target, limits));
             assert_plan_error(&error, LoadErrorKind::ResourceLimit);
             assert!(matches!(
                 (error.context(), resource),
@@ -413,9 +433,9 @@ fn planning_budgets_include_holes_and_alignment_padding() {
 
 #[test]
 fn planning_checks_elf32_endpoints_independently_of_host_width() {
-    let profile = LoadProfile::riscv32();
+    let target = ElfTarget::RISCV32;
     for (memsz, align, valid) in [(0xfff, 1, true), (0x1000, 1, false), (0xfff, 0x1000, false)] {
-        let bytes = fixture(profile, ET_EXEC)
+        let bytes = fixture(target, ET_EXEC)
             .with_entry(0xffff_f000)
             .with_program_header(ProgramHeaderFixture {
                 vaddr: TargetAddress::new(0xffff_f000),
@@ -424,7 +444,7 @@ fn planning_checks_elf32_endpoints_independently_of_host_width() {
                 ..ProgramHeaderFixture::load()
             })
             .build();
-        let result = plan(&bytes, profile, LoadLimits::DEFAULT);
+        let result = plan(&bytes, target, LoadLimits::DEFAULT);
         if valid {
             assert_eq!(
                 result.unwrap().image_range().end().unwrap().get(),
@@ -438,9 +458,9 @@ fn planning_checks_elf32_endpoints_independently_of_host_width() {
 
 #[test]
 fn planning_rejects_alignment_overflow_at_elf64_endpoint() {
-    for profile in [LoadProfile::riscv64(), LoadProfile::aarch64()] {
+    for target in [ElfTarget::RISCV64, ElfTarget::AARCH64] {
         let start = u64::MAX - 0xff;
-        let bytes = fixture(profile, ET_EXEC)
+        let bytes = fixture(target, ET_EXEC)
             .with_entry(start)
             .with_program_header(ProgramHeaderFixture {
                 vaddr: TargetAddress::new(start),
@@ -450,7 +470,7 @@ fn planning_rejects_alignment_overflow_at_elf64_endpoint() {
             })
             .build();
         assert_plan_error(
-            &failure(plan(&bytes, profile, LoadLimits::DEFAULT)),
+            &failure(plan(&bytes, target, LoadLimits::DEFAULT)),
             LoadErrorKind::IntegerOverflow,
         );
     }
@@ -458,21 +478,21 @@ fn planning_rejects_alignment_overflow_at_elf64_endpoint() {
 
 #[test]
 fn planning_requires_a_nonzero_aligned_executable_entry() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for (entry, flags, kind) in [
             (0, PF_R | PF_X, LoadErrorKind::BadElf),
             (0x1001, PF_R | PF_X, LoadErrorKind::InvalidAlignment),
             (0x2000, PF_R | PF_X, LoadErrorKind::PermissionConflict),
             (0x1000, PF_R, LoadErrorKind::PermissionConflict),
         ] {
-            let bytes = fixture(profile, ET_EXEC)
+            let bytes = fixture(target, ET_EXEC)
                 .with_entry(entry)
                 .with_program_header(ProgramHeaderFixture {
                     flags,
                     ..ProgramHeaderFixture::load()
                 })
                 .build();
-            let error = failure(plan(&bytes, profile, LoadLimits::DEFAULT));
+            let error = failure(plan(&bytes, target, LoadLimits::DEFAULT));
             assert_plan_error(&error, kind);
             if entry == 0 {
                 assert!(matches!(
@@ -489,10 +509,10 @@ fn planning_requires_a_nonzero_aligned_executable_entry() {
 
 #[test]
 fn planning_requires_a_whole_instruction_in_one_segment() {
-    for profile in PROFILES {
-        let size = u64::from(profile.entry_mode().minimum_instruction_size());
+    for target in TARGETS {
+        let size = target.instruction_size();
         for (memsz, valid) in [(size - 1, false), (size, true)] {
-            let bytes = fixture(profile, ET_DYN)
+            let bytes = fixture(target, ET_DYN)
                 .with_program_header(ProgramHeaderFixture {
                     memsz,
                     filesz: 0,
@@ -500,7 +520,7 @@ fn planning_requires_a_whole_instruction_in_one_segment() {
                     ..ProgramHeaderFixture::load()
                 })
                 .build();
-            let result = plan(&bytes, profile, LoadLimits::DEFAULT);
+            let result = plan(&bytes, target, LoadLimits::DEFAULT);
             if valid {
                 assert_eq!(result.unwrap().entry().get(), 0x1000);
             } else {
@@ -508,7 +528,7 @@ fn planning_requires_a_whole_instruction_in_one_segment() {
             }
         }
         let half = size / 2;
-        let bytes = fixture(profile, ET_DYN)
+        let bytes = fixture(target, ET_DYN)
             .with_program_header(ProgramHeaderFixture {
                 memsz: half,
                 filesz: 0,
@@ -524,14 +544,14 @@ fn planning_requires_a_whole_instruction_in_one_segment() {
             })
             .build();
         assert_plan_error(
-            &failure(plan(&bytes, profile, LoadLimits::DEFAULT)),
+            &failure(plan(&bytes, target, LoadLimits::DEFAULT)),
             LoadErrorKind::PermissionConflict,
         );
     }
 }
 
-fn image_with_data(profile: LoadProfile, flags: u32) -> alloc::vec::Vec<u8> {
-    fixture(profile, ET_DYN)
+fn image_with_data(target: ElfTarget, flags: u32) -> alloc::vec::Vec<u8> {
+    fixture(target, ET_DYN)
         .with_program_header(ProgramHeaderFixture::load())
         .with_program_header(ProgramHeaderFixture {
             vaddr: TargetAddress::new(0x2000),
@@ -542,8 +562,8 @@ fn image_with_data(profile: LoadProfile, flags: u32) -> alloc::vec::Vec<u8> {
 }
 
 #[test]
-fn planning_applies_default_exact_permission_combinations() {
-    for profile in PROFILES {
+fn planning_requires_readable_segments_and_rejects_writable_code() {
+    for target in TARGETS {
         for (flags, valid) in [
             (PF_R, true),
             (PF_R | PF_W, true),
@@ -554,18 +574,13 @@ fn planning_applies_default_exact_permission_combinations() {
             (PF_W | PF_X, false),
             (PF_R | PF_W | PF_X, false),
         ] {
-            let bytes = image_with_data(profile, flags);
-            let result = plan(&bytes, profile, LoadLimits::DEFAULT);
+            let bytes = image_with_data(target, flags);
+            let result = plan(&bytes, target, LoadLimits::DEFAULT);
             if valid {
                 assert_eq!(result.unwrap().segments().len(), 2);
             } else {
                 let error = failure(result);
-                let kind = if flags & PF_W != 0 && flags & PF_X != 0 {
-                    LoadErrorKind::PermissionConflict
-                } else {
-                    LoadErrorKind::UnsupportedByProfile
-                };
-                assert_plan_error(&error, kind);
+                assert_plan_error(&error, LoadErrorKind::PermissionConflict);
                 assert!(
                     matches!(error.context(), ErrorContext::ProgramHeader { index: 1, field: ProgramHeaderField::Permissions, value } if *value == u64::from(flags))
                 );
@@ -575,92 +590,8 @@ fn planning_applies_default_exact_permission_combinations() {
 }
 
 #[test]
-fn permission_extensions_preserve_other_combinations_and_profiles() {
-    let wx = MemoryPermissions::WRITE.bitor(MemoryPermissions::EXECUTE);
-    for base in PROFILES {
-        let policy = SegmentPermissionPolicy::DEFAULT.with_permissions(wx, true);
-        let profile = base.with_segment_permission_policy(policy);
-        let bytes = image_with_data(profile, PF_W | PF_X);
-        assert!(plan(&bytes, profile, LoadLimits::DEFAULT).is_ok());
-        for rejected in [
-            base,
-            profile.with_segment_permission_policy(policy.with_permissions(wx, false)),
-        ] {
-            assert_plan_error(
-                &failure(plan(&bytes, rejected, LoadLimits::DEFAULT)),
-                LoadErrorKind::PermissionConflict,
-            );
-        }
-        let bytes = image_with_data(profile, PF_R | PF_W | PF_X);
-        assert_plan_error(
-            &failure(plan(&bytes, profile, LoadLimits::DEFAULT)),
-            LoadErrorKind::PermissionConflict,
-        );
-        let restricted = base.with_segment_permission_policy(SegmentPermissionPolicy::new(&[
-            MemoryPermissions::READ.bitor(MemoryPermissions::EXECUTE),
-            wx,
-        ]));
-        assert!(plan(
-            &image_with_data(restricted, PF_W | PF_X),
-            restricted,
-            LoadLimits::DEFAULT
-        )
-        .is_ok());
-        assert_plan_error(
-            &failure(plan(
-                &image_with_data(restricted, PF_R | PF_W),
-                restricted,
-                LoadLimits::DEFAULT,
-            )),
-            LoadErrorKind::UnsupportedByProfile,
-        );
-    }
-}
-
-#[test]
-fn stack_and_segment_permission_policies_are_independent() {
-    let rwx = MemoryPermissions::READ
-        .bitor(MemoryPermissions::WRITE)
-        .bitor(MemoryPermissions::EXECUTE);
-    for base in PROFILES {
-        let segment_allowed = base.with_segment_permission_policy(
-            SegmentPermissionPolicy::DEFAULT.with_permissions(rwx, true),
-        );
-        let bytes = fixture(base, ET_DYN)
-            .with_program_header(ProgramHeaderFixture {
-                flags: PF_R | PF_W | PF_X,
-                ..ProgramHeaderFixture::load()
-            })
-            .with_program_header(ProgramHeaderFixture {
-                kind: PT_GNU_STACK,
-                flags: PF_R | PF_W | PF_X,
-                ..ProgramHeaderFixture::load()
-            })
-            .build();
-        let error = failure(plan(&bytes, segment_allowed, LoadLimits::DEFAULT));
-        assert_eq!(error.stage(), Some(LoadStage::Inspect));
-        assert!(matches!(
-            error.context(),
-            ErrorContext::ProgramHeader {
-                field: ProgramHeaderField::ExecutableStack,
-                ..
-            }
-        ));
-        let stack_allowed = base
-            .with_program_header_policy(base.program_header_policy().with_executable_stack(true));
-        assert_plan_error(
-            &failure(plan(&bytes, stack_allowed, LoadLimits::DEFAULT)),
-            LoadErrorKind::PermissionConflict,
-        );
-        let both = segment_allowed
-            .with_program_header_policy(base.program_header_policy().with_executable_stack(true));
-        assert!(plan(&bytes, both, LoadLimits::DEFAULT).is_ok());
-    }
-}
-
-#[test]
 fn planning_requires_relro_within_one_writable_segment() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for (vaddr, len, valid) in [
             (0x2000, 0x100, true),
             (0x2040, 0x40, true),
@@ -668,7 +599,7 @@ fn planning_requires_relro_within_one_writable_segment() {
             (0x20f0, 0x20, false),
             (0x3000, 1, false),
         ] {
-            let bytes = fixture(profile, ET_DYN)
+            let bytes = fixture(target, ET_DYN)
                 .with_program_header(ProgramHeaderFixture::load())
                 .with_program_header(ProgramHeaderFixture {
                     vaddr: TargetAddress::new(0x2000),
@@ -683,7 +614,7 @@ fn planning_requires_relro_within_one_writable_segment() {
                     ..ProgramHeaderFixture::load()
                 })
                 .build();
-            let result = plan(&bytes, profile, LoadLimits::DEFAULT);
+            let result = plan(&bytes, target, LoadLimits::DEFAULT);
             if valid {
                 assert!(result.is_ok());
             } else {
@@ -695,9 +626,9 @@ fn planning_requires_relro_within_one_writable_segment() {
 
 #[test]
 fn planning_retains_reader_without_further_io() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for valid in [true, false] {
-            let bytes = fixture(profile, ET_DYN)
+            let bytes = fixture(target, ET_DYN)
                 .with_entry(if valid { 0x1000 } else { 0 })
                 .with_program_header(ProgramHeaderFixture::load())
                 .build();
@@ -708,12 +639,11 @@ fn planning_retains_reader_without_further_io() {
                 reads: &reads,
                 drops: &drops,
             };
-            let inspected =
-                ImageLoader::new(reader, LoadRequest::new(profile, LoadLimits::DEFAULT))
-                    .admit()
-                    .unwrap()
-                    .inspect()
-                    .unwrap();
+            let inspected = ImageLoader::new(reader, LoadRequest::new(target, LoadLimits::DEFAULT))
+                .admit()
+                .unwrap()
+                .inspect()
+                .unwrap();
             let previous_reads = reads.get();
             assert_eq!(drops.get(), 0);
             let result = inspected.plan();

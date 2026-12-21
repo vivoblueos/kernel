@@ -97,7 +97,7 @@ if (coverage || profile) {
 }
 
 # The kernel-side flat loader backends are built for the architectures whose
-# loader profiles and execution backends are supported.
+# ELF targets and execution backends are supported.
 _loader_backend_enabled = board_toolchain_info.current_cpu == "riscv32" ||
                           board_toolchain_info.current_cpu == "riscv64" ||
                           board_toolchain_info.current_cpu == "aarch64"

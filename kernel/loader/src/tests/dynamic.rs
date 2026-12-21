@@ -24,7 +24,10 @@ mod relocation;
 #[path = "seal.rs"]
 mod seal;
 
-use super::fixture::{ElfFixtureBuilder, ProgramHeaderFixture};
+use super::{
+    fixture::{ElfFixtureBuilder, ProgramHeaderFixture},
+    TARGETS,
+};
 use crate::{
     elf::RelocationAddend,
     error::{ErrorContext, LimitKind, LoadErrorKind, LoadStage},
@@ -32,8 +35,8 @@ use crate::{
     memory::{
         AllocationOffset, ImageLayout, MemoryPermissions, Placement, ProtectionLevel, TargetAddress,
     },
-    profile::{ElfClass, ElfData, LoadLimits, LoadProfile, LoadPurpose},
-    ElfReader, ImageAllocator, ImageMapping, LoadError, LoadRequest, LoadResult,
+    ElfClass, ElfData, ElfReader, ElfTarget, ImageAllocator, ImageMapping, LoadError, LoadLimits,
+    LoadPurpose, LoadRequest, LoadResult,
 };
 use alloc::{rc::Rc, vec, vec::Vec};
 use blueos_test_macro::test;
@@ -46,10 +49,10 @@ use goblin::elf::{
         DF_1_NOW, DF_1_PIE, DF_BIND_NOW, DF_TEXTREL, DT_BIND_NOW, DT_DEBUG, DT_FLAGS, DT_FLAGS_1,
         DT_GNU_HASH, DT_HASH, DT_INIT, DT_JMPREL, DT_NEEDED, DT_NULL, DT_PLTREL, DT_PLTRELSZ,
         DT_REL, DT_RELA, DT_RELAENT, DT_RELASZ, DT_RELENT, DT_RELSZ, DT_RPATH, DT_SONAME, DT_STRSZ,
-        DT_STRTAB, DT_SYMENT, DT_SYMTAB,
+        DT_STRTAB, DT_SYMENT, DT_SYMTAB, DT_VERNEED, DT_VERNEEDNUM,
     },
     header::{EI_DATA, EM_AARCH64, EM_RISCV, ET_DYN, ET_EXEC},
-    program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_INTERP, PT_LOAD, PT_TLS},
+    program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_LOAD},
 };
 
 const BASE: u64 = 0x1000;
@@ -59,21 +62,16 @@ const RELVA: u64 = 0x2400;
 const STRVA: u64 = 0x2500;
 const TARGET: u64 = 0x2800;
 const STRINGS: &[u8] = b"\0liba.so\0libb.so\0";
-const PROFILES: [LoadProfile; 3] = [
-    LoadProfile::riscv32(),
-    LoadProfile::riscv64(),
-    LoadProfile::aarch64(),
-];
 
 struct Fixture {
     bytes: Vec<u8>,
-    profile: LoadProfile,
+    target: ElfTarget,
     file_len: u64,
 }
 
 impl Fixture {
-    fn new(profile: LoadProfile, tags: &[(u64, u64)]) -> Self {
-        let class = profile.class();
+    fn new(target: ElfTarget, tags: &[(u64, u64)]) -> Self {
+        let class = target.class();
         let size = match class {
             ElfClass::Elf32 => 8,
             ElfClass::Elf64 => 16,
@@ -81,7 +79,7 @@ impl Fixture {
         let builder = match class {
             ElfClass::Elf32 => ElfFixtureBuilder::elf32(EM_RISCV, ET_DYN),
             ElfClass::Elf64 => ElfFixtureBuilder::elf64(
-                if profile.machine() == LoadProfile::aarch64().machine() {
+                if target.machine() == ElfTarget::AARCH64.machine() {
                     EM_AARCH64
                 } else {
                     EM_RISCV
@@ -119,7 +117,7 @@ impl Fixture {
                 align: 4,
             })
             .build();
-        if profile.endian() == ElfData::Big {
+        if target.endian() == ElfData::Big {
             let header_fields: &[(usize, usize)] = match class {
                 ElfClass::Elf32 => &[
                     (16, 2),
@@ -197,7 +195,7 @@ impl Fixture {
         let mut fixture = Self {
             file_len: bytes.len() as u64,
             bytes,
-            profile,
+            target,
         };
         for (index, &(tag, value)) in tags.iter().enumerate() {
             fixture.word(DATA + index * size, tag);
@@ -209,7 +207,7 @@ impl Fixture {
     }
 
     fn word(&mut self, offset: usize, value: u64) {
-        let len = match self.profile.class() {
+        let len = match self.target.class() {
             ElfClass::Elf32 => 4,
             ElfClass::Elf64 => 8,
         };
@@ -217,11 +215,11 @@ impl Fixture {
     }
 
     fn number(&mut self, offset: usize, value: u64, len: usize) {
-        let bytes = match self.profile.endian() {
+        let bytes = match self.target.endian() {
             ElfData::Little => value.to_le_bytes(),
             ElfData::Big => value.to_be_bytes(),
         };
-        let source = if self.profile.endian() == ElfData::Little {
+        let source = if self.target.endian() == ElfData::Little {
             &bytes[..len]
         } else {
             &bytes[8 - len..]
@@ -229,9 +227,19 @@ impl Fixture {
         self.bytes[offset..offset + len].copy_from_slice(source);
     }
 
+    fn add_metadata_header(&mut self, kind: u32) {
+        let (base, stride, count) = match self.target.class() {
+            ElfClass::Elf32 => (52, 32, 44),
+            ElfClass::Elf64 => (64, 56, 56),
+        };
+        self.bytes[base + 3 * stride..base + 4 * stride].fill(0);
+        self.number(count, 4, 2);
+        self.ph(3, 0, u64::from(kind));
+    }
+
     fn ph(&mut self, index: usize, field: usize, value: u64) {
         // Field numbers follow kind/offset/vaddr/filesz/memsz for both classes.
-        let (base, stride, offset, len) = match self.profile.class() {
+        let (base, stride, offset, len) = match self.target.class() {
             ElfClass::Elf32 => (52, 32, [0, 4, 8, 16, 20][field], 4),
             ElfClass::Elf64 => (
                 64,
@@ -261,11 +269,11 @@ impl Fixture {
     ) {
         let file = self.file_offset(address);
         self.word(file, offset);
-        let width = match self.profile.class() {
+        let width = match self.target.class() {
             ElfClass::Elf32 => 4,
             ElfClass::Elf64 => 8,
         };
-        let info = match self.profile.class() {
+        let info = match self.target.class() {
             ElfClass::Elf32 => (u64::from(symbol) << 8) | u64::from(raw_type),
             ElfClass::Elf64 => (u64::from(symbol) << 32) | u64::from(raw_type),
         };
@@ -445,8 +453,8 @@ impl ImageMapping for Allocation {
     }
 }
 
-fn request(profile: LoadProfile, purpose: LoadPurpose, limits: LoadLimits) -> LoadRequest {
-    LoadRequest::new(profile, limits).with_purpose(purpose)
+fn request(target: ElfTarget, purpose: LoadPurpose, limits: LoadLimits) -> LoadRequest {
+    LoadRequest::new(target, limits).with_purpose(purpose)
 }
 fn plan<'a>(
     fixture: &'a Fixture,
@@ -454,13 +462,18 @@ fn plan<'a>(
     limits: LoadLimits,
     state: Rc<State>,
 ) -> LoadResult<PlannedImage<Input<'a>>> {
-    ImageLoader::new(
-        Input { fixture, state },
-        request(fixture.profile, purpose, limits),
-    )
-    .admit()?
-    .inspect()?
-    .plan()
+    plan_with_request(fixture, request(fixture.target, purpose, limits), state)
+}
+
+fn plan_with_request(
+    fixture: &Fixture,
+    request: LoadRequest,
+    state: Rc<State>,
+) -> LoadResult<PlannedImage<Input<'_>>> {
+    ImageLoader::new(Input { fixture, state }, request)
+        .admit()?
+        .inspect()?
+        .plan()
 }
 fn load(
     fixture: &Fixture,
@@ -502,26 +515,20 @@ fn tags(class: ElfClass, kind: u64, address: u64, count: u64) -> Vec<(u64, u64)>
 
 #[test]
 fn dynamic_decodes_rel_and_rela_for_both_classes_and_byte_orders() {
-    for base in PROFILES {
+    for base in TARGETS {
         for endian in [ElfData::Little, ElfData::Big] {
-            let profile = LoadProfile::new(
-                base.class(),
-                endian,
-                base.machine(),
-                base.header_flags(),
-                base.entry_mode(),
-            );
+            let target = base.with_endian(endian);
             for kind in [DT_REL, DT_RELA] {
-                let mut dynamic = tags(profile.class(), kind, RELVA, 2);
+                let mut dynamic = tags(target.class(), kind, RELVA, 2);
                 dynamic.push((DT_NULL, 0));
-                let mut fixture = Fixture::new(profile, &dynamic);
-                let size = relocation_size(profile.class(), kind);
-                let raw_type = if profile.class() == ElfClass::Elf32 {
+                let mut fixture = Fixture::new(target, &dynamic);
+                let size = relocation_size(target.class(), kind);
+                let raw_type = if target.class() == ElfClass::Elf32 {
                     3
                 } else {
                     0x12345678
                 };
-                let minimum_addend = if profile.class() == ElfClass::Elf32 {
+                let minimum_addend = if target.class() == ElfClass::Elf32 {
                     i64::from(i32::MIN)
                 } else {
                     i64::MIN
@@ -576,8 +583,8 @@ fn dynamic_decodes_rel_and_rela_for_both_classes_and_byte_orders() {
 
 #[test]
 fn shared_objects_accept_no_entry_and_no_soname_but_require_dynamic() {
-    for profile in PROFILES {
-        let mut fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+    for target in TARGETS {
+        let mut fixture = Fixture::new(target, &[(DT_NULL, 0)]);
         fixture.entry(0);
         let state = Rc::new(State::default());
         let image = load(
@@ -616,10 +623,10 @@ fn shared_objects_accept_no_entry_and_no_soname_but_require_dynamic() {
 
 #[test]
 fn shared_objects_reject_exec_pie_and_invalid_nonzero_entries() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for case in 0..3 {
             let mut fixture = Fixture::new(
-                profile,
+                target,
                 &[
                     (DT_FLAGS_1, if case == 1 { DF_1_PIE } else { 0 }),
                     (DT_NULL, 0),
@@ -644,7 +651,7 @@ fn shared_objects_reject_exec_pie_and_invalid_nonzero_entries() {
                 if case == 2 {
                     LoadErrorKind::InvalidAlignment
                 } else {
-                    LoadErrorKind::UnsupportedByProfile
+                    LoadErrorKind::Unsupported
                 }
             );
             if case == 1 {
@@ -661,7 +668,7 @@ fn shared_objects_reject_exec_pie_and_invalid_nonzero_entries() {
 
 #[test]
 fn runtime_zero_entry_remains_distinct_from_a_missing_dso_entry() {
-    let fixture = Fixture::new(LoadProfile::riscv32(), &[(DT_NULL, 0)]);
+    let fixture = Fixture::new(ElfTarget::RISCV32, &[(DT_NULL, 0)]);
     let state = Rc::new(State::default());
     let image = plan(
         &fixture,
@@ -682,7 +689,7 @@ fn runtime_zero_entry_remains_distinct_from_a_missing_dso_entry() {
 #[test]
 fn dynamic_preserves_needed_order_and_unresolved_metadata() {
     let fixture = Fixture::new(
-        LoadProfile::riscv32(),
+        ElfTarget::RISCV32,
         &[
             (DT_NEEDED, 9),
             (DT_STRTAB, STRVA),
@@ -708,14 +715,44 @@ fn dynamic_preserves_needed_order_and_unresolved_metadata() {
 }
 
 #[test]
-fn dynamic_rejects_unsupported_tags_and_flags_before_allocation() {
-    for (tag, value) in [
+fn dynamic_preserves_unconsumed_tags_and_flag_bits() {
+    let entries = [
         (DT_RPATH, 1),
+        (DT_VERNEED, 0x1234),
+        (DT_VERNEEDNUM, 1),
         (0x12345678, 0),
+        (0x12345678, 1),
         (DT_FLAGS, DF_TEXTREL),
         (DT_FLAGS_1, 0x80000000),
+        (DT_NULL, 0),
+    ];
+    for target in TARGETS {
+        let fixture = Fixture::new(target, &entries);
+        let image = plan(
+            &fixture,
+            LoadPurpose::Executable,
+            LoadLimits::DEFAULT,
+            Rc::new(State::default()),
+        )
+        .unwrap();
+        let info = image.dynamic().unwrap();
+        assert_eq!(info.value(DT_VERNEED), Some(0x1234));
+        assert_eq!(info.value(DT_FLAGS_1), Some(0x80000000));
+        assert_eq!(info.value(0x12345678), Some(0));
+    }
+}
+
+#[test]
+fn packed_relocations_are_rejected_only_when_decoding_locally() {
+    for tag in [
+        36,
+        0x4000_0026,
+        0x6000_000f,
+        0x6000_0011,
+        0x6fff_e000,
+        0x7000_0012,
     ] {
-        let fixture = Fixture::new(LoadProfile::riscv32(), &[(tag, value), (DT_NULL, 0)]);
+        let fixture = Fixture::new(ElfTarget::AARCH64, &[(tag, RELVA), (DT_NULL, 0)]);
         let state = Rc::new(State::default());
         let error = failure(load(
             &fixture,
@@ -723,47 +760,43 @@ fn dynamic_rejects_unsupported_tags_and_flags_before_allocation() {
             LoadLimits::DEFAULT,
             state.clone(),
         ));
-        assert_eq!(error.stage(), Some(LoadStage::Plan));
-        assert_eq!(error.kind(), LoadErrorKind::UnsupportedByProfile);
+        assert_eq!(error.kind(), LoadErrorKind::UnsupportedRelocation);
+        assert_eq!(error.stage(), Some(LoadStage::Decode));
         assert!(
-            matches!(error.context(),ErrorContext::DynamicTag {tag: actual,value: actual_value} if *actual==tag && *actual_value==value)
+            matches!(error.context(), ErrorContext::DynamicTag { tag: actual, value: RELVA } if *actual == tag)
         );
-        assert_eq!(state.prepares.get(), 0);
-        assert_eq!(state.writes.get(), 0);
-        assert_eq!(state.reader_drops.get(), 1);
+        assert_eq!(state.live.get(), 0);
     }
 }
 
 #[test]
-fn planning_accepts_interpreter_metadata_and_rejects_native_tls() {
-    for kind in [PT_TLS, PT_INTERP] {
-        let base = LoadProfile::riscv32();
-        let profile = base.with_additional_program_headers(&[PT_TLS, PT_INTERP]);
-        let mut fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
-        fixture.ph(2, 0, kind as u64);
-        let state = Rc::new(State::default());
-        let result = plan(
+fn riscv_skips_aarch64_tags_and_reports_the_first_unsupported_relocation_table() {
+    let entries = [
+        (0x7000_0012, RELVA),     // DT_AARCH64_AUTH_RELR
+        (0x6000_0011, RELVA + 8), // DT_ANDROID_RELA
+        (36, RELVA),              // DT_RELR
+        (DT_NULL, 0),
+    ];
+    for target in [ElfTarget::RISCV32, ElfTarget::RISCV64] {
+        let fixture = Fixture::new(target, &entries);
+        let error = failure(load(
             &fixture,
             LoadPurpose::Executable,
             LoadLimits::DEFAULT,
-            state.clone(),
-        );
-        if kind == PT_TLS {
-            let error = failure(result);
-            assert_eq!(error.kind(), LoadErrorKind::UnsupportedByProfile);
-            assert_eq!(error.stage(), Some(LoadStage::Plan));
-        } else {
-            assert!(result.is_ok());
-        }
-        assert_eq!(state.prepares.get(), 0);
-        assert_eq!(state.writes.get(), 0);
+            Rc::new(State::default()),
+        ));
+        assert_eq!(error.kind(), LoadErrorKind::UnsupportedRelocation);
+        assert!(matches!(
+            error.context(),
+            ErrorContext::DynamicTag { tag: 0x6000_0011, value } if *value == RELVA + 8
+        ));
     }
 }
 
 #[test]
 fn dynamic_requires_termination_and_complete_entries() {
     for case in 0..3 {
-        let mut fixture = Fixture::new(LoadProfile::riscv32(), &[(DT_DEBUG, 0)]);
+        let mut fixture = Fixture::new(ElfTarget::RISCV32, &[(DT_DEBUG, 0)]);
         if case == 1 {
             fixture.ph(2, 3, 0);
         }
@@ -796,30 +829,91 @@ fn dynamic_requires_termination_and_complete_entries() {
 }
 
 #[test]
-fn dynamic_rejects_duplicate_singletons_including_zero_values() {
-    for tag in [DT_DEBUG, DT_FLAGS, DT_BIND_NOW] {
-        let fixture = Fixture::new(LoadProfile::riscv32(), &[(tag, 0), (tag, 0), (DT_NULL, 0)]);
-        assert_eq!(
-            failure(plan(
+fn only_shared_objects_require_unique_flags_1() {
+    for target in TARGETS {
+        for (first, second) in [(0, 0), (DF_1_NOW, DF_1_PIE), (DF_1_PIE, DF_1_NOW)] {
+            let entries = [(DT_FLAGS_1, first), (DT_FLAGS_1, second), (DT_NULL, 0)];
+            let fixture = Fixture::new(target, &entries);
+            let state = Rc::new(State::default());
+            let executable = plan(
                 &fixture,
                 LoadPurpose::Executable,
                 LoadLimits::DEFAULT,
-                Rc::new(State::default())
-            ))
-            .kind(),
-            LoadErrorKind::BadElf
-        );
+                state.clone(),
+            )
+            .unwrap();
+            assert!(executable
+                .dynamic()
+                .unwrap()
+                .entries()
+                .eq(entries[..2].iter().copied()));
+
+            let error = failure(plan(
+                &fixture,
+                LoadPurpose::SharedObject,
+                LoadLimits::DEFAULT,
+                state.clone(),
+            ));
+            assert_eq!(error.stage(), Some(LoadStage::Plan));
+            assert_eq!(error.kind(), LoadErrorKind::BadElf);
+            assert!(matches!(
+                error.context(),
+                ErrorContext::DynamicTag { tag: DT_FLAGS_1, value } if *value == second
+            ));
+            assert_eq!(state.prepares.get(), 0);
+        }
+    }
+}
+
+#[test]
+fn dynamic_rejects_ambiguous_local_metadata_including_zero_values() {
+    use goblin::elf::dynamic::{
+        DT_FINI, DT_FINI_ARRAY, DT_FINI_ARRAYSZ, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_PREINIT_ARRAY,
+        DT_PREINIT_ARRAYSZ,
+    };
+    for tag in [
+        DT_REL,
+        DT_RELSZ,
+        DT_RELENT,
+        DT_RELA,
+        DT_RELASZ,
+        DT_RELAENT,
+        DT_JMPREL,
+        DT_PLTRELSZ,
+        DT_PLTREL,
+        DT_INIT,
+        DT_FINI,
+        DT_INIT_ARRAY,
+        DT_INIT_ARRAYSZ,
+        DT_FINI_ARRAY,
+        DT_FINI_ARRAYSZ,
+        DT_PREINIT_ARRAY,
+        DT_PREINIT_ARRAYSZ,
+    ] {
+        let fixture = Fixture::new(ElfTarget::RISCV32, &[(tag, 0), (tag, 0), (DT_NULL, 0)]);
+        let error = failure(plan(
+            &fixture,
+            LoadPurpose::Executable,
+            LoadLimits::DEFAULT,
+            Rc::new(State::default()),
+        ));
+        assert_eq!(error.kind(), LoadErrorKind::BadElf);
+        assert!(matches!(
+            error.context(),
+            ErrorContext::DynamicTag { tag: actual, value: 0 } if *actual == tag
+        ));
     }
 }
 
 #[test]
 fn dynamic_must_match_a_file_backed_load_segment() {
-    for case in 0..3 {
-        let mut fixture = Fixture::new(LoadProfile::riscv32(), &[(DT_NULL, 0)]);
+    for case in 0..4 {
+        let mut fixture = Fixture::new(ElfTarget::RISCV32, &[(DT_NULL, 0)]);
         match case {
             0 => fixture.ph(2, 1, DATA as u64 + 8),
             1 => fixture.ph(1, 3, 0),
-            _ => fixture.ph(2, 2, 0x1800),
+            2 => fixture.ph(2, 2, 0x1800),
+            _ => fixture.ph(2, 4, 7), // p_memsz is smaller than p_filesz.
         }
         let state = Rc::new(State::default());
         let error = failure(load(
@@ -842,27 +936,15 @@ fn dynamic_must_match_a_file_backed_load_segment() {
 #[test]
 fn dynamic_range_errors_identify_the_pointer_tag() {
     let address = 0x1800;
-    for profile in PROFILES {
-        let symbol_size = if profile.class() == ElfClass::Elf32 {
-            16
-        } else {
-            24
-        };
+    for target in TARGETS {
         for (tag, mut dynamic) in [
-            (DT_STRTAB, vec![(DT_STRTAB, address), (DT_STRSZ, 16)]),
-            (
-                DT_SYMTAB,
-                vec![(DT_SYMTAB, address), (DT_SYMENT, symbol_size)],
-            ),
-            (DT_HASH, vec![(DT_HASH, address)]),
-            (DT_GNU_HASH, vec![(DT_GNU_HASH, address)]),
-            (DT_REL, tags(profile.class(), DT_REL, address, 1)),
-            (DT_RELA, tags(profile.class(), DT_RELA, address, 1)),
+            (DT_REL, tags(target.class(), DT_REL, address, 1)),
+            (DT_RELA, tags(target.class(), DT_RELA, address, 1)),
             (
                 DT_JMPREL,
                 vec![
                     (DT_JMPREL, address),
-                    (DT_PLTRELSZ, relocation_size(profile.class(), DT_REL)),
+                    (DT_PLTRELSZ, relocation_size(target.class(), DT_REL)),
                     (DT_PLTREL, DT_REL),
                     (DT_BIND_NOW, 0),
                 ],
@@ -871,14 +953,14 @@ fn dynamic_range_errors_identify_the_pointer_tag() {
                 DT_JMPREL,
                 vec![
                     (DT_JMPREL, address),
-                    (DT_PLTRELSZ, relocation_size(profile.class(), DT_RELA)),
+                    (DT_PLTRELSZ, relocation_size(target.class(), DT_RELA)),
                     (DT_PLTREL, DT_RELA),
                     (DT_BIND_NOW, 0),
                 ],
             ),
         ] {
             dynamic.push((DT_NULL, 0));
-            let fixture = Fixture::new(profile, &dynamic);
+            let fixture = Fixture::new(target, &dynamic);
             let state = Rc::new(State::default());
             let error = failure(load(
                 &fixture,
@@ -900,11 +982,11 @@ fn dynamic_range_errors_identify_the_pointer_tag() {
 
 #[test]
 fn overlapping_relocation_errors_identify_the_declaring_tag() {
-    for profile in PROFILES {
-        let mut dynamic = tags(profile.class(), DT_REL, RELVA, 2);
-        dynamic.extend(tags(profile.class(), DT_RELA, RELVA, 1));
+    for target in TARGETS {
+        let mut dynamic = tags(target.class(), DT_REL, RELVA, 2);
+        dynamic.extend(tags(target.class(), DT_RELA, RELVA, 1));
         dynamic.push((DT_NULL, 0));
-        let fixture = Fixture::new(profile, &dynamic);
+        let fixture = Fixture::new(target, &dynamic);
         let error = failure(plan(
             &fixture,
             LoadPurpose::Executable,
@@ -922,10 +1004,10 @@ fn overlapping_relocation_errors_identify_the_declaring_tag() {
         // The PLT range overlaps a valid main table but extends past the
         // file-backed segment. Diagnose its original pointer before merging.
         for format in [DT_REL, DT_RELA] {
-            let size = relocation_size(profile.class(), format);
+            let size = relocation_size(target.class(), format);
             let main = DYNVA + 0x900 - 4 * size;
             let plt = main + size;
-            let mut dynamic = tags(profile.class(), format, main, 2);
+            let mut dynamic = tags(target.class(), format, main, 2);
             dynamic.extend([
                 (DT_JMPREL, plt),
                 (DT_PLTRELSZ, 4 * size),
@@ -933,7 +1015,7 @@ fn overlapping_relocation_errors_identify_the_declaring_tag() {
                 (DT_BIND_NOW, 0),
                 (DT_NULL, 0),
             ]);
-            let fixture = Fixture::new(profile, &dynamic);
+            let fixture = Fixture::new(target, &dynamic);
             let state = Rc::new(State::default());
             let error = failure(load(
                 &fixture,
@@ -954,7 +1036,7 @@ fn overlapping_relocation_errors_identify_the_declaring_tag() {
 
 #[test]
 fn dynamic_padding_and_post_null_garbage_do_not_drive_reads_or_allocations() {
-    let mut fixture = Fixture::new(LoadProfile::riscv32(), &[(DT_NULL, 0), (DT_RPATH, 1)]);
+    let mut fixture = Fixture::new(ElfTarget::RISCV32, &[(DT_NULL, 0), (DT_RPATH, 1)]);
     fixture.file_len = 64 * 1024 * 1024 - 0x1000;
     fixture.ph(1, 3, fixture.file_len - DATA as u64);
     fixture.ph(1, 4, fixture.file_len - DATA as u64);
@@ -975,9 +1057,41 @@ fn dynamic_padding_and_post_null_garbage_do_not_drive_reads_or_allocations() {
 }
 
 #[test]
+fn dynamic_reads_are_batched_and_stop_at_the_entry_budget() {
+    for target in TARGETS {
+        let mut tags = vec![(DT_NEEDED, 1); 16];
+        tags.push((DT_NULL, 0));
+        let fixture = Fixture::new(target, &tags);
+        for maximum in [16, 17] {
+            let state = Rc::new(State::default());
+            let result = plan(
+                &fixture,
+                LoadPurpose::Executable,
+                LoadLimits::DEFAULT.with_max_dynamic_entries(maximum),
+                state.clone(),
+            );
+            if maximum == 16 {
+                assert_eq!(failure(result).kind(), LoadErrorKind::ResourceLimit);
+            } else {
+                assert_eq!(result.unwrap().dynamic().unwrap().needed().count(), 16);
+            }
+            let per_block = if target.class() == ElfClass::Elf32 {
+                16
+            } else {
+                8
+            };
+            assert_eq!(
+                state.dynamic_reads.get() as u64,
+                maximum.div_ceil(per_block)
+            );
+        }
+    }
+}
+
+#[test]
 fn dynamic_entry_budget_is_checked_before_the_next_read() {
     for maximum in [0, 1] {
-        let fixture = Fixture::new(LoadProfile::riscv32(), &[(DT_DEBUG, 0), (DT_NULL, 0)]);
+        let fixture = Fixture::new(ElfTarget::RISCV32, &[(DT_DEBUG, 0), (DT_NULL, 0)]);
         let state = Rc::new(State::default());
         let error = failure(plan(
             &fixture,
@@ -1005,7 +1119,7 @@ fn relocation_tables_require_complete_geometry_and_file_backing() {
     ] {
         let mut dynamic = dynamic;
         dynamic.push((DT_NULL, 0));
-        let fixture = Fixture::new(LoadProfile::riscv32(), &dynamic);
+        let fixture = Fixture::new(ElfTarget::RISCV32, &dynamic);
         let state = Rc::new(State::default());
         assert_eq!(
             failure(load(
@@ -1023,11 +1137,11 @@ fn relocation_tables_require_complete_geometry_and_file_backing() {
 
 #[test]
 fn relocation_budget_counts_all_tables_before_allocation() {
-    let profile = LoadProfile::riscv32();
-    let mut dynamic = tags(profile.class(), DT_REL, RELVA, 1);
-    dynamic.extend(tags(profile.class(), DT_RELA, RELVA + 0x100, 1));
+    let target = ElfTarget::RISCV32;
+    let mut dynamic = tags(target.class(), DT_REL, RELVA, 1);
+    dynamic.extend(tags(target.class(), DT_RELA, RELVA + 0x100, 1));
     dynamic.push((DT_NULL, 0));
-    let fixture = Fixture::new(profile, &dynamic);
+    let fixture = Fixture::new(target, &dynamic);
     let state = Rc::new(State::default());
     let error = failure(load(
         &fixture,
@@ -1049,7 +1163,7 @@ fn relocation_budget_counts_all_tables_before_allocation() {
 #[test]
 fn empty_relocation_tables_do_not_require_a_backed_address() {
     let fixture = Fixture::new(
-        LoadProfile::riscv64(),
+        ElfTarget::RISCV64,
         &[(DT_REL, 0), (DT_RELSZ, 0), (DT_RELENT, 16), (DT_NULL, 0)],
     );
     let image = load(
@@ -1063,8 +1177,8 @@ fn empty_relocation_tables_do_not_require_a_backed_address() {
 }
 
 #[test]
-fn planning_retains_plt_relocations_and_standalone_loading_requires_eager_binding() {
-    for profile in PROFILES {
+fn plt_relocations_decode_with_or_without_immediate_binding() {
+    for target in TARGETS {
         for kind in [DT_REL, DT_RELA] {
             for binding in [
                 None,
@@ -1074,48 +1188,21 @@ fn planning_retains_plt_relocations_and_standalone_loading_requires_eager_bindin
             ] {
                 let mut dynamic = vec![
                     (DT_JMPREL, RELVA),
-                    (DT_PLTRELSZ, relocation_size(profile.class(), kind)),
+                    (DT_PLTRELSZ, relocation_size(target.class(), kind)),
                     (DT_PLTREL, kind),
                 ];
                 dynamic.extend(binding);
                 dynamic.push((DT_NULL, 0));
-                let mut fixture = Fixture::new(profile, &dynamic);
+                let mut fixture = Fixture::new(target, &dynamic);
                 fixture.relocation(RELVA, kind, TARGET, 0, 2, -1);
                 let state = Rc::new(State::default());
-                let image = plan(
+                let result = load(
                     &fixture,
                     LoadPurpose::Executable,
                     LoadLimits::DEFAULT,
                     state.clone(),
-                )
-                .unwrap();
-                let binding_check = profile.check_standalone_dynamic(image.dynamic().unwrap());
-                if binding.is_some() {
-                    assert!(binding_check.is_ok());
-                } else {
-                    let error = failure(binding_check);
-                    assert_eq!(error.kind(), LoadErrorKind::UnsupportedByProfile);
-                    assert!(matches!(
-                        error.context(),
-                        ErrorContext::DynamicTag {
-                            tag: DT_JMPREL,
-                            value: RELVA
-                        }
-                    ));
-                    assert_eq!(state.prepares.get(), 0);
-                    assert_eq!(state.writes.get(), 0);
-                }
-                let decoded = image
-                    .allocate(Allocator {
-                        state,
-                        base: 0x8000,
-                    })
-                    .unwrap()
-                    .map()
-                    .unwrap()
-                    .decode()
-                    .unwrap();
-                assert_eq!(decoded.relocations().len(), 1);
+                );
+                assert_eq!(result.unwrap().relocations().len(), 1);
             }
         }
     }
@@ -1123,9 +1210,9 @@ fn planning_retains_plt_relocations_and_standalone_loading_requires_eager_bindin
 
 #[test]
 fn plt_overlap_is_decoded_once_and_misaligned_overlap_is_rejected() {
-    let profile = LoadProfile::riscv32();
+    let target = ElfTarget::RISCV32;
     for displacement in [0, 8, 1] {
-        let mut dynamic = tags(profile.class(), DT_REL, RELVA, 2);
+        let mut dynamic = tags(target.class(), DT_REL, RELVA, 2);
         dynamic.extend([
             (DT_JMPREL, RELVA + displacement),
             (DT_PLTRELSZ, 8),
@@ -1133,7 +1220,7 @@ fn plt_overlap_is_decoded_once_and_misaligned_overlap_is_rejected() {
             (DT_BIND_NOW, 0),
             (DT_NULL, 0),
         ]);
-        let mut fixture = Fixture::new(profile, &dynamic);
+        let mut fixture = Fixture::new(target, &dynamic);
         fixture.relocation(RELVA, DT_REL, TARGET, 0, 2, 0);
         fixture.relocation(RELVA + 8, DT_REL, TARGET + 4, 0, 2, 0);
         let result = load(
@@ -1151,51 +1238,39 @@ fn plt_overlap_is_decoded_once_and_misaligned_overlap_is_rejected() {
 }
 
 #[test]
-fn dynamic_checks_metadata_pairs_sizes_and_minimum_table_ranges() {
-    for profile in PROFILES {
-        for dynamic in [
-            vec![(DT_STRTAB, STRVA)],
-            vec![(DT_STRSZ, 17)],
-            vec![(DT_NEEDED, 0)],
-            vec![(DT_SONAME, 17), (DT_STRTAB, STRVA), (DT_STRSZ, 17)],
-            vec![
+fn local_relocation_does_not_follow_unconsumed_linker_tables() {
+    for target in TARGETS {
+        let fixture = Fixture::new(
+            target,
+            &[
+                (DT_STRTAB, 0x1800),
+                (DT_SONAME, 17),
                 (DT_SYMTAB, 0x1800),
-                (
-                    DT_SYMENT,
-                    if profile.class() == ElfClass::Elf32 {
-                        16
-                    } else {
-                        24
-                    },
-                ),
+                (DT_SYMENT, 1),
+                (DT_HASH, 0x28fc),
+                (DT_GNU_HASH, 0x28fc),
+                (DT_NULL, 0),
             ],
-            vec![(DT_SYMTAB, 0x2600), (DT_SYMENT, 1)],
-            vec![(DT_HASH, 0x28fc)],
-            vec![(DT_GNU_HASH, 0x28fc)],
-        ] {
-            let mut dynamic = dynamic;
-            dynamic.push((DT_NULL, 0));
-            let fixture = Fixture::new(profile, &dynamic);
-            assert_eq!(
-                failure(plan(
-                    &fixture,
-                    LoadPurpose::Executable,
-                    LoadLimits::DEFAULT,
-                    Rc::new(State::default())
-                ))
-                .kind(),
-                LoadErrorKind::BadElf
-            );
-        }
+        );
+        let state = Rc::new(State::default());
+        let decoded = load(
+            &fixture,
+            LoadPurpose::Executable,
+            LoadLimits::DEFAULT,
+            state.clone(),
+        )
+        .unwrap();
+        assert!(decoded.relocations().is_empty());
+        assert_eq!(state.reads.get(), 0);
     }
 }
 
 #[test]
 fn decoding_read_failure_preserves_context_and_drops_the_allocation_once() {
-    let profile = LoadProfile::riscv32();
-    let mut dynamic = tags(profile.class(), DT_REL, RELVA, 2);
+    let target = ElfTarget::RISCV32;
+    let mut dynamic = tags(target.class(), DT_REL, RELVA, 2);
     dynamic.push((DT_NULL, 0));
-    let mut fixture = Fixture::new(profile, &dynamic);
+    let mut fixture = Fixture::new(target, &dynamic);
     fixture.relocation(RELVA, DT_REL, TARGET, 0, 2, 0);
     fixture.relocation(RELVA + 8, DT_REL, TARGET + 4, 0, 2, 0);
     let state = Rc::new(State::default());
@@ -1222,7 +1297,7 @@ fn decoding_read_failure_preserves_context_and_drops_the_allocation_once() {
 
 #[test]
 fn static_images_decode_without_dynamic_metadata() {
-    let mut fixture = Fixture::new(LoadProfile::riscv32(), &[(DT_NULL, 0)]);
+    let mut fixture = Fixture::new(ElfTarget::RISCV32, &[(DT_NULL, 0)]);
     fixture.ph(2, 0, 0);
     let image = load(
         &fixture,

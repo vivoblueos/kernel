@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Reader, ABI-policy and staged ELF-inspection tests.
+//! Reader, target ABI and staged ELF-inspection tests.
 
 mod address;
 mod dynamic;
@@ -34,12 +34,13 @@ use goblin::elf::{
 
 use crate::{
     error::{ErrorContext, LoadErrorKind, LoadStage},
-    profile::LoadProfile,
     reader::ElfReader,
-    LoadError,
+    ElfTarget, LoadError,
 };
 use fixture::ElfFixtureBuilder;
 use support::SliceElfReader;
+
+const TARGETS: [ElfTarget; 3] = [ElfTarget::RISCV32, ElfTarget::RISCV64, ElfTarget::AARCH64];
 
 #[test]
 fn fixture_builder_emits_a_parseable_elf32_header() {
@@ -192,26 +193,4 @@ fn error_wrapping_attaches_missing_context() {
             file_len: 3,
         }
     ));
-}
-
-#[test]
-fn riscv_profiles_reject_incompatible_abi_flags() {
-    for profile in [LoadProfile::riscv32(), LoadProfile::riscv64()] {
-        // RVC and the unrelated TSO flag do not change the soft-float ABI.
-        for flags in [0, 1, 0x10, 0x11] {
-            assert!(profile.header_flags().accepts(flags));
-        }
-        for flags in [2, 4, 6, 8, 9] {
-            assert!(!profile.header_flags().accepts(flags));
-        }
-    }
-}
-
-#[test]
-fn aarch64_profile_rejects_reserved_flags() {
-    let profile = LoadProfile::aarch64();
-    assert!(profile.header_flags().accepts(0));
-    for flags in [1, 0x8000_0000, u32::MAX] {
-        assert!(!profile.header_flags().accepts(flags));
-    }
 }

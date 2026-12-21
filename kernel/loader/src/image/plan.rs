@@ -32,6 +32,8 @@ pub(crate) struct PlannedImage<R: ElfReader> {
     pub(super) reader: R,
     pub(super) request: LoadRequest,
     pub(super) header: ElfHeaderInfo,
+    /// Byte offset of the file-backed program header table within the mapping.
+    pub(super) phdr_offset: Option<AllocationOffset>,
     pub(super) segments: Vec<LoadSegmentInfo>,
     pub(super) dynamic: Option<DynamicInfo>,
     /// Validated ELF virtual range; write protection is applied after relocation.
@@ -118,6 +120,7 @@ impl<R: ElfReader> PlannedImage<R> {
             allocation,
             request: self.request,
             header: self.header,
+            phdr_offset: self.phdr_offset,
             segments: self.segments,
             dynamic: self.dynamic,
             relro: self.relro,

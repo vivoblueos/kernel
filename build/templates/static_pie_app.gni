@@ -27,7 +27,7 @@ template("static_pie_app") {
   assert(board_toolchain_info.current_cpu == "riscv32" ||
              board_toolchain_info.current_cpu == "riscv64" ||
              board_toolchain_info.current_cpu == "aarch64",
-         "static_pie_app requires a supported native loader profile")
+         "static_pie_app requires a supported target architecture")
 
   build_rust(target_name) {
     forward_variables_from(invoker,

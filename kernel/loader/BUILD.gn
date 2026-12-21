@@ -17,7 +17,7 @@ import("//build/templates/build_template.gni")
 import("//build/toolchain/blueos.gni")
 import("//kernel/scal/features.gni")
 
-# Keep execution checks within the profiles published by this crate. Both the
+# Keep execution checks within the targets supported by this crate. Both the
 # integration test and the unit test image are booted under the board QEMU.
 _loader_execution_enabled = board_toolchain_info.current_cpu == "riscv32" ||
                             board_toolchain_info.current_cpu == "riscv64" ||

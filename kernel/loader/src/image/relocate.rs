@@ -46,14 +46,15 @@ impl<A: ImageMapping> RelocatedImage<A> {
 
     fn seal_inner<C: CodeCache + ?Sized>(mut self, cache: &mut C) -> LoadResult<SealedImage<A>> {
         let protection_level = self.allocation.protection_level();
-        self.request
-            .profile()
-            .check_protection_level(protection_level)?;
+        self.request.check_protection_level(protection_level)?;
         let base = self.allocation.base();
         base.checked_add(self.allocation.len())?;
+        // TODO: Make lifecycle planning optional for runtimes that run their
+        // own callbacks. load_elf exposes this plan, but load_executable
+        // currently discards it on the standalone path.
         let lifecycle = LifecyclePlan::build(
             &self.allocation,
-            self.request.profile(),
+            self.request.target(),
             &self.segments,
             self.image_range,
             self.dynamic.as_ref(),

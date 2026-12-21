@@ -32,6 +32,7 @@ pub(crate) struct AllocatedImage<R: ElfReader, A: ImageMapping> {
     pub(super) allocation: A,
     pub(super) request: LoadRequest,
     pub(super) header: ElfHeaderInfo,
+    pub(super) phdr_offset: Option<AllocationOffset>,
     pub(super) segments: Vec<LoadSegmentInfo>,
     pub(super) dynamic: Option<DynamicInfo>,
     pub(super) relro: Option<TargetRange>,
@@ -39,6 +40,23 @@ pub(crate) struct AllocatedImage<R: ElfReader, A: ImageMapping> {
 }
 
 impl<R: ElfReader, A: ImageMapping> AllocatedImage<R, A> {
+    pub(crate) fn check_disjoint(&self, other: &impl ImageMapping) -> LoadResult<()> {
+        let base = self.allocation.base();
+        let len = self.allocation.len();
+        if TargetRange::new(base, len).overlaps(TargetRange::new(other.base(), other.len())) {
+            return Err(LoadError::new(
+                LoadErrorKind::IncorrectLayout,
+                ErrorContext::Allocation {
+                    base,
+                    len,
+                    align: self.allocation.align(),
+                },
+            )
+            .at_stage(LoadStage::Allocate));
+        }
+        Ok(())
+    }
+
     pub(crate) fn map(self) -> LoadResult<MappedImage<A>> {
         self.map_inner()
             .map_err(|error| error.at_stage(LoadStage::Map))
@@ -46,58 +64,30 @@ impl<R: ElfReader, A: ImageMapping> AllocatedImage<R, A> {
 
     fn map_inner(mut self) -> LoadResult<MappedImage<A>> {
         let base = self.allocation.base();
-        // Retain only the actual table descriptor, not all decoded headers.
-        // Some embedded images leave the table outside their PT_LOAD ranges;
-        // loading them remains valid, but a standard startup cannot use AT_PHDR.
-        let mut program_headers = None;
-        let table_start = self.header.program_header_offset();
-        let table_len = u64::from(self.header.program_header_entry_size())
-            * u64::from(self.header.program_header_count());
-        if table_len != 0 {
-            for segment in &self.segments {
-                let file = segment.file_range();
-                if segment.permissions().contains(MemoryPermissions::READ)
-                    && let Some(offset) = table_start.checked_sub(file.offset())
-                    && offset <= file.len()
-                    && table_len <= file.len() - offset
-                {
-                    let offset = segment
-                        .vaddr()
-                        .checked_sub(self.image_range.start())?
-                        .checked_add(offset)
-                        .ok_or_else(|| {
-                            LoadError::new(LoadErrorKind::IntegerOverflow, ErrorContext::None)
-                        })?;
-                    program_headers = Some(ProgramHeaderTable::new(
-                        base.checked_add(offset)?,
-                        self.header.program_header_entry_size(),
-                        self.header.program_header_count(),
-                    ));
-                    break;
-                }
-            }
-        }
+        let program_headers = match self.phdr_offset {
+            Some(offset) => Some(ProgramHeaderTable::new(
+                base.checked_add(offset.value())?,
+                self.header.program_header_entry_size(),
+                self.header.program_header_count(),
+            )),
+            None => None,
+        };
         let entry = if self.header.entry() == 0 {
             None
         } else {
             let entry_offset =
                 TargetAddress::new(self.header.entry()).checked_sub(self.image_range.start())?;
             let entry = base.checked_add(entry_offset)?;
-            let entry_mode = self.request.profile().entry_mode();
-            let instruction_alignment = u64::from(entry_mode.instruction_alignment());
+            let instruction_size = self.request.target().instruction_size();
             // p_align may be weaker than instruction alignment. Check the actual
             // relocated entry before any bytes are read or destinations modified.
-            if entry
-                .get()
-                .checked_rem(instruction_alignment)
-                .is_some_and(|remainder| remainder != 0)
-            {
+            if !entry.get().is_multiple_of(instruction_size) {
                 return Err(LoadError::new(
                     LoadErrorKind::InvalidAlignment,
                     ErrorContext::TargetRange {
                         start: entry,
-                        len: u64::from(entry_mode.minimum_instruction_size()),
-                        align: instruction_alignment,
+                        len: instruction_size,
+                        align: instruction_size,
                     },
                 ));
             }
