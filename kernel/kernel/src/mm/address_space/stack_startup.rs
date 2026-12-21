@@ -36,7 +36,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         // Back only pages touched by the startup image. Check the whole image
         // before modifying a byte; the caller holds the state lock throughout.
         self.ensure_stack_pages(plan.sp(), layout.top())?;
-        self.validate_stack_write(plan.sp(), layout.top() - plan.sp())?;
+        self.prepare_stack_write(plan.sp(), layout.top() - plan.sp())?;
         plan.write(|address, bytes| self.write_user_stack(address, bytes))
     }
 }

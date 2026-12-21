@@ -14,7 +14,7 @@
 
 //! Initial user-stack backing and layout for inactive address spaces.
 
-use super::{AddressSpace, AddressSpaceState, PageEntry, Vma};
+use super::{vma::MemoryBackend, AddressSpace, AddressSpaceState, PageEntry, Vma};
 use crate::{
     error,
     mm::{
@@ -77,8 +77,8 @@ impl UserStackLayout {
 impl<F: FrameAllocator> AddressSpaceState<F> {
     /// Validate every destination page before a write. The caller holds the
     /// state lock across this check and the copy, so mappings cannot disappear.
-    pub(super) fn validate_stack_write(
-        &self,
+    pub(super) fn prepare_stack_write(
+        &mut self,
         destination: usize,
         len: usize,
     ) -> Result<(), error::Error> {
@@ -95,9 +95,19 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         {
             return Err(error::code::EIO);
         }
+        self.prepare_write_pages(destination, end, vma.flags())
+    }
+
+    fn prepare_write_pages(
+        &mut self,
+        destination: usize,
+        end: usize,
+        flags: MemFlags,
+    ) -> Result<(), error::Error> {
         let mut cursor = destination;
         while cursor < end {
             self.mapper.translate(cursor).ok_or(error::code::EIO)?;
+            self.make_page_private(cursor & !(PageEntry::PAGE_SIZE - 1), flags)?;
             cursor += (PageEntry::PAGE_SIZE - cursor % PageEntry::PAGE_SIZE).min(end - cursor);
         }
         Ok(())
@@ -112,7 +122,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .checked_add(bytes.len())
             .ok_or(error::code::EINVAL)?;
         self.ensure_stack_pages(destination, end)?;
-        self.validate_stack_write(destination, bytes.len())?;
+        self.prepare_stack_write(destination, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
             let va = destination + copied;
@@ -181,7 +191,9 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     }
 
     pub(super) fn manages_vma(&self, start: usize) -> bool {
-        self.vmas.get(&start).is_some_and(|vma| vma.anonymous)
+        self.vmas
+            .get(&start)
+            .is_some_and(|vma| vma.backend != MemoryBackend::Reserved)
             || self
                 .user_stack
                 .is_some_and(|layout| start == layout.guard_start() || start == layout.bottom())
@@ -196,7 +208,11 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             mapper,
             user_stack: None,
             stack_pages: alloc::vec::Vec::new(),
-            anonymous_pages: alloc::vec::Vec::new(),
+            private_pages: alloc::vec::Vec::new(),
+            cow_pages: alloc::vec::Vec::new(),
+            fork_shared_pages: alloc::vec::Vec::new(),
+            heap_start: 0,
+            heap_break: 0,
         })
     }
 
@@ -259,6 +275,30 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         None
     }
 
+    pub(super) fn find_free_range_high(
+        &self,
+        floor: usize,
+        ceil: usize,
+        len: usize,
+        align: usize,
+    ) -> Option<usize> {
+        if len == 0 || align == 0 || !align.is_power_of_two() || ceil < floor {
+            return None;
+        }
+        let mut cursor = ceil;
+        for (&start, vma) in self.vmas.range(..ceil).rev() {
+            let candidate = cursor.checked_sub(len)? & !(align - 1);
+            if candidate >= vma.end() && candidate >= floor {
+                return Some(candidate);
+            }
+            cursor = start;
+        }
+        cursor
+            .checked_sub(len)
+            .map(|value| value & !(align - 1))
+            .filter(|candidate| *candidate >= floor)
+    }
+
     /// Back an exclusively reserved `[start, start+len)` image range with
     /// zeroed, user read/write frames and register its VMA. The table stays
     /// inactive. On failure no VMA or mapping is left behind.
@@ -302,7 +342,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         if !self
             .vmas
             .get(&start)
-            .is_some_and(|vma| !vma.anonymous && vma.len() == len)
+            .is_some_and(|vma| vma.backend == MemoryBackend::Reserved && vma.len() == len)
         {
             return;
         }
@@ -324,7 +364,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     /// a per-page permission record: the page table is the live authority, and
     /// `translate` (used by read/write/zero) succeeds only while a leaf is valid.
     /// So the VMA's flags are left at the loader's initial READ|WRITE|USER and
-    /// are not rewritten here — `validate_image_read`/`validate_image_write`
+    /// are not rewritten here — `validate_image_read`/`prepare_image_write`
     /// additionally require a valid leaf on every page, which is the real gate.
     pub(super) fn protect_image(
         &mut self,
@@ -340,7 +380,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .vmas
             .range(..=start)
             .next_back()
-            .is_some_and(|(_, vma)| !vma.anonymous && end <= vma.end());
+            .is_some_and(|(_, vma)| vma.backend == MemoryBackend::Reserved && end <= vma.end());
         if !in_image {
             return Err(error::code::EINVAL);
         }
@@ -392,7 +432,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         destination: usize,
         bytes: &[u8],
     ) -> Result<(), error::Error> {
-        self.validate_image_write(destination, bytes.len())?;
+        self.prepare_image_write(destination, bytes.len())?;
         let mut copied = 0;
         while copied < bytes.len() {
             let va = destination + copied;
@@ -415,7 +455,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         destination: usize,
         len: usize,
     ) -> Result<(), error::Error> {
-        self.validate_image_write(destination, len)?;
+        self.prepare_image_write(destination, len)?;
         let mut zeroed = 0;
         while zeroed < len {
             let va = destination + zeroed;
@@ -431,7 +471,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
     /// Validate every destination page before an image write. The caller holds
     /// the state lock across this check and the copy, so mappings cannot vanish.
-    fn validate_image_write(&self, destination: usize, len: usize) -> Result<(), error::Error> {
+    fn prepare_image_write(&mut self, destination: usize, len: usize) -> Result<(), error::Error> {
         if len == 0 {
             return Ok(());
         }
@@ -440,7 +480,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .vmas
             .range(..=destination)
             .next_back()
-            .map(|(_, vma)| *vma)
+            .map(|(_, vma)| vma)
             .filter(|vma| vma.contains(destination) && vma.end() >= end)
             .ok_or(error::code::EIO)?;
         if !vma
@@ -449,12 +489,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         {
             return Err(error::code::EIO);
         }
-        let mut cursor = destination;
-        while cursor < end {
-            self.mapper.translate(cursor).ok_or(error::code::EIO)?;
-            cursor += (PageEntry::PAGE_SIZE - cursor % PageEntry::PAGE_SIZE).min(end - cursor);
-        }
-        Ok(())
+        self.prepare_write_pages(destination, end, vma.flags())
     }
 
     /// Validate every source page before an image read. The caller holds the
@@ -471,7 +506,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .vmas
             .range(..=source)
             .next_back()
-            .map(|(_, vma)| *vma)
+            .map(|(_, vma)| vma)
             .filter(|vma| vma.contains(source) && vma.end() >= end)
             .ok_or(error::code::EIO)?;
         if !vma.flags().contains(MemFlags::READ | MemFlags::USER) {
@@ -493,7 +528,16 @@ impl<F: FrameAllocator> Drop for AddressSpaceState<F> {
         // Both activate_user_table and deactivate_user_table explicitly
         // invalidate translations across CPUs after replacing TTBR0.
         // No further invalidation is needed during final teardown.
-        for addr in self.anonymous_pages.drain(..) {
+        for addr in self.private_pages.drain(..) {
+            unsafe {
+                self.mapper.release_owned_range(
+                    VirtualAddress::new(addr),
+                    PageEntry::PAGE_SIZE,
+                    || {},
+                );
+            }
+        }
+        for addr in self.fork_shared_pages.drain(..) {
             unsafe {
                 self.mapper.release_owned_range(
                     VirtualAddress::new(addr),
@@ -592,7 +636,7 @@ mod tests {
             let allocator = fixture.frame_allocator();
             let mut state = AddressSpaceState::new(allocator).unwrap();
             let original = Vma::new(0x1000, 0x2000, MemFlags::READ).unwrap();
-            state.vmas.insert(original.start(), original);
+            state.vmas.insert(original.start(), original.clone());
             let held = allocator.alloc_owned_frames(15 - budget).unwrap();
             let before = allocator.frame_stats().unwrap();
             state.init_user_stack(TOP, 2 * P).unwrap();
