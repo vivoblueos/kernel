@@ -18,11 +18,17 @@
 //! Call `retain_tables` before installing a root in hardware. Modifying active
 //! tables requires a separate TLB protocol.
 
-use super::{FrameAllocator, PageFormat};
+mod user;
+pub(crate) use user::UserPageTable;
+
+use super::{
+    first_fit::{FirstFitFrameAllocator, OwnedFrame},
+    FrameAllocator, PageFormat,
+};
 use crate::mm::{
     kernel_phys_to_virt, MemAttribute, MemFlags, MemType, PhysicalAddress, VirtualAddress,
 };
-use core::{marker::PhantomData, mem::size_of};
+use core::{marker::PhantomData, mem::size_of, ops::Range};
 
 /// Initialization of newly allocated mapping backing, before publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,8 +75,8 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
     }
 
     /// Keep the table tree permanently allocated, even when this mapper drops.
-    /// Call before installing the root on any CPU. This does not manage mapped
-    /// data pages; their owner must separately guarantee their lifetime.
+    /// A retained tree keeps its managed references until explicit unmap.
+    /// The owner of borrowed data must independently guarantee its lifetime.
     pub fn retain_tables(&mut self) {
         self.owns_tables = false;
     }
@@ -140,6 +146,47 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         Some(PhysicalAddress::new(frame + (addr & (P::PAGE_SIZE - 1))))
     }
 
+    /// Find managed pages including inaccessible backing, skipping missing
+    /// subtrees. Stop at a leaf table boundary so the caller can safely prune
+    /// the table before resuming at the returned end.
+    pub(crate) fn next_managed_range(&self, range: Range<usize>) -> Option<Range<usize>> {
+        debug_assert!(range.start.is_multiple_of(P::PAGE_SIZE));
+        debug_assert!(range.end.is_multiple_of(P::PAGE_SIZE));
+        let mut va = range.start;
+        let leaf = P::LEVELS - 1;
+        'walk: while va < range.end {
+            let mut table = self.root_addr;
+            for level in 0..leaf {
+                let slot = Self::entry_ptr(table, va, level).expect("valid table index");
+                // SAFETY: the mapper borrow keeps the table live during the walk.
+                let Some(child) = P::table_address(unsafe { slot.read() }) else {
+                    let span = 1usize << P::level_shift(level);
+                    va += (span - va % span).min(range.end - va);
+                    continue 'walk;
+                };
+                table = child;
+            }
+            let mut start = None;
+            loop {
+                let slot = Self::entry_ptr(table, va, leaf).expect("valid leaf index");
+                // SAFETY: this slot belongs to the current live leaf table.
+                if unsafe { slot.read() } & P::MANAGED != 0 {
+                    start.get_or_insert(va);
+                } else if start.is_some() {
+                    break;
+                }
+                va += P::PAGE_SIZE;
+                if va == range.end || P::get_index(va, leaf) == 0 {
+                    break;
+                }
+            }
+            if let Some(start) = start {
+                return Some(start..va);
+            }
+        }
+        None
+    }
+
     fn leaf_slot(&mut self, va: usize) -> Result<*mut usize, &'static str> {
         let mut table = self.root_addr;
         for level in 0..P::LEVELS - 1 {
@@ -198,14 +245,15 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         Self::entry_ptr(table, va, P::LEVELS - 1).ok()
     }
 
-    /// Decode the backing PFN of a leaf slot: a live descriptor decodes via
-    /// [`PageFormat::table_address`]; a retired leaf (valid bit clear, kept by
-    /// the NONE reprotect or `release_owned_range` as a no-allocation ledger)
-    /// stores the bare, page-aligned PFN itself. Frame 0 is never allocated, so
-    /// a zero entry still reads as "no mapping".
+    // Clearing VALID retains the complete leaf, including its ownership
+    // bit. A zero slot has no backing and cannot be reprotected.
     fn recover_pfn(entry: usize) -> Option<usize> {
-        P::table_address(entry)
-            .or_else(|| (entry != 0 && entry & (P::PAGE_SIZE - 1) == 0).then_some(entry))
+        P::table_address(entry | 1)
+    }
+
+    fn occupied(&self, va: usize) -> bool {
+        self.existing_slot(va)
+            .is_some_and(|slot| unsafe { slot.read() != 0 })
     }
 
     /// Back an exclusively reserved VA range with individually owned frames.
@@ -245,7 +293,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             return Err("mapping range exceeds address space");
         }
         for va in (start..end).step_by(P::PAGE_SIZE) {
-            if self.leaf_entry(va).is_some() {
+            if self.occupied(va) {
                 return Err("owned range already mapped");
             }
         }
@@ -263,80 +311,13 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                     }
                 }
                 if let Err(e) = unsafe {
-                    self.map_range(VirtualAddress::new(va), frame, P::PAGE_SIZE, attributes)
-                } {
-                    unsafe {
-                        self.allocator
-                            .free_frame(frame)
-                            .expect("return unpublished frame");
-                    }
-                    return Err(e);
-                }
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            unsafe {
-                self.release_owned_range(virt, len, &mut synchronize);
-            }
-        } else {
-            synchronize();
-        }
-        result
-    }
-
-    /// Allocate fresh backing for `virt` and copy `len` bytes page-by-page from
-    /// `src_mapper`'s backing, mapping each new frame with `attributes`.
-    ///
-    /// # Safety
-    /// The caller exclusively owns the destination range in this mapper and
-    /// serializes the source mapper (it must not change concurrently). `src_mapper`
-    /// must remain live for the duration. The destination table must be inactive.
-    pub(crate) unsafe fn duplicate_owned_range(
-        &mut self,
-        src_mapper: &PageMapper<F, P>,
-        virt: VirtualAddress,
-        len: usize,
-        attributes: MemAttribute,
-        mut synchronize: impl FnMut(),
-    ) -> Result<(), &'static str> {
-        Self::validate_attributes(attributes)?;
-        let start = virt.into_raw();
-        let end = start.checked_add(len).ok_or("owned mapping overflow")?;
-        if len == 0 || (start | len) & (P::PAGE_SIZE - 1) != 0 {
-            return Err("invalid owned range");
-        }
-        if !Self::valid_va(start)
-            || !Self::valid_va(end - 1)
-            || (start >> P::VIRT_ADDR_BITS) != ((end - 1) >> P::VIRT_ADDR_BITS)
-        {
-            return Err("mapping range exceeds address space");
-        }
-        for va in (start..end).step_by(P::PAGE_SIZE) {
-            if self.leaf_entry(va).is_some() {
-                return Err("owned range already mapped");
-            }
-            if src_mapper.leaf_entry(va).is_none() {
-                return Err("source range is not fully populated");
-            }
-        }
-        let result = (|| {
-            unsafe { self.prepare_range(virt, len) }?;
-            for va in (start..end).step_by(P::PAGE_SIZE) {
-                let src_phys = src_mapper
-                    .translate(va)
-                    .ok_or("source page disappeared during clone")?;
-                let frame = self
-                    .allocator
-                    .alloc_frame()
-                    .ok_or("out of backing frames")?;
-                // Copy the source page into the new frame through the kernel
-                // direct map. Both aliases are writable kernel VAs.
-                let src = kernel_phys_to_virt(src_phys).into_raw() as *const u8;
-                let dst = kernel_phys_to_virt(frame).into_raw() as *mut u8;
-                unsafe { core::ptr::copy_nonoverlapping(src, dst, P::PAGE_SIZE) };
-                if let Err(e) = unsafe {
-                    self.map_range(VirtualAddress::new(va), frame, P::PAGE_SIZE, attributes)
+                    self.map_range_inner(
+                        VirtualAddress::new(va),
+                        frame,
+                        P::PAGE_SIZE,
+                        attributes,
+                        P::MANAGED,
+                    )
                 } {
                     unsafe {
                         self.allocator
@@ -359,12 +340,12 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
     }
 
     /// Revoke an owned range, synchronize CPUs, then release data/table frames.
-    /// Invalid leaf descriptors temporarily retain PFNs as a no-allocation
-    /// retirement ledger; the caller's mapping lock excludes software walkers.
+    /// Invalid leaves keep their PFNs and ownership until synchronization.
+    /// The caller's mapping lock excludes software walkers.
     ///
     /// # Safety
-    /// The caller exclusively owns the range and its backing, has stopped all
-    /// users and serializes walks/updates. No unrelated mapping may lie inside.
+    /// The caller controls the range and backing, has stopped all users and
+    /// serializes walks/updates. No unrelated mapping may lie inside.
     /// The range must be nonempty, page aligned and valid for this format.
     /// `synchronize` must publish descriptor changes and invalidate translations
     /// and intermediate walk caches before data frames and then retired tables
@@ -382,9 +363,9 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         for va in (start..end).step_by(P::PAGE_SIZE) {
             if let Some(slot) = self.existing_slot(va) {
                 let entry = unsafe { slot.read() };
-                if P::is_valid(entry) {
+                if entry & P::MANAGED != 0 && P::is_valid(entry) {
                     unsafe {
-                        slot.write(entry & !1);
+                        slot.write_volatile(entry & !1);
                     }
                 }
             }
@@ -393,8 +374,8 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         for va in (start..end).step_by(P::PAGE_SIZE) {
             if let Some(slot) = self.existing_slot(va) {
                 let entry = unsafe { slot.read() };
-                if entry & 0b11 == 0b10 {
-                    let frame = P::table_address(entry | 1).expect("retired page descriptor");
+                if entry & P::MANAGED != 0 {
+                    let frame = Self::recover_pfn(entry).expect("retired page descriptor");
                     unsafe {
                         slot.write(0);
                         self.allocator
@@ -526,32 +507,28 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         // touch both pages it overlaps).
         let first = start & !(P::PAGE_SIZE - 1);
         let last = (end - 1) & !(P::PAGE_SIZE - 1);
-        // Recover the backing PFNs before mutating, so a missing slot fails the
-        // whole operation without partial rewrites. A valid leaf carries its
-        // PFN directly; a retired leaf (valid bit clear, bare PFN retained by
-        // the NONE reprotect or release_owned_range) is the page-aligned PFN
-        // itself and decodes without any descriptor bits.
+        // Check the whole range before changing any leaf.
         for va in (first..=last).step_by(P::PAGE_SIZE) {
             let slot = self.existing_slot(va).ok_or("no mapping to reprotect")?;
             let entry = unsafe { slot.read() };
             Self::recover_pfn(entry).ok_or("reprotect target is not a leaf mapping")?;
         }
-        // A NONE attribute (no READ/WRITE/EXECUTE) writes the bare PFN: the
-        // valid bit stays clear but the PFN is retained, so a later
-        // non-NONE reprotect restores access in place without allocation.
-        // Anything else builds the full descriptor via get_translate.
         for va in (first..=last).step_by(P::PAGE_SIZE) {
-            let slot = self.existing_slot(va).ok_or("no mapping to reprotect")?;
+            let slot = self.existing_slot(va).expect("validated leaf");
             let entry = unsafe { slot.read() };
-            let pfn = Self::recover_pfn(entry).ok_or("reprotect target is not a leaf mapping")?;
             let new_desc = if has_access {
-                P::get_translate(pfn, attributes, false)
+                let pfn = Self::recover_pfn(entry).expect("validated backing");
+                let updated =
+                    P::get_translate(pfn, attributes, false) | (entry & (P::MANAGED | P::COW));
+                if entry & P::COW != 0 {
+                    P::write_protect(updated)
+                } else {
+                    updated
+                }
             } else {
-                pfn
+                entry & !1
             };
-            unsafe {
-                slot.write(new_desc);
-            }
+            unsafe { slot.write_volatile(new_desc) };
         }
         synchronize();
         Ok(())
@@ -573,7 +550,8 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         Ok(())
     }
 
-    /// Map an aligned range in an inactive table. Existing mappings are rejected.
+    /// Map borrowed backing in an inactive table. The caller retains the
+    /// reference and must keep it alive until the mapping is retired.
     /// On allocation failure, some of the range may already have been mapped;
     /// the caller must discard the table rather than install a partial layout.
     pub fn map_range(
@@ -582,6 +560,17 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         phys: PhysicalAddress,
         len: usize,
         attributes: MemAttribute,
+    ) -> Result<(), &'static str> {
+        self.map_range_inner(virt, phys, len, attributes, 0)
+    }
+
+    fn map_range_inner(
+        &mut self,
+        virt: VirtualAddress,
+        phys: PhysicalAddress,
+        len: usize,
+        attributes: MemAttribute,
+        tags: usize,
     ) -> Result<(), &'static str> {
         Self::validate_attributes(attributes)?;
         if len == 0 {
@@ -606,7 +595,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             return Err("mapping range exceeds address space");
         }
         for addr in (virt.into_raw()..end).step_by(P::PAGE_SIZE) {
-            if self.leaf_entry(addr).is_some() {
+            if self.occupied(addr) {
                 return Err("virtual page is already mapped");
             }
         }
@@ -614,13 +603,37 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         for offset in (0..len).step_by(P::PAGE_SIZE) {
             let slot = self.leaf_slot(virt.into_raw() + offset)?;
             unsafe {
-                slot.write_volatile(P::get_translate(
-                    phys.into_raw() + offset,
-                    attributes,
-                    false,
-                ))
+                slot.write_volatile(
+                    P::get_translate(phys.into_raw() + offset, attributes, false) | tags,
+                )
             };
         }
+        Ok(())
+    }
+}
+
+impl PageMapper<&FirstFitFrameAllocator> {
+    /// Consume exactly one initialized frame from the same allocator.
+    /// As with map_range, the caller must synchronize an active table.
+    pub(crate) fn map_owned_frame(
+        &mut self,
+        va: VirtualAddress,
+        frame: OwnedFrame<'_>,
+        attributes: MemAttribute,
+    ) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if !frame.belongs_to(self.allocator) {
+            return Err("frame belongs to another test allocator");
+        }
+        type Format = crate::arch::page::PageEntry;
+        self.map_range_inner(
+            va,
+            frame.address(),
+            Format::PAGE_SIZE,
+            attributes,
+            Format::MANAGED,
+        )?;
+        let _ = frame.into_raw();
         Ok(())
     }
 }
@@ -628,25 +641,40 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
 impl<F: FrameAllocator, P: PageFormat> Drop for PageMapper<F, P> {
     fn drop(&mut self) {
         if self.owns_tables {
-            // SAFETY: these tables have not been published to hardware. Only
-            // child tables are released; leaf backing belongs to the caller.
-            unsafe { self.release_table(self.root_addr, 0) };
+            // SAFETY: no CPU can use this tree. Each managed leaf owns one
+            // frame reference. Borrowed mappings remain with their owner.
+            unsafe { self.release_table(self.root_addr, 0, true) };
         }
     }
 }
 
 impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
-    unsafe fn release_table(&mut self, table: usize, level: u8) {
-        if level + 1 < P::LEVELS {
-            let entries =
-                kernel_phys_to_virt(PhysicalAddress::new(table)).into_raw() as *const usize;
-            for index in 0..P::PAGE_SIZE / size_of::<usize>() {
-                if let Some(child) = P::table_address(unsafe { entries.add(index).read() }) {
-                    unsafe { self.release_table(child, level + 1) };
+    /// Recursively tear down an inactive tree, optionally keeping its root
+    /// empty for reuse after a failed fork.
+    unsafe fn release_table(&mut self, table: usize, level: u8, free_table: bool) {
+        let entries = kernel_phys_to_virt(PhysicalAddress::new(table)).into_raw() as *mut usize;
+        for index in 0..P::PAGE_SIZE / size_of::<usize>() {
+            let slot = unsafe { entries.add(index) };
+            let entry = unsafe { slot.read() };
+            if entry == 0 {
+                continue;
+            }
+            if !free_table {
+                unsafe { slot.write(0) };
+            }
+            if level + 1 < P::LEVELS {
+                if let Some(child) = P::table_address(entry) {
+                    unsafe { self.release_table(child, level + 1, true) };
                 }
+            } else if entry & P::MANAGED != 0 {
+                let frame = Self::recover_pfn(entry).expect("managed leaf");
+                unsafe { self.allocator.free_frame(PhysicalAddress::new(frame)) }
+                    .expect("invalid managed backing during cleanup");
             }
         }
-        unsafe { self.allocator.free_frame(PhysicalAddress::new(table)) }
-            .expect("invalid page-table frame during cleanup");
+        if free_table {
+            unsafe { self.allocator.free_frame(PhysicalAddress::new(table)) }
+                .expect("invalid page-table frame during cleanup");
+        }
     }
 }
