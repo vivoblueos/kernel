@@ -954,6 +954,14 @@ fn invalid_owned_range_cannot_release_a_valid_mapping_with_the_same_indices() {
         })
     }
     .is_err());
+    // COW must reject both an out-of-range alias and an empty leaf in the same table.
+    for target in [invalid_va, VirtualAddress::new(va.into_raw() + PAGE_SIZE)] {
+        assert!(unsafe {
+            mapper.copy_on_write(target, attributes, || panic!("unexpected COW publication"))
+        }
+        .is_err());
+        assert_eq!(allocator.frame_stats().unwrap(), before);
+    }
     assert_eq!(mapper.translate(va.into_raw()), Some(frame));
     assert_eq!(allocator.frame_stats().unwrap(), before);
     unsafe { mapper.release_owned_range(va, PAGE_SIZE, || {}) };

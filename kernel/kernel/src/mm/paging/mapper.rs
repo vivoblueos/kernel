@@ -112,21 +112,18 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         Ok(unsafe { table.add(index) })
     }
 
-    fn leaf_entry(&self, va: usize) -> Option<usize> {
+    fn valid_leaf(&self, va: usize) -> Option<(*mut usize, usize)> {
         if !Self::valid_va(va) {
             return None;
         }
-        let mut table = self.root_addr;
-        for level in 0..P::LEVELS {
-            let entry = Self::entry_ptr(table, va, level).ok()?;
-            // SAFETY: tables remain live while this mapper is borrowed.
-            let entry = unsafe { entry.read() };
-            if level == P::LEVELS - 1 {
-                return P::is_valid(entry).then_some(entry);
-            }
-            table = P::table_address(entry)?;
-        }
-        None
+        let slot = self.existing_slot(va)?;
+        // SAFETY: tables remain live while this mapper is borrowed.
+        let entry = unsafe { slot.read() };
+        P::is_valid(entry).then_some((slot, entry))
+    }
+
+    fn leaf_entry(&self, va: usize) -> Option<usize> {
+        self.valid_leaf(va).map(|(_, entry)| entry)
     }
 
     #[cfg(test)]
@@ -417,8 +414,9 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         mut synchronize: impl FnMut(),
     ) -> Result<(), &'static str> {
         let va = virt.into_raw() & !(P::PAGE_SIZE - 1);
-        let old = self.translate(va).ok_or("COW page is unmapped")?;
-        let old_frame = PhysicalAddress::new(old.into_raw() & !(P::PAGE_SIZE - 1));
+        let (slot, entry) = self.valid_leaf(va).ok_or("COW page is unmapped")?;
+        let old_frame =
+            PhysicalAddress::new(P::table_address(entry).ok_or("COW page is unmapped")?);
         let new_frame = self
             .allocator
             .alloc_frame()
@@ -426,7 +424,6 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         let src = kernel_phys_to_virt(old_frame).into_raw() as *const u8;
         let dst = kernel_phys_to_virt(new_frame).into_raw() as *mut u8;
         unsafe { core::ptr::copy_nonoverlapping(src, dst, P::PAGE_SIZE) };
-        let slot = self.existing_slot(va).ok_or("COW leaf missing")?;
         unsafe { slot.write_volatile(P::get_translate(new_frame.into_raw(), attributes, false)) };
         synchronize();
         unsafe { self.allocator.free_frame(old_frame) }.expect("release shared COW frame");
