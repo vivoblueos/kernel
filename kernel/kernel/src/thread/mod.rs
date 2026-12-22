@@ -45,7 +45,6 @@ use alloc::boxed::Box;
 use alloc::sync::Weak;
 use core::{
     alloc::Layout,
-    cell::Cell,
     ptr::NonNull,
     sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering},
 };
@@ -362,16 +361,18 @@ pub struct ThreadGuard<'a> {
 #[cfg(round_robin)]
 #[derive(Default, Debug)]
 pub(crate) struct RoundRobin {
-    this_round_start_at: Cell<Tick>,
-    time_slices: Cell<Tick>,
+    // The scheduler serializes updates for a running thread. These scalars
+    // publish no other data and can be inspected independently.
+    this_round_start_at: AtomicUsize,
+    time_slices: AtomicUsize,
 }
 
 #[cfg(round_robin)]
 impl RoundRobin {
     pub const fn new() -> Self {
         Self {
-            this_round_start_at: Cell::new(Tick(0)),
-            time_slices: Cell::new(Tick(0)),
+            this_round_start_at: AtomicUsize::new(0),
+            time_slices: AtomicUsize::new(0),
         }
     }
 }
@@ -786,40 +787,37 @@ impl Thread {
 
     #[cfg(round_robin)]
     pub fn this_round_start_at(&self) -> Tick {
-        self.rr.this_round_start_at.get()
+        Tick(self.rr.this_round_start_at.load(Ordering::Relaxed))
     }
 
     #[cfg(round_robin)]
     pub fn set_this_round_start_at(&self, moment: Tick) -> &Self {
-        self.rr.this_round_start_at.set(moment);
+        self.rr
+            .this_round_start_at
+            .store(moment.0, Ordering::Relaxed);
         self
     }
 
     #[cfg(round_robin)]
     pub fn remaining_time_slices(&self) -> Tick {
-        self.rr.time_slices.get()
+        Tick(self.rr.time_slices.load(Ordering::Relaxed))
     }
 
     #[cfg(round_robin)]
     pub fn elapse_time_slices(&self, elapsed: Tick) -> Tick {
-        let old = self.rr.time_slices.get();
-        let diff = if elapsed.0 >= old.0 {
-            Tick(0)
-        } else {
-            Tick(old.0 - elapsed.0)
-        };
-        self.rr.time_slices.set(diff);
+        let diff = self.remaining_time_slices().since(elapsed);
+        self.rr.time_slices.store(diff.0, Ordering::Relaxed);
         diff
     }
 
     #[cfg(round_robin)]
     pub fn refresh_time_slices(&self) -> Tick {
-        let mut current = self.rr.time_slices.get();
+        let mut current = self.remaining_time_slices();
         if current.0 != 0 {
             return current;
         }
         current = Tick(blueos_kconfig::CONFIG_ROBIN_SLICE as usize);
-        self.rr.time_slices.set(current);
+        self.rr.time_slices.store(current.0, Ordering::Relaxed);
         current
     }
 }
