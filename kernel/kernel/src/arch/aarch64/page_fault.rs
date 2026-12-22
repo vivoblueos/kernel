@@ -185,10 +185,13 @@ mod user_tests {
                 // mapped on this CPU. The test runner is a kernel thread.
                 let _irq = crate::support::DisableInterruptGuard::new();
                 let root = space.root_address();
+                assert_eq!(arch::active_user_root(), None);
                 arch::switch_user_address_space(None, Some(root));
+                assert_eq!(arch::active_user_root(), Some(root));
                 let result = Aarch64CodeCache::new()
                     .synchronize(TargetRange::new(TargetAddress::new(PC as u64), len as u64));
                 arch::switch_user_address_space(Some(root), None);
+                assert_eq!(arch::active_user_root(), None);
                 result.unwrap();
             }
 

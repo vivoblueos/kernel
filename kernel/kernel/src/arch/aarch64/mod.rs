@@ -655,16 +655,11 @@ pub extern "C" fn current_cpu_id() -> usize {
     cpu_id_from_mpidr(MPIDR_EL1.get() as usize).expect("CPU affinity missing from board topology")
 }
 
-/// Switch this CPU's user address space from the outgoing thread's root to the
-/// incoming thread's root.
-///
-/// Cross-arch entry point: the scheduler calls `arch::switch_user_address_space`
-/// uniformly, and each architecture's top-level module provides this function
-/// via the `pub use <arch>::*` re-export in `arch/mod.rs`. On aarch64 this
-/// delegates to [`mmu::switch_user_address_space`], which owns the TTBR0/TCR/TLB
-/// sequence. `prev`/`next` are the outgoing/incoming thread's roots (`None` for
-/// a kernel/idle thread). This function holds no per-CPU cache — the scheduler
-/// derives both roots from the threads themselves.
+#[cfg(user_mode)]
+pub(crate) use mmu::active_user_root;
+
+/// Switch from the currently installed root to the requested user root.
+/// A missing root means the CPU should have user translation disabled.
 #[inline]
 pub(crate) fn switch_user_address_space(
     prev: Option<PhysicalAddress>,

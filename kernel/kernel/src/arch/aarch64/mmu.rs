@@ -181,30 +181,10 @@ pub unsafe fn deactivate_user_table() {
     flush_tlb_all_inner_shareable();
 }
 
-/// Switch this CPU's user address space to the one the next thread needs.
-///
-/// `prev` is the root the outgoing (`old`) thread was running under, `next` is
-/// the root the incoming thread needs: `Some(root)` for a user thread, `None`
-/// for a kernel/idle thread. Both are resolved by the scheduler from the
-/// threads themselves (a user thread's root is its process's
-/// `address_space().root_address()`; kernel/idle threads have none) — this
-/// function holds NO cache of its own. The outgoing thread *is* the authority
-/// for what `TTBR0_EL1` currently holds, so the `prev == next` short-circuit
-/// covers both the no-op cases without any stored state:
-///
-/// | prev        | next      | action              |
-/// |-------------|-----------|---------------------|
-/// | None        | None      | nothing             | kernel→kernel
-/// | None        | Some(r)   | activate r          | kernel→user
-/// | Some(r)     | Some(r)   | nothing             | user→same-user
-/// | Some(other) | Some(r)   | activate r          | user→user (diff root)
-/// | Some(r)     | None      | deactivate          | user→kernel
-///
-/// This is the sole call site the scheduler needs: it passes both resolved
-/// roots and this function owns the comparison and the TTBR0/TCR/TLB sequence.
-/// ASID is currently 0 (W4 will thread `{root, asid}` pairs through both args).
-///
-/// Runs with local IRQs disabled (the switch path holds them off).
+/// Compare the installed root with the requested root while local IRQs
+/// are masked. Both the scheduler and temporary mappings use this path.
+/// Equal roots need no translation change. A different root requires
+/// activation for a user thread or deactivation for a kernel thread.
 pub(crate) fn switch_user_address_space(
     prev: Option<PhysicalAddress>,
     next: Option<PhysicalAddress>,
@@ -223,5 +203,18 @@ pub(crate) fn switch_user_address_space(
             Some(root) => activate_user_table(root, 0),
             None => deactivate_user_table(),
         }
+    }
+}
+
+/// Read the translation state installed on this CPU while local IRQs are masked.
+/// Walks are disabled for kernel threads. With ASID and CnP both zero the
+/// register contains exactly the physical address written by activate_user_table.
+#[cfg(user_mode)]
+#[inline]
+pub(crate) fn active_user_root() -> Option<PhysicalAddress> {
+    if TCR_EL1.is_set(TCR_EL1::EPD0) {
+        None
+    } else {
+        Some(PhysicalAddress::new(TTBR0_EL1.get() as usize))
     }
 }
