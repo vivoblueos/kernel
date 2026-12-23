@@ -116,9 +116,7 @@ pub unsafe extern "C" fn mq_receive(
     msg_len: size_t,
     msg_prio: *mut c_uint,
 ) -> c_int {
-    unsafe { Sys::mq_timedsend(mqdes, msg_ptr, msg_len, *msg_prio, ptr::null()) }
-        .map(|_| 0)
-        .syscall_failed()
+    unsafe { mq_timedreceive(mqdes, msg_ptr, msg_len, msg_prio, ptr::null()) }
 }
 
 #[unsafe(no_mangle)]
@@ -132,4 +130,19 @@ pub unsafe extern "C" fn mq_timedreceive(
     unsafe { Sys::mq_timedreceive(mqdes, msg_ptr, msg_len, msg_prio, timeout) }
         .map(|_| 0)
         .syscall_failed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blueos_test_macro::test;
+
+    #[test]
+    fn mq_receive_accepts_null_msg_prio() {
+        // `msg_prio` is an output and may be NULL. With an invalid
+        // descriptor the call must fail, without reading `msg_prio`.
+        let mut buf = [0 as c_char; 8];
+        let ret = unsafe { mq_receive(-1, buf.as_mut_ptr(), buf.len(), ptr::null_mut()) };
+        assert_eq!(ret, -1);
+    }
 }
