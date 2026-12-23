@@ -19,6 +19,23 @@ import sys
 import argparse
 import shlex
 
+GEN_INITRD_ARGS = r"""
+initrd={initrd}
+if [ "$1" = "--initrd" ]; then
+  if [ "$#" -lt 2 ]; then
+    echo "Missing image after --initrd" >&2
+    exit 2
+  fi
+  initrd="$2"
+  shift 2
+fi
+if [ ! -f "$initrd" ]; then
+  echo "Initrd not found: $initrd" >&2
+  exit 2
+fi
+block_args+=(-initrd "$initrd")
+"""
+
 GEN_BLOCK_ARGS = r"""
 block_img={block_img}
 snapshot=,snapshot=on
@@ -69,10 +86,19 @@ def do_gen(config, template, suffix='', need_log=False):
         f.write("#!/bin/bash\n")
 
         f.write('block_args=()\n')
+        if config.initrd:
+            f.write(GEN_INITRD_ARGS.format(
+                initrd=shlex.quote(os.path.abspath(config.initrd))))
         block_img = config.prebuilt_block_img or config.block_img
+        optional_disk = (config.optional_block and config.block_img
+                         and not config.preserve_block_img
+                         and not config.prebuilt_block_img)
+        if optional_disk:
+            f.write('if [ "$#" -gt 0 ]; then\n')
         if block_img:
             create_default = ''
-            if not config.prebuilt_block_img and not config.preserve_block_img:
+            if not (optional_disk or config.prebuilt_block_img
+                    or config.preserve_block_img):
                 os.makedirs(os.path.dirname(block_img) or '.', exist_ok=True)
                 create_default = CREATE_DEFAULT_BLOCK_IMG.format(
                     block_size=config.block_size)
@@ -84,6 +110,14 @@ def do_gen(config, template, suffix='', need_log=False):
             block_args = ' '.join(
                 shlex.quote(arg) for arg in shlex.split(config.block_args))
             f.write(f'block_args+=({block_args})\n')
+
+        if optional_disk:
+            f.write('fi\n')
+        if config.initrd and not block_img:
+            f.write('if [ "$#" -ne 0 ]; then\n'
+                    '  echo "Usage: $0 [--initrd <image>]" >&2\n'
+                    '  exit 2\n'
+                    'fi\n')
 
         if not need_log:
             f.write(
@@ -131,6 +165,9 @@ def main():
                         required=True)
     parser.add_argument("--out_dir", help="Output directory", required=True)
     parser.add_argument("--qemu_args", help="Extra qmeu args", default="")
+    parser.add_argument("--initrd", help="Raw root filesystem image", default="")
+    parser.add_argument("--optional_block", action="store_true",
+                        help="Only attach a disk with --block-img")
     parser.add_argument("--block_img", help="Add block image", default="")
     parser.add_argument(
         "--preserve_block_img",

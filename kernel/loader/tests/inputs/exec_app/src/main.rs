@@ -41,7 +41,7 @@ pub extern "C" fn _start() -> u32 {
         };
         // Two link-time flavours of this fixture exit differently:
         //
-        // * `boot_exec_app` is the first user process embedded in the kernel.
+        // * `boot_exec_app` is executed from the native initrd.
         //   The kernel forges its initial user context without a meaningful
         //   LR, so a plain `ret` would fault fetching at VA 0. Terminate
         //   through the kernel's syscall interface instead; the result rides

@@ -1,31 +1,45 @@
-# Boot RK3568 with an ext4 root filesystem in RAM
+# Boot RK3568 and QEMU virt from the same ext4 initrd
 
-The optional `initrd-ext4.conf` overlay mounts a raw ext4 image as `/` on
-`ram0`. The kernel reads and writes the bootloader's buffer directly. Writes
-last until reboot. The default configuration still uses tmpfs.
+Both arm64 boards mount the bootloader's raw ext4 image as `/` on `ram0`.
+The kernel looks for `/sbin/init`, `/etc/init`, `/bin/init` and `/bin/sh`,
+in that order. If none loads, the kernel logs a warning and continues with
+the built-in applications. Reloading the original image discards writes.
 
-## Build a shell image
+## Build the native images
 
-From the repository root with the normal build environment set up, run
-
-```sh
-gn gen out/ram-rk --args='board="rk3568" build_type="debug" defconfig_files="../../kernel/kconfig/config/rk3568/debug/defconfig,../../kernel/kconfig/config/initrd-ext4.conf"'
-ninja -C out/ram-rk shell
-```
-
-Use `out/ram-rk/bin/shell.bin` as the arm64 Image. This target includes the
-kernel shell. Mounting the filesystem does not launch a userspace init process.
-
-Create a sample 16 MiB image with e2fsprogs in a fresh output directory.
+Install e2fsprogs for `mkfs.ext4`. From the repository root, run
 
 ```sh
-mkdir -p out/fixture
-echo 'booted from initrd!' > out/fixture/hello.txt
-mkfs.ext4 -q -F -b 4096 -d out/fixture out/rootfs.ext4 4096
+gn gen out/ram-rk --args='board="rk3568" build_type="debug"'
+ninja -C out/ram-rk default
+
+gn gen out/ram-qemu --args='board="qemu_virt64_aarch64" build_type="debug"'
+ninja -C out/ram-qemu shell_runner run_initrd_test
 ```
 
-An existing image must be an uncompressed ext4 filesystem with no partition
-table. The length must be a nonzero multiple of 512 bytes.
+Each build produces a board-specific `bin/shell.bin` and a portable
+`bin/rootfs.ext4`. The `boot_rootfs` target creates the 16 MiB image.
+Its `/sbin/init` is a short native smoke test that runs `/bin/exec_app`
+via `execve` and exits. The interactive shell is built into `shell.bin`.
+
+For a custom image, supply an uncompressed ext4 filesystem with no partition
+table and a nonzero length divisible by 512 bytes. The user programs and
+kernel must use the same syscall ABI.
+
+## Run on QEMU AArch64
+
+```sh
+out/ram-qemu/bin/shell_runner-qemu.sh
+# Or boot the image built for RK3568
+out/ram-qemu/bin/shell_runner-qemu.sh --initrd out/ram-rk/bin/rootfs.ext4
+```
+
+The runner passes the raw arm64 Image at `0x40080000` and uses `-initrd`.
+No disk is required. The boot test checks that the kernel starts
+`/sbin/init`, replaces it with `/bin/exec_app` and retires the user thread.
+For FATFS tests, a separate virtio disk is mounted at `/fat`. Only pass
+a dedicated FAT image to `--block-img` because FATFS can format a disk it
+cannot mount.
 
 ## Load with U-Boot
 
@@ -54,30 +68,34 @@ DTB in `x0` with `/chosen/linux,initrd-start` and the exclusive
 the reservation table, static `/reserved-memory` ranges, DTB and initrd
 from page allocation. The RAM disk configuration requires both initrd bounds.
 
-## Reproduce on QEMU AArch64
-
-Use the same `out/rootfs.ext4`. QEMU loads this raw Image at `0x40080000`,
-so override the default ELF link address for this build.
+## Check the native shell
 
 ```sh
-printf '%s\n' CONFIG_KERNEL_PHYS_BASE=0x40080000 > out/boot-image.conf
-gn gen out/ram-qemu --args='board="qemu_virt64_aarch64" build_type="debug" defconfig_files="../../kernel/kconfig/config/qemu_virt64_aarch64/debug/defconfig,../../kernel/kconfig/config/initrd-ext4.conf,../../out/boot-image.conf"'
-ninja -C out/ram-qemu shell
-qemu-system-aarch64 -accel tcg -M virt,virtualization=on,gic-version=3 \
-  -cpu cortex-a53 -smp 8 -m 128M -nographic -monitor none \
-  -global virtio-mmio.force-legacy=false \
-  -device virtio-rng-device,bus=virtio-mmio-bus.1 \
-  -initrd out/rootfs.ext4 -kernel out/ram-qemu/bin/shell.bin
-```
-
-On either target, check the preloaded file and read back a new file.
-
-```sh
-cat /hello.txt
+ls /sbin
 echo X > /t
 cat /t
 ls /proc
 ```
 
-The first read should print `booted from initrd!` and the second should
-print `X`. Reloading the original image discards `/t`.
+Expect `init` in `/sbin` and `X` when reading back the new file.
+
+## Linux ABI image
+
+The separate `linux_abi` target fetches the pinned 239 MiB root filesystem
+and builds `bin/linux_app.bin`. The QEMU runner allocates 512 MiB so the
+initrd and DTB fit above the midpoint of RAM.
+
+```sh
+gn gen out/linux-qemu --args='board="qemu_virt64_aarch64" build_type="debug" syscall_mode="linux_abi"'
+ninja -C out/linux-qemu linux_abi
+out/linux-qemu/bin/linux_app_runner-qemu.sh
+```
+
+For RK3568, use `board="rk3568"` with the same syscall mode. Build
+`linux_app` to reuse the downloaded image, or `linux_abi` to fetch it too.
+Use the Linux ABI kernel in the U-Boot commands above and load the matching
+`gen/kernel/kernel/tests/linux_abi/linux_app_rootfs-*.ext4` as `rootfs.ext4`.
+
+The current Linux ABI can enter the ELF interpreter for BusyBox init.
+Its first `brk` call reaches the unimplemented `do_brk` handler and panics.
+This path cannot yet start an interactive Linux shell.

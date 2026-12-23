@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(all(rootfs_ext4, not(ramdisk)))]
+use crate::boards::BLOCK_STORAGE_DEVICE_NAME as ROOT_DEVICE;
+#[cfg(all(rootfs_ext4, ramdisk))]
+use crate::devices::block::ramdisk::NAME as ROOT_DEVICE;
+#[cfg(rootfs_ext4)]
+use crate::vfs::ext4::Ext4FileSystem;
 #[cfg(rootfs_tmpfs)]
 use crate::vfs::tmpfs::TmpFileSystem;
-#[cfg(rootfs_ext4)]
-use crate::{boards::BLOCK_STORAGE_DEVICE_NAME, vfs::ext4::Ext4FileSystem};
 use crate::{
     error::Error,
     vfs::{dcache::Dcache, fs::FileSystem, mount::get_mount_manager},
@@ -29,7 +33,7 @@ pub fn init() -> Result<(), Error> {
         #[cfg(rootfs_tmpfs)]
         let rootfs = TmpFileSystem::new();
         #[cfg(rootfs_ext4)]
-        let rootfs = Ext4FileSystem::new(BLOCK_STORAGE_DEVICE_NAME)?;
+        let rootfs = Ext4FileSystem::new(ROOT_DEVICE)?;
         let root = Dcache::new_root(rootfs.root_inode());
         get_mount_manager().add_mount(&String::from("/"), root.clone(), rootfs.clone())?;
         Ok(root)

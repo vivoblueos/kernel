@@ -77,7 +77,7 @@ config RAMDISK
 config FATFS
     default n
     bool "Enable FAT filesystem"
-    depends on ENABLE_BLOCK && !ROOTFS_EXT4
+    depends on ENABLE_BLOCK && (!ROOTFS_EXT4 || (RAMDISK && SOC_VIRT_AARCH64))
 
 # os adapter configuration
 menu "os adapter configuration"

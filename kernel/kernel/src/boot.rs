@@ -187,17 +187,8 @@ extern "C" fn init(#[cfg(target_arch = "aarch64")] dtb_paddr: usize) {
 
     init_apps();
 
-    // Spawn the first user-mode process once the scheduler side is ready: ELF
-    // loading, user stack and EL0 entry. Only the aarch64 virt board has the
-    // paging + user-entry path wired end to end; the ELF bytes are embedded
-    // directly into the kernel image.
-    //
-    // `not(test)` keeps this out of `--test` harness builds. The standalone
-    // `loader_integration_test` binary has its own `main` and never enters
-    // `boot::init`, so no `loader_test_exec` exclusion is needed here — and
-    // that cfg is not set on the `blueos` rlib anyway (cfgs are per-crate), so
-    // such a gate would be a no-op.
-    #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+    // Load init through the mounted root on either arm64 board.
+    #[cfg(all(user_mode, rootfs_ext4, not(test)))]
     crate::process::init::init_user_app();
 
     arch::start_schedule(scheduler::schedule);

@@ -9,5 +9,10 @@ config SOC_VIRT_AARCH64
     select AARCH64
     select PAGING
 
+config QEMU_RAM_SIZE_MIB
+    int "QEMU virt RAM size in MiB"
+    range 128 2048
+    default 128
+
 config NUM_IRQS
     default 220

@@ -15,10 +15,10 @@
 //! `exec_launcher` — a one-shot userspace program whose sole purpose is to
 //! exercise the `execve` syscall end-to-end.
 //!
-//! The kernel cold-starts this binary as pid 1 (see `process::init::init_user_app`).
-//! On entry it issues `execve("/fat/exec_app.elf", ["exec_app"], NULL)` from
+//! The native boot image installs this program as `/sbin/init`.
+//! On entry it issues `execve("/bin/exec_app", ["exec_app"], NULL)` from
 //! EL0. On success the syscall never returns: `execve_impl` rebuilds the
-//! address space from `/fat/exec_app.elf` and overwrites this thread's saved
+//! address space from `/bin/exec_app` and overwrites this thread's saved
 //! context so the syscall-return path erets straight into `exec_app`'s
 //! `_start`. `exec_app` then computes its result and exits via `ExitThread`.
 //!
@@ -38,7 +38,7 @@ use core::ptr::addr_of;
 // `PATH` and `ARGV0` are NUL-terminated C strings; `ARGV` is a NULL-terminated
 // array of `char *` (here `["exec_app", NULL]`); `envp` is passed as NULL.
 #[used]
-static PATH: [u8; 18] = *b"/fat/exec_app.elf\0";
+static PATH: [u8; 14] = *b"/bin/exec_app\0";
 #[used]
 static ARGV0: [u8; 9] = *b"exec_app\0";
 #[used]

@@ -287,6 +287,19 @@ template("gen_qemu_runner") {
     if (!defined(inputs)) {
       inputs = []
     }
+    if (defined(qemu_initrd)) {
+      # QEMU passes the DTB in x0 only when booting a raw arm64 Image.
+      img_path += ".bin"
+      if (defined(initrd)) {
+        _initrd = initrd
+        _initrd_path = initrd_path
+      } else {
+        _initrd = qemu_initrd
+        _initrd_path = "$root_out_dir/bin/rootfs.ext4"
+      }
+      deps += [ _initrd ]
+      inputs += [ _initrd_path ]
+    }
     args = [
       "--qemu",
       qemu,
@@ -299,6 +312,15 @@ template("gen_qemu_runner") {
       rebase_path(img_path),
     ]
 
+    if (defined(qemu_initrd)) {
+      args += [
+        "--initrd",
+        rebase_path(_initrd_path),
+      ]
+      if (!defined(invoker.testonly) || !invoker.testonly) {
+        args += [ "--optional_block" ]
+      }
+    }
     if (semihosting == true) {
       args += [ "--semihosting" ]
     }

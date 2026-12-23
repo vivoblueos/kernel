@@ -112,15 +112,17 @@ pub const DRAM_BASE: usize = mmu::kernel_phys_to_virt(PhysicalAddress::new(0x400
 
 crate::define_pin_states!(None);
 
-#[cfg(all(rootfs_ext4, ramdisk))]
-pub const BLOCK_STORAGE_DEVICE_NAME: &str = crate::devices::block::ramdisk::NAME;
 #[cfg(any(fatfs, all(rootfs_ext4, not(ramdisk))))]
 pub const BLOCK_STORAGE_DEVICE_NAME: &str = "virt-storage";
 #[cfg(fatfs)]
 pub const BLOCK_STORAGE_MOUNT_POINT: &str = "fat";
 
-pub const BLOCK_STORAGE_POLICY: crate::boards::BlockStoragePolicy =
-    crate::boards::BlockStoragePolicy::Required;
+// The virtio FAT volume is an optional data disk when ram0 supplies root.
+pub const BLOCK_STORAGE_POLICY: crate::boards::BlockStoragePolicy = if cfg!(ramdisk) {
+    crate::boards::BlockStoragePolicy::Optional
+} else {
+    crate::boards::BlockStoragePolicy::Required
+};
 
 // virtio block device is registered in virtio::init_virtio(); no extra init.
 #[cfg(enable_block)]

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(all(user_mode, rootfs_ext4, not(test)))]
 pub mod init;
 
 #[cfg(enable_vfs)]

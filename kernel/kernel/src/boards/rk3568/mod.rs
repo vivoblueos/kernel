@@ -22,9 +22,6 @@ pub type ClockImpl = crate::devices::clock::gic_generic_timer::GenericClock;
 use alloc::boxed::Box;
 use blueos_hal::isr::IsrDesc;
 
-#[cfg(rootfs_ext4)]
-pub const BLOCK_STORAGE_DEVICE_NAME: &str = crate::devices::block::ramdisk::NAME;
-
 static STAGING: SmpStagedInit = SmpStagedInit::new();
 
 pub(crate) fn init(init_runtime: impl FnOnce() + 'static) {
