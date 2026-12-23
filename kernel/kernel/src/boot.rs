@@ -86,9 +86,29 @@ fn init_pin_states<P: blueos_hal::pinctrl::AlterFuncPin>(pin_states: &[&P]) {
     }
 }
 
-extern "C" fn init() {
+#[cfg(target_arch = "aarch64")]
+static BOOT_DTB: Once<crate::mm::PhysicalAddress> = Once::new();
+
+/// The boot CPU's DTB physical address, if supplied. The blob itself is
+/// neither validated nor reserved by saving its address.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn boot_dtb() -> Option<crate::mm::PhysicalAddress> {
+    BOOT_DTB.get().copied()
+}
+
+extern "C" fn init(#[cfg(target_arch = "aarch64")] dtb_paddr: usize) {
     #[cfg(target_arch = "aarch64")]
-    crate::sync::local_context::init_el1_cpu_state();
+    {
+        crate::sync::local_context::init_el1_cpu_state();
+        // Only the boot CPU runs stage 0. PSCI secondaries pass a context ID in x0.
+        boards::init(move || {
+            init_runtime();
+            if dtb_paddr != 0 {
+                BOOT_DTB.call_once(|| crate::mm::PhysicalAddress::new(dtb_paddr));
+            }
+        });
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     boards::init();
     #[cfg(not(paging))]
     init_heap();

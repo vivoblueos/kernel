@@ -35,8 +35,8 @@ use core::sync::atomic::Ordering;
 static STAGING: SmpStagedInit = SmpStagedInit::new();
 
 const NUM_CORES: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
-pub(crate) fn init() {
-    STAGING.run(0, true, crate::boot::init_runtime);
+pub(crate) fn init(init_runtime: impl FnOnce() + 'static) {
+    STAGING.run(0, true, init_runtime);
     STAGING.run(1, true, || {
         #[cfg(paging)]
         {

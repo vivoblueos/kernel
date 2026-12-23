@@ -24,8 +24,8 @@ use blueos_hal::isr::IsrDesc;
 
 static STAGING: SmpStagedInit = SmpStagedInit::new();
 
-pub(crate) fn init() {
-    STAGING.run(0, true, crate::boot::init_runtime);
+pub(crate) fn init(init_runtime: impl FnOnce() + 'static) {
+    STAGING.run(0, true, init_runtime);
     STAGING.run(1, true, || {
         #[cfg(paging)]
         {
