@@ -298,8 +298,7 @@ fn with_region_stack(check: impl FnOnce() + Send + 'static) {
 #[test]
 fn boot_frame_states_match_disjoint_memory_regions() {
     with_region_stack(|| {
-        use crate::mm::memory_bank::create_memory_region_from_memory_bank;
-        let regions = create_memory_region_from_memory_bank(crate::boards::MEMORY_BANKS);
+        let regions = crate::boot::memory_regions();
         let state = FirstFitFrameAllocator::instance().state.lock();
         let state = state
             .as_ref()

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(all(target_arch = "aarch64", paging, fdt))]
+mod fdt;
+
 #[cfg(kernel_async)]
 use crate::asynk;
 #[cfg(enable_net)]
@@ -130,10 +133,15 @@ extern "C" fn init(#[cfg(target_arch = "aarch64")] dtb_paddr: usize) {
     {
         use crate::devices::virtio;
         use flat_device_tree::Fdt;
-        // initialize fdt
-        // SAFETY: We trust that the FDT pointer we were given is valid, and this is the only time we
-        // use it.
-        let fdt = unsafe { Fdt::from_ptr(crate::boards::DRAM_BASE as *const u8).unwrap() };
+        // QEMU's ELF loader leaves x0 unset and places its DTB at DRAM_BASE.
+        #[cfg(all(target_arch = "aarch64", paging, fdt))]
+        let supplied = fdt::get().map(|info| info.fdt);
+        #[cfg(not(all(target_arch = "aarch64", paging, fdt)))]
+        let supplied: Option<Fdt> = None;
+        let fdt = supplied.unwrap_or_else(|| {
+            // SAFETY: The board reserves the QEMU DTB below the kernel image.
+            unsafe { Fdt::from_ptr(crate::boards::DRAM_BASE as *const u8).unwrap() }
+        });
         // initialize virtio
         virtio::init_virtio(&fdt);
     }
@@ -180,6 +188,31 @@ extern "C" fn init(#[cfg(target_arch = "aarch64")] dtb_paddr: usize) {
 
     arch::start_schedule(scheduler::schedule);
     unreachable!("We should have jumped to the schedule loop!");
+}
+
+#[cfg(paging)]
+pub(crate) fn memory_regions() -> crate::mm::memory_bank::MemoryRegions {
+    use crate::mm::memory_bank::create_memory_region_from_memory_bank;
+    #[cfg(all(target_arch = "aarch64", paging, fdt))]
+    if let Some(info) = fdt::get() {
+        let mut regions = create_memory_region_from_memory_bank(&info.banks);
+        for payload in info.boot_regions() {
+            regions.push(payload).expect("too many boot regions");
+        }
+        regions.sort_unstable_by_key(|r| r.base.into_raw());
+        return regions;
+    }
+    create_memory_region_from_memory_bank(boards::MEMORY_BANKS)
+}
+
+/// Stage 1 runs once on the boot CPU, after the DTB address is available.
+#[cfg(all(target_arch = "aarch64", paging))]
+pub(crate) fn init_paged_memory() {
+    let regions = memory_regions();
+    init_frames(&regions);
+    crate::mm::kernel_space::init_kernel_space(&regions)
+        .expect("failed to initialize kernel address space");
+    crate::allocator::init_paged_heap().expect("failed to initialize page heap");
 }
 
 pub(crate) fn init_runtime() {
