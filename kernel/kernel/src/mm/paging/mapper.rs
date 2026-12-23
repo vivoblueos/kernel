@@ -112,21 +112,18 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         Ok(unsafe { table.add(index) })
     }
 
-    fn leaf_entry(&self, va: usize) -> Option<usize> {
+    fn valid_leaf(&self, va: usize) -> Option<(*mut usize, usize)> {
         if !Self::valid_va(va) {
             return None;
         }
-        let mut table = self.root_addr;
-        for level in 0..P::LEVELS {
-            let entry = Self::entry_ptr(table, va, level).ok()?;
-            // SAFETY: tables remain live while this mapper is borrowed.
-            let entry = unsafe { entry.read() };
-            if level == P::LEVELS - 1 {
-                return P::is_valid(entry).then_some(entry);
-            }
-            table = P::table_address(entry)?;
-        }
-        None
+        let slot = self.existing_slot(va)?;
+        // SAFETY: tables remain live while this mapper is borrowed.
+        let entry = unsafe { slot.read() };
+        P::is_valid(entry).then_some((slot, entry))
+    }
+
+    fn leaf_entry(&self, va: usize) -> Option<usize> {
+        self.valid_leaf(va).map(|(_, entry)| entry)
     }
 
     #[cfg(test)]
@@ -356,6 +353,81 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             synchronize();
         }
         result
+    }
+
+    /// Share already populated backing pages with another address space.
+    /// The caller must make writable mappings read-only in both spaces.
+    pub(crate) unsafe fn duplicate_shared_range(
+        &mut self,
+        src_mapper: &PageMapper<F, P>,
+        virt: VirtualAddress,
+        len: usize,
+        attributes: MemAttribute,
+        mut synchronize: impl FnMut(),
+    ) -> Result<(), &'static str> {
+        let start = virt.into_raw();
+        let end = start.checked_add(len).ok_or("shared mapping overflow")?;
+        if len == 0 || (start | len) & (P::PAGE_SIZE - 1) != 0 {
+            return Err("invalid shared range");
+        }
+        unsafe { self.prepare_range(virt, len) }?;
+        let mut mapped = 0;
+        for va in (start..end).step_by(P::PAGE_SIZE) {
+            let phys = src_mapper.translate(va).ok_or("source page is unmapped")?;
+            self.allocator
+                .retain_frame(PhysicalAddress::new(phys.into_raw() & !(P::PAGE_SIZE - 1)))
+                .map_err(|_| "cannot retain source frame")?;
+            if unsafe {
+                self.map_range(
+                    VirtualAddress::new(va),
+                    PhysicalAddress::new(phys.into_raw() & !(P::PAGE_SIZE - 1)),
+                    P::PAGE_SIZE,
+                    attributes,
+                )
+            }
+            .is_err()
+            {
+                unsafe {
+                    self.allocator
+                        .free_frame(PhysicalAddress::new(phys.into_raw() & !(P::PAGE_SIZE - 1)))
+                        .expect("release failed shared mapping")
+                };
+                break;
+            }
+            mapped += 1;
+        }
+        if mapped != len / P::PAGE_SIZE {
+            if mapped != 0 {
+                unsafe { self.release_owned_range(virt, mapped * P::PAGE_SIZE, &mut synchronize) };
+            }
+            return Err("failed to share range");
+        }
+        synchronize();
+        Ok(())
+    }
+
+    /// Replace one shared read-only mapping with a private writable copy.
+    pub(crate) unsafe fn copy_on_write(
+        &mut self,
+        virt: VirtualAddress,
+        attributes: MemAttribute,
+        mut synchronize: impl FnMut(),
+    ) -> Result<(), &'static str> {
+        let va = virt.into_raw() & !(P::PAGE_SIZE - 1);
+        let (slot, entry) = self.valid_leaf(va).ok_or("COW page is unmapped")?;
+        let old_frame =
+            PhysicalAddress::new(P::table_address(entry).ok_or("COW page is unmapped")?);
+        let new_frame = self
+            .allocator
+            .alloc_frame()
+            .ok_or("out of frames for COW")?;
+        let src = kernel_phys_to_virt(old_frame).into_raw() as *const u8;
+        let dst = kernel_phys_to_virt(new_frame).into_raw() as *mut u8;
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, P::PAGE_SIZE) };
+        unsafe { slot.write_volatile(P::get_translate(new_frame.into_raw(), attributes, false)) };
+        synchronize();
+        unsafe { self.allocator.free_frame(old_frame) }.expect("release shared COW frame");
+        Ok(())
     }
 
     /// Revoke an owned range, synchronize CPUs, then release data/table frames.

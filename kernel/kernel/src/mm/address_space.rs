@@ -29,6 +29,7 @@ pub use crate::loader::startup::stack::StackStart as UserStackStart;
 use crate::mm::{CachePolicy, MemType};
 #[cfg(paging)]
 use crate::{
+    arch::mmu::flush_tlb_all_inner_shareable,
     arch::page::PageEntry,
     mm::{
         paging::{
@@ -36,6 +37,7 @@ use crate::{
         },
         MemAttribute, PhysicalAddress, VirtualAddress, MAX_USERSPACE_VADDR,
     },
+    support::DisableInterruptGuard,
 };
 use crate::{error, mm::MemFlags, sync::SpinLockIrq};
 use alloc::collections::BTreeMap;
@@ -134,6 +136,8 @@ struct AddressSpaceState<F: FrameAllocator> {
     user_stack: Option<UserStackLayout>,
     stack_pages: Vec<usize>,
     anonymous_pages: Vec<usize>,
+    cow_pages: Vec<usize>,
+    fork_shared_pages: Vec<usize>,
 }
 
 #[cfg(not(paging))]
@@ -542,11 +546,23 @@ impl AddressSpace {
 
     #[cfg(paging)]
     pub fn duplicate_from(&self, parent: &AddressSpace) -> Result<(), error::Error> {
-        let parent_state = parent.state.lock();
-        let parent_mapper = &parent_state.mapper;
+        let irq = DisableInterruptGuard::new();
+        let mut parent_state = parent.state.lock_with(&irq);
         let parent_stack = parent_state.user_stack;
+        // Snapshot the metadata before mutating the parent for COW. Keeping an
+        // iterator into `parent_state.vmas` alive would conflict with updates
+        // to its mapper and COW page ledger below.
+        let mut vmas = Vec::new();
+        vmas.try_reserve(parent_state.vmas.len())
+            .map_err(|_| error::code::ENOMEM)?;
+        vmas.extend(parent_state.vmas.iter().map(|(&start, vma)| (start, *vma)));
+        let mut stack_pages = Vec::new();
+        stack_pages
+            .try_reserve(parent_state.stack_pages.len())
+            .map_err(|_| error::code::ENOMEM)?;
+        stack_pages.extend(parent_state.stack_pages.iter().copied());
 
-        for (&start, vma) in parent_state.vmas.iter() {
+        for (start, vma) in vmas {
             let end = vma.end();
             let len = end - start;
             // fork copies whole pages; byte-granular tails should not exist in a
@@ -558,17 +574,17 @@ impl AddressSpace {
                 continue;
             }
             {
-                let mut state = self.state.lock_with(parent_state.irq_guard());
+                let mut state = self.state.lock_with(&irq);
                 if Self::overlaps(&state.vmas, start, end) {
                     return Err(error::code::EEXIST);
                 }
-                state.vmas.insert(start, *vma);
+                state.vmas.insert(start, vma);
                 if vma.anonymous {
-                    state.copy_anonymous_pages(&parent_state, *vma)?;
+                    state.copy_anonymous_pages(&mut parent_state, vma)?;
                     continue;
                 }
                 if parent_stack.is_some_and(|stack| start == stack.bottom() && end == stack.top()) {
-                    for &addr in parent_state.stack_pages.iter() {
+                    for &addr in &stack_pages {
                         if addr < start || addr >= end {
                             continue;
                         }
@@ -576,14 +592,37 @@ impl AddressSpace {
                             .stack_pages
                             .try_reserve(1)
                             .map_err(|_| error::code::ENOMEM)?;
+                        state
+                            .cow_pages
+                            .try_reserve(1)
+                            .map_err(|_| error::code::ENOMEM)?;
+                        parent_state
+                            .cow_pages
+                            .try_reserve(1)
+                            .map_err(|_| error::code::ENOMEM)?;
+                        state.cow_pages.push(addr);
+                        parent_state.cow_pages.push(addr);
                         // The parent is locked and the child's table is inactive.
+                        let flags = vma.flags() & !MemFlags::WRITE;
                         unsafe {
-                            state.mapper.duplicate_owned_range(
-                                parent_mapper,
+                            parent_state.mapper.reprotect_range(
                                 VirtualAddress::new(addr),
                                 PageEntry::PAGE_SIZE,
                                 MemAttribute {
-                                    flags: vma.flags(),
+                                    flags,
+                                    memory_type: MemType::Normal(CachePolicy::WriteBack),
+                                },
+                                flush_tlb_all_inner_shareable,
+                            )
+                        }
+                        .map_err(|_| error::code::ENOMEM)?;
+                        unsafe {
+                            state.mapper.duplicate_shared_range(
+                                &parent_state.mapper,
+                                VirtualAddress::new(addr),
+                                PageEntry::PAGE_SIZE,
+                                MemAttribute {
+                                    flags,
                                     memory_type: MemType::Normal(CachePolicy::WriteBack),
                                 },
                                 || {},
@@ -597,15 +636,54 @@ impl AddressSpace {
                 if vma.flags().is_empty() {
                     continue;
                 }
+                let page_count = len / PageEntry::PAGE_SIZE;
+                state
+                    .fork_shared_pages
+                    .try_reserve(page_count)
+                    .map_err(|_| error::code::ENOMEM)?;
+                let writable = vma.flags().contains(MemFlags::WRITE);
+                if writable {
+                    state
+                        .cow_pages
+                        .try_reserve(page_count)
+                        .map_err(|_| error::code::ENOMEM)?;
+                    parent_state
+                        .cow_pages
+                        .try_reserve(page_count)
+                        .map_err(|_| error::code::ENOMEM)?;
+                    for addr in (start..end).step_by(PageEntry::PAGE_SIZE) {
+                        state.cow_pages.push(addr);
+                        parent_state.cow_pages.push(addr);
+                    }
+                }
+                let flags = if writable {
+                    vma.flags() & !MemFlags::WRITE
+                } else {
+                    vma.flags()
+                };
+                if writable {
+                    unsafe {
+                        parent_state.mapper.reprotect_range(
+                            VirtualAddress::new(start),
+                            len,
+                            MemAttribute {
+                                flags,
+                                memory_type: MemType::Normal(CachePolicy::WriteBack),
+                            },
+                            flush_tlb_all_inner_shareable,
+                        )
+                    }
+                    .map_err(|_| error::code::ENOMEM)?;
+                }
                 let attributes = MemAttribute {
-                    flags: vma.flags(),
+                    flags,
                     memory_type: MemType::Normal(CachePolicy::WriteBack),
                 };
                 // SAFETY: this space is inactive and exclusively owned by the
                 // caller; the destination range was just reserved and is empty.
                 let mapped = unsafe {
-                    state.mapper.duplicate_owned_range(
-                        parent_mapper,
+                    state.mapper.duplicate_shared_range(
+                        &parent_state.mapper,
                         VirtualAddress::new(start),
                         len,
                         attributes,
@@ -616,12 +694,15 @@ impl AddressSpace {
                     state.vmas.remove(&start);
                     return Err(error::code::ENOMEM);
                 }
+                for addr in (start..end).step_by(PageEntry::PAGE_SIZE) {
+                    state.fork_shared_pages.push(addr);
+                }
             }
         }
 
         // Inherit the user-stack layout so the child resumes on a copied stack.
         if let Some(stack) = parent_stack {
-            self.state.lock_with(parent_state.irq_guard()).user_stack = Some(stack);
+            self.state.lock_with(&irq).user_stack = Some(stack);
         }
         Ok(())
     }
