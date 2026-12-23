@@ -89,16 +89,14 @@ def do_gen(config, template, suffix='', need_log=False):
         if config.initrd:
             f.write(GEN_INITRD_ARGS.format(
                 initrd=shlex.quote(os.path.abspath(config.initrd))))
-        block_img = config.prebuilt_block_img or config.block_img
-        optional_disk = (config.optional_block and config.block_img
-                         and not config.preserve_block_img
-                         and not config.prebuilt_block_img)
+        block_img = config.block_img
+        optional_disk = (config.optional_block and block_img
+                         and not config.preserve_block_img)
         if optional_disk:
             f.write('if [ "$#" -gt 0 ]; then\n')
         if block_img:
             create_default = ''
-            if not (optional_disk or config.prebuilt_block_img
-                    or config.preserve_block_img):
+            if not optional_disk and not config.preserve_block_img:
                 os.makedirs(os.path.dirname(block_img) or '.', exist_ok=True)
                 create_default = CREATE_DEFAULT_BLOCK_IMG.format(
                     block_size=config.block_size)
@@ -174,10 +172,6 @@ def main():
         help="Attach an existing block image without recreating it",
         action='store_true',
         default=False)
-    parser.add_argument("--prebuilt_block_img",
-                        help="Use a pre-populated block image verbatim "
-                        "(no dd); content placed at build time survives",
-                        default="")
     parser.add_argument("--block_size",
                         help="Specify block image size",
                         type=int,

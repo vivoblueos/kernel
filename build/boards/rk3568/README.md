@@ -81,13 +81,14 @@ Expect `init` in `/sbin` and `X` when reading back the new file.
 
 ## Linux ABI image
 
-The separate `linux_abi` target fetches the pinned 239 MiB root filesystem
-and builds `bin/linux_app.bin`. The QEMU runner allocates 512 MiB so the
-initrd and DTB fit above the midpoint of RAM.
+The QEMU `linux_app_runner` target builds `bin/linux_app.bin`, downloads and
+verifies the pinned 239 MiB BusyBox filesystem, and generates a script that
+passes it to QEMU with `-initrd`. The runner allocates 512 MiB so the initrd
+and DTB fit above the midpoint of RAM.
 
 ```sh
 gn gen out/linux-qemu --args='board="qemu_virt64_aarch64" build_type="debug" syscall_mode="linux_abi"'
-ninja -C out/linux-qemu linux_abi
+ninja -C out/linux-qemu linux_app_runner
 out/linux-qemu/bin/linux_app_runner-qemu.sh
 ```
 

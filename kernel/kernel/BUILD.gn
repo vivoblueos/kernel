@@ -23,8 +23,8 @@ _kernel_default_cfgs = [
   syscall_mode_cfg,
 ]
 
-_check_native_init =
-    defined(qemu_initrd) && syscall_mode != "linux_abi" && !coverage && !profile
+_check_native_init = board == "qemu_virt64_aarch64" &&
+                     syscall_mode != "linux_abi" && !coverage && !profile
 group("check_kernel") {
   testonly = true
   deps = [ ":run_unittest" ]

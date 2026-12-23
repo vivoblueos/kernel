@@ -18,7 +18,7 @@ import("//build/toolchain/blueos.gni")
 
 reload_autoconf_and_build("linux_app") {
   app_conf = [ "app.conf" ]
-  if (defined(qemu_initrd)) {
+  if (board == "qemu_virt64_aarch64") {
     app_conf += [ "qemu_virt64.conf" ]
   }
   crate_name = "linux_app"
@@ -44,20 +44,13 @@ if (board != "rk3568") {
     img = ":linux_app"
     qemu = qemu_exe
     machine = qemu_machine
-    qemu_args = qemu_extra_args
-    if (defined(qemu_initrd)) {
-      initrd = ":linux_app_rootfs"
-      initrd_path = _rootfs_outputs[0]
+    deps = [ ":linux_app_rootfs" ]
+    initrd = _rootfs_outputs[0]
 
-      # QEMU places the 239 MiB image halfway through guest RAM.
-      qemu_args += [
-        "-m",
-        "512M",
-      ]
-    } else {
-      block_args = qemu_block_args
-      prebuilt_block_img = ":linux_app_rootfs"
-      prebuilt_block_img_path = _rootfs_outputs[0]
-    }
+    # QEMU places the 239 MiB image halfway through guest RAM.
+    qemu_args = qemu_extra_args + [
+                  "-m",
+                  "512M",
+                ]
   }
 }

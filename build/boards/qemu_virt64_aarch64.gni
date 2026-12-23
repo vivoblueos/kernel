@@ -17,8 +17,6 @@ import("//build/boards/arm64_user.gni")
 board_default_toolchain = "blueos_aarch64"
 default_linker_script = "${root_gen_dir}/link.pre.ld"
 
-# The raw arm64 Image receives the DTB and initrd bounds from QEMU.
-qemu_initrd = "//kernel/kernel:boot_rootfs"
 qemu_exe = "qemu-system-aarch64"
 qemu_machine = "virt,virtualization=on,gic-version=3"
 
