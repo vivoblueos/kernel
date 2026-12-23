@@ -71,13 +71,13 @@ config RAMDISK
     select FDT
     help
       Register the raw, uncompressed initrd from /chosen as ram0.
-      With an ext4 root filesystem this selects ram0 as the root device.
+      Mount ram0 as the ext4 root filesystem when VFS is enabled.
       Changes are lost on reboot.
 
 config FATFS
     default n
     bool "Enable FAT filesystem"
-    depends on ENABLE_BLOCK && (!ROOTFS_EXT4 || (RAMDISK && SOC_VIRT_AARCH64))
+    depends on ENABLE_BLOCK
 
 # os adapter configuration
 menu "os adapter configuration"

@@ -188,7 +188,7 @@ extern "C" fn init(#[cfg(target_arch = "aarch64")] dtb_paddr: usize) {
     init_apps();
 
     // Load init through the mounted root on either arm64 board.
-    #[cfg(all(user_mode, rootfs_ext4, not(test)))]
+    #[cfg(all(user_mode, enable_vfs, ramdisk, not(test)))]
     crate::process::init::init_user_app();
 
     arch::start_schedule(scheduler::schedule);

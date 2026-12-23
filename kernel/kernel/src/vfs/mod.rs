@@ -27,7 +27,7 @@ use log::debug;
 mod dcache;
 mod devfs;
 pub mod dirent;
-#[cfg(rootfs_ext4)]
+#[cfg(ramdisk)]
 mod ext4;
 #[cfg(fatfs)]
 mod fatfs;

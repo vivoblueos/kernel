@@ -1,6 +1,8 @@
 # Boot RK3568 and QEMU virt from the same ext4 initrd
 
 Both arm64 boards mount the bootloader's raw ext4 image as `/` on `ram0`.
+`CONFIG_RAMDISK=y` enables this root filesystem. Builds without RAMDISK
+use tmpfs.
 The kernel looks for `/sbin/init`, `/etc/init`, `/bin/init` and `/bin/sh`,
 in that order. If none loads, the kernel logs a warning and continues with
 the built-in applications. Reloading the original image discards writes.

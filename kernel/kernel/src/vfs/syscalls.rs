@@ -1008,7 +1008,7 @@ mod tests {
         assert_eq!(close(old_fd), code::EOK.to_errno());
         assert_eq!(close(new_fd), code::EOK.to_errno());
         // ext4 uses RenameOptions::REPLACE, while tmpfs rejects a collision.
-        if cfg!(rootfs_ext4) {
+        if cfg!(ramdisk) {
             assert_eq!(rename(old_path, new_path), code::EOK.to_errno());
             assert_eq!(unlink(old_path), code::ENOENT.to_errno());
         } else {
