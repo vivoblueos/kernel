@@ -496,6 +496,9 @@ impl InodeOps for Ext4Inode {
     }
 
     fn resize(&self, size: usize) -> Result<(), Error> {
+        if self.type_() == InodeFileType::Directory {
+            return Err(code::EISDIR);
+        }
         let fs = self.filesystem()?;
         let mut core = fs.core.lock();
         core.truncate_inode(self.number, size as u64)?;
