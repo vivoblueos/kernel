@@ -23,17 +23,30 @@ use crate::{
     types::{impl_simple_intrusive_adapter, Arc, ArcList, GenericList, Uint},
     with_iou,
 };
-use core::{cell::Cell, ops::DerefMut};
 
 impl_simple_intrusive_adapter!(OffsetOfSemaNode, Semaphore, sema_node);
 pub(crate) type SemaList = ArcList<Semaphore, OffsetOfSemaNode>;
 type SemaNode = <SemaList as GenericList>::Node;
 
+struct SemaphoreState {
+    counter: Uint,
+    pending: WaitQueue,
+}
+
+impl SemaphoreState {
+    #[inline(always)]
+    fn try_acquire(&mut self) -> bool {
+        if self.counter == 0 {
+            return false;
+        }
+        self.counter -= 1;
+        true
+    }
+}
+
 #[derive(Debug)]
 pub struct Semaphore {
-    counter: Cell<Uint>,
-    // We let the SpinLockIrq protect the whole semaphore.
-    pending: SpinLockIrq<WaitQueue>,
+    state: SpinLockIrq<SemaphoreState>,
     // Self-referential intrusive node, mirroring `Mutex::mutex_node`, so that a
     // `&Semaphore` on a wait path can reconstruct the owning `Arc<Semaphore>`
     // via `SemaList::clone_from`. This is the handle `release_pending_blocker`
@@ -45,8 +58,10 @@ pub struct Semaphore {
 impl Semaphore {
     pub const fn new() -> Self {
         Self {
-            counter: Cell::new(1),
-            pending: SpinLockIrq::new(WaitQueue::new()),
+            state: SpinLockIrq::new(SemaphoreState {
+                counter: 1,
+                pending: WaitQueue::new(),
+            }),
             sema_node: SemaNode::new(),
         }
     }
@@ -77,18 +92,19 @@ impl Semaphore {
     }
 
     pub fn init(&self, counter: Uint) -> bool {
-        let mut w = self.pending.lock();
-        self.counter.set(counter);
-        w.init()
+        let mut w = self.state.lock();
+        w.counter = counter;
+        w.pending.init()
     }
 
     pub fn count(&self) -> Uint {
         // SAFETY: only read the counter under its protecting lock.
-        unsafe { self.pending.with_irqsave(|_| self.counter.get()) }
+        unsafe { self.state.with_irqsave(|state| state.counter) }
     }
 
-    pub fn wait_queue(&self) -> SpinLockIrqGuard<'_, WaitQueue> {
-        self.pending.lock()
+    /// Access pending waiters with the semaphore locked and local IRQs masked.
+    pub(crate) fn with_wait_queue<R>(&self, f: impl FnOnce(&mut WaitQueue) -> R) -> R {
+        f(&mut self.state.lock().pending)
     }
 
     #[inline(always)]
@@ -100,32 +116,34 @@ impl Semaphore {
     }
 
     pub fn try_acquire_nowait(&self) -> bool {
-        let Some(w) = self.pending.try_lock() else {
+        let Some(mut w) = self.state.try_lock() else {
             return false;
         };
-        let old = self.counter.get();
-        if old == 0 {
-            return false;
-        }
-        self.counter.set(old - 1);
-        true
+        w.try_acquire()
     }
 
+    #[inline(always)]
     pub fn acquire_notimeout<M>(&self) -> bool
     where
         M: InsertModeTrait,
     {
         debug_assert!(!irq::is_in_irq());
-        let w = self.pending.lock();
+        let mut w = self.state.lock();
+        if w.try_acquire() {
+            return true;
+        }
         self.acquire_notimeout_slow::<M>(w)
     }
 
-    fn acquire_notimeout_slow<'a, M>(&'a self, mut w: SpinLockIrqGuard<'a, WaitQueue>) -> bool
+    // Keep wait-entry/timer setup out of the uncontended path's stack frame.
+    // The existing payload borrow and IRQ lease are passed in, never reacquired.
+    #[cold]
+    #[inline(never)]
+    fn acquire_notimeout_slow<'a, M>(&'a self, mut w: SpinLockIrqGuard<'a, SemaphoreState>) -> bool
     where
         M: InsertModeTrait,
     {
         loop {
-            let old = self.counter.get();
             #[cfg(debugging_scheduler)]
             {
                 use crate::arch;
@@ -133,18 +151,17 @@ impl Semaphore {
                     "[C#{}:0x{:x}] reads counter to acquire: {}",
                     arch::current_cpu_id(),
                     Thread::id(&scheduler::current_thread()),
-                    old,
+                    w.counter,
                 );
             }
-            if old != 0 {
-                self.counter.set(old - 1);
+            if w.try_acquire() {
                 return true;
             }
             with_iou!(|borrowed_wait_entry| {
                 let this_thread = scheduler::current_thread_with(w.irq_guard());
                 let mut wait_entry = WaitEntry::new(this_thread.clone());
                 borrowed_wait_entry =
-                    wait_queue::insert(w.deref_mut(), &mut wait_entry, M::MODE).unwrap();
+                    wait_queue::insert(&mut w.pending, &mut wait_entry, M::MODE).unwrap();
                 // Record this semaphore as the host this thread is pending on,
                 // so `release_pending_blocker` can unlink our `WaitEntry` if
                 // we are force-freed while still suspended. Cleared once we
@@ -153,8 +170,8 @@ impl Semaphore {
                     .replace_pending_blocker(Some(Arc::new(PendRef::Sema(self.arc_self()))));
                 let timeout = scheduler::suspend_me_for(Tick::MAX, Some(w));
                 debug_assert!(!timeout);
-                w = self.pending.lock();
-                borrowed_wait_entry = w.pop(borrowed_wait_entry).unwrap();
+                w = self.state.lock();
+                borrowed_wait_entry = w.pending.pop(borrowed_wait_entry).unwrap();
                 let _old = this_thread.replace_pending_blocker(None);
                 // ERESET injected by reset()/delete()? Bail out.
                 if wait_entry.thread.take_wait_error() != 0 {
@@ -169,21 +186,19 @@ impl Semaphore {
         M: InsertModeTrait,
     {
         debug_assert!(!irq::is_in_irq());
-        let mut w = self.pending.lock();
+        let mut w = self.state.lock();
         let mut start = Tick::now();
         loop {
-            let old = self.counter.get();
             #[cfg(debugging_scheduler)]
             {
                 use crate::arch;
                 crate::trace!(
                     "[TH:0x{:x}] reads counter to acquire: {}",
                     scheduler::current_thread_id(),
-                    old,
+                    w.counter,
                 );
             }
-            if old != 0 {
-                self.counter.set(old - 1);
+            if w.try_acquire() {
                 return true;
             }
             // Don't bother to suspend further.
@@ -195,14 +210,14 @@ impl Semaphore {
                 let this_thread = scheduler::current_thread_with(w.irq_guard());
                 let mut wait_entry = WaitEntry::new(this_thread.clone());
                 borrowed_wait_entry =
-                    wait_queue::insert(w.deref_mut(), &mut wait_entry, M::MODE).unwrap();
+                    wait_queue::insert(&mut w.pending, &mut wait_entry, M::MODE).unwrap();
                 // See `acquire_notimeout`: record this semaphore as the pending
                 // host for the duration of the suspend, then clear on resume.
                 let _old = this_thread
                     .replace_pending_blocker(Some(Arc::new(PendRef::Sema(self.arc_self()))));
                 timeout = scheduler::suspend_me_for(ticks, Some(w));
-                w = self.pending.lock();
-                borrowed_wait_entry = w.pop(borrowed_wait_entry).unwrap();
+                w = self.state.lock();
+                borrowed_wait_entry = w.pending.pop(borrowed_wait_entry).unwrap();
                 let _old = this_thread.replace_pending_blocker(None);
                 // ERESET injected by reset()/delete()? Bail out.
                 if wait_entry.thread.take_wait_error() != 0 {
@@ -232,19 +247,33 @@ impl Semaphore {
 
     #[inline]
     pub fn release(&self) {
-        let w = self.pending.lock();
-        let old = self.counter.get();
+        // SAFETY: only inspect the queue and update the protected counter.
+        // Leave it untouched on a miss; the owning path rechecks under lock.
+        #[cfg(not(debugging_scheduler))]
+        if unsafe {
+            self.state.with_irqsave(|state| {
+                if !state.pending.is_empty() {
+                    return false;
+                }
+                state.counter += 1;
+                true
+            })
+        } {
+            return;
+        }
+
+        let mut w = self.state.lock();
         #[cfg(debugging_scheduler)]
         {
             use crate::arch;
             crate::trace!(
                 "[TH:0x{:x}] reads counter to release: {}",
                 scheduler::current_thread_id(),
-                old,
+                w.counter,
             );
         }
-        self.counter.set(old + 1);
-        if w.is_empty() {
+        w.counter += 1;
+        if w.pending.is_empty() {
             return;
         }
         Self::wake_waiter(w);
@@ -252,9 +281,9 @@ impl Semaphore {
 
     #[cold]
     #[inline(never)]
-    fn wake_waiter(w: SpinLockIrqGuard<'_, WaitQueue>) {
+    fn wake_waiter(w: SpinLockIrqGuard<'_, SemaphoreState>) {
         let mut woken = false;
-        for next in w.iter() {
+        for next in w.pending.iter() {
             if scheduler::wake_suspended_thread_with(&next.thread, w.irq_guard()).is_ok() {
                 woken = true;
                 break;
@@ -277,10 +306,10 @@ impl Semaphore {
     }
 
     pub fn reset(&self) -> usize {
-        let mut w = self.pending.lock();
-        self.counter.set(0);
+        let mut w = self.state.lock();
+        w.counter = 0;
         // reset() does NOT yield (unlike delete()) — asymmetry is intentional.
-        let woken = wait_queue::wake_up_all_with_error(w.deref_mut(), code::ERESET.to_errno());
+        let woken = wait_queue::wake_up_all_with_error(&mut w.pending, code::ERESET.to_errno());
         drop(w);
         woken
     }
@@ -288,16 +317,15 @@ impl Semaphore {
     /// Wake all waiters with ERESET and yield. Call before dropping the Arc;
     /// unlike `reset()`, yields so woken waiters run before return.
     pub fn delete(&self) {
-        let mut w = self.pending.lock();
-        self.counter.set(0);
-        let _woken = wait_queue::wake_up_all_with_error(w.deref_mut(), code::ERESET.to_errno());
+        let mut w = self.state.lock();
+        w.counter = 0;
+        let _woken = wait_queue::wake_up_all_with_error(&mut w.pending, code::ERESET.to_errno());
         drop(w);
         scheduler::yield_me_now_or_later();
     }
 }
 
 impl !Send for Semaphore {}
-unsafe impl Sync for Semaphore {}
 
 #[cfg(test)]
 mod tests {
@@ -317,7 +345,7 @@ mod tests {
         // Test initialization
         let result = semaphore.init(2);
         assert!(result);
-        assert_eq!(semaphore.counter.get(), 2);
+        assert_eq!(semaphore.count(), 2);
 
         // Test multiple initializations
         let result2 = semaphore.init(3);
@@ -341,16 +369,16 @@ mod tests {
         // Test successful acquisition
         let result = semaphore.try_acquire::<InsertToEnd>();
         assert!(result);
-        assert_eq!(semaphore.counter.get(), 2);
+        assert_eq!(semaphore.count(), 2);
 
         // Test multiple successful acquisitions
         let result2 = semaphore.try_acquire::<InsertToEnd>();
         assert!(result2);
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
 
         let result3 = semaphore.try_acquire::<InsertToEnd>();
         assert!(result3);
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
     }
 
     #[test]
@@ -361,12 +389,12 @@ mod tests {
         // Acquire the only available resource
         let result = semaphore.try_acquire::<InsertToEnd>();
         assert!(result);
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
 
         // Try to acquire when counter is 0
         let result2 = semaphore.try_acquire::<InsertToEnd>();
         assert!(!result2);
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
     }
 
     #[test]
@@ -377,12 +405,12 @@ mod tests {
         // Test successful acquisition without timeout
         let result = semaphore.acquire_notimeout::<InsertToEnd>();
         assert!(result);
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
 
         // Test second acquisition
         let result2 = semaphore.acquire_notimeout::<InsertToEnd>();
         assert!(result2);
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
     }
 
     #[test]
@@ -393,12 +421,12 @@ mod tests {
         // Test successful acquisition with timeout
         let result = semaphore.acquire_timeout::<InsertToEnd>(Tick(100));
         assert!(result);
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
 
         // Test second acquisition
         let result2 = semaphore.acquire_timeout::<InsertToEnd>(Tick(100));
         assert!(result2);
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
     }
 
     #[test]
@@ -409,7 +437,7 @@ mod tests {
         // Test acquire with None timeout (should call acquire_notimeout)
         let result = semaphore.acquire::<InsertToEnd>(Tick::MAX);
         assert!(result);
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
     }
 
     #[test]
@@ -420,7 +448,7 @@ mod tests {
         // Test acquire with Some timeout (should call acquire_timeout)
         let result = semaphore.acquire::<InsertToEnd>(Tick(100));
         assert!(result);
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
     }
 
     #[test]
@@ -430,11 +458,11 @@ mod tests {
 
         // Test basic release
         semaphore.release();
-        assert_eq!(semaphore.counter.get(), 3);
+        assert_eq!(semaphore.count(), 3);
 
         // Test multiple releases
         semaphore.release();
-        assert_eq!(semaphore.counter.get(), 4);
+        assert_eq!(semaphore.count(), 4);
     }
 
     #[test]
@@ -445,16 +473,16 @@ mod tests {
         // Acquire the resource
         let result = semaphore.try_acquire::<InsertToEnd>();
         assert!(result);
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
 
         // Release the resource
         semaphore.release();
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
 
         // Should be able to acquire again
         let result2 = semaphore.try_acquire::<InsertToEnd>();
         assert!(result2);
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
     }
 
     #[cfg(cortex_m)]
@@ -501,6 +529,58 @@ mod tests {
         assert_eq!(semaphore.count(), 0);
     }
 
+    #[cfg(target_board = "qemu_mps2_an385")]
+    #[test]
+    fn test_semaphore_irq_wakes_waiter() {
+        use crate::{arch::irq, boards::config::GPIO0_7_IRQn};
+        use core::sync::atomic::AtomicBool;
+        use cortex_m::peripheral::NVIC;
+
+        crate::static_arc! {
+            SEMAPHORE(Semaphore, Semaphore::new()),
+        }
+        static RELEASED_IN_IRQ: AtomicBool = AtomicBool::new(false);
+
+        // GPIO0 pin 7 (IRQ 31) is unused on the AN385 test board.
+        struct ReleaseFromIrq;
+        #[blueos_macro::interrupt(no = 31)]
+        static HANDLER: ReleaseFromIrq = ReleaseFromIrq;
+
+        impl blueos_hal::isr::IsrDesc for ReleaseFromIrq {
+            fn service_isr(&self) {
+                let _trace = crate::irq::IrqTrace::new(GPIO0_7_IRQn);
+                SEMAPHORE.release();
+                RELEASED_IN_IRQ.store(irq::is_irq_active(GPIO0_7_IRQn), Ordering::Release);
+            }
+        }
+
+        assert!(SEMAPHORE.init(0));
+        assert!(!irq::is_irq_enabled(GPIO0_7_IRQn));
+        let priority = irq::get_irq_priority(GPIO0_7_IRQn);
+        irq::enable_irq_with_priority(GPIO0_7_IRQn, irq::Priority::Normal);
+
+        let waiter = scheduler::current_thread();
+        let deadline = Tick::after(Tick(100));
+        thread::spawn(move || {
+            while !deadline.is_elapsed() {
+                if waiter.state() == thread::SUSPENDED && !SEMAPHORE.state.lock().pending.is_empty()
+                {
+                    NVIC::pend(GPIO0_7_IRQn);
+                    break;
+                }
+                scheduler::suspend_me_for::<()>(Tick(1), None);
+            }
+        })
+        .unwrap();
+
+        let acquired = SEMAPHORE.acquire_timeout::<InsertToEnd>(Tick(100));
+        irq::disable_irq(GPIO0_7_IRQn);
+        irq::set_irq_priority(GPIO0_7_IRQn, priority);
+        assert!(acquired);
+        assert!(RELEASED_IN_IRQ.load(Ordering::Acquire));
+        assert_eq!(SEMAPHORE.count(), 0);
+    }
+
     #[test]
     fn test_semaphore_acquire_release_cycle() {
         let semaphore = Semaphore::create();
@@ -509,14 +589,14 @@ mod tests {
         // Complete cycle: acquire -> release -> acquire
         let result1 = semaphore.try_acquire::<InsertToEnd>();
         assert!(result1);
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
 
         semaphore.release();
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
 
         let result2 = semaphore.try_acquire::<InsertToEnd>();
         assert!(result2);
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
     }
 
     #[test]
@@ -526,28 +606,28 @@ mod tests {
 
         // Multiple acquire operations
         assert!(semaphore.try_acquire::<InsertToEnd>());
-        assert_eq!(semaphore.counter.get(), 2);
+        assert_eq!(semaphore.count(), 2);
 
         assert!(semaphore.try_acquire::<InsertToEnd>());
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
 
         assert!(semaphore.try_acquire::<InsertToEnd>());
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
 
         // Try to acquire when empty
         assert!(!semaphore.try_acquire::<InsertToEnd>());
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
 
         // Release operations
         semaphore.release();
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
 
         semaphore.release();
-        assert_eq!(semaphore.counter.get(), 2);
+        assert_eq!(semaphore.count(), 2);
 
         // Should be able to acquire again
         assert!(semaphore.try_acquire::<InsertToEnd>());
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
     }
 
     #[test]
@@ -559,11 +639,11 @@ mod tests {
         // Should be able to acquire
         let result = semaphore.try_acquire::<InsertToEnd>();
         assert!(result);
-        assert_eq!(semaphore.counter.get(), 9);
+        assert_eq!(semaphore.count(), 9);
 
         // Test release to maximum
         semaphore.release();
-        assert_eq!(semaphore.counter.get(), 10);
+        assert_eq!(semaphore.count(), 10);
     }
 
     #[test]
@@ -574,23 +654,23 @@ mod tests {
         // Simulate concurrent access pattern
         // Thread 1: acquire
         assert!(semaphore.try_acquire::<InsertToEnd>());
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
 
         // Thread 2: acquire
         assert!(semaphore.try_acquire::<InsertToEnd>());
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
 
         // Thread 3: try to acquire (should fail)
         assert!(!semaphore.try_acquire::<InsertToEnd>());
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
 
         // Thread 1: release
         semaphore.release();
-        assert_eq!(semaphore.counter.get(), 1);
+        assert_eq!(semaphore.count(), 1);
 
         // Thread 3: should be able to acquire now
         assert!(semaphore.try_acquire::<InsertToEnd>());
-        assert_eq!(semaphore.counter.get(), 0);
+        assert_eq!(semaphore.count(), 0);
     }
 
     #[test]
@@ -624,7 +704,7 @@ mod tests {
 
         // Make sure two workers consumed the initial permits and the other
         // two are suspended in the semaphore wait queue.
-        while semaphore.pending.lock().iter().count() != 2 {
+        while semaphore.state.lock().pending.iter().count() != 2 {
             scheduler::yield_me();
         }
 
