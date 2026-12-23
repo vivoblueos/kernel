@@ -239,8 +239,7 @@ impl Heap {
             return Some(ptr);
         }
 
-        let new_layout =
-            unsafe { Layout::from_size_align_unchecked(new_size, mem::size_of::<usize>()) };
+        let new_layout = Layout::from_size_align(new_size, mem::size_of::<usize>()).ok()?;
         // Allocate a whole new memory block
         let new_ptr = self.allocate_first_fit(&new_layout)?;
         // Move the existing data into the new location
