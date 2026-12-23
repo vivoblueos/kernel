@@ -21,7 +21,7 @@ config ROOTFS_TMPFS
 
 config ROOTFS_EXT4
     bool "EXT4"
-    depends on ENABLE_BLOCK
+    depends on ENABLE_BLOCK && (!SOC_RK3568 || RAMDISK)
     help
       Use an ext4 filesystem on a block device as the root filesystem.
 

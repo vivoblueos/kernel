@@ -152,6 +152,20 @@ extern "C" fn init(#[cfg(target_arch = "aarch64")] dtb_paddr: usize) {
     #[cfg(gpio)]
     crate::boards::init_gpio();
 
+    #[cfg(ramdisk)]
+    {
+        let image = fdt::get().and_then(|info| info.initrd.as_ref()).expect(
+            "ram0 requires a boot DTB with /chosen/linux,initrd-start and linux,initrd-end",
+        );
+        let base = crate::mm::kernel_phys_to_virt(crate::mm::PhysicalAddress::new(image.start));
+        // SAFETY: Only the primary reaches this point. The validated initrd
+        // occupies reserved, writable, direct-mapped pages. Transfer its exact
+        // byte range exclusively to the block driver for the rest of boot.
+        let bytes =
+            unsafe { core::slice::from_raw_parts_mut(base.into_raw() as *mut u8, image.len()) };
+        crate::devices::block::ramdisk::register(bytes).expect("failed to register ram0");
+    }
+
     #[cfg(enable_vfs)]
     init_vfs();
 
