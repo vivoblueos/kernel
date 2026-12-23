@@ -1058,8 +1058,9 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         debug_assert!(new_layout.size() >= old_size);
         unsafe { core::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_ptr(), old_size) };
 
-        // Deallocate the old memory block.
-        unsafe { self.deallocate(ptr, new_layout.align()) };
+        // Deallocate the old memory block. It was not necessarily allocated with
+        // `new_layout.align()`, so look its header up without the alignment.
+        unsafe { self.deallocate_unknown_align(ptr) };
 
         Some(new_ptr)
     }
