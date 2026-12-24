@@ -162,8 +162,10 @@ mod tests {
     static mut TEST_THREADS: [MaybeUninit<ThreadNode>; NUM_CORES * K] =
         [const { MaybeUninit::zeroed() }; NUM_CORES * K];
 
+    #[cfg(not(ramdisk))]
     static mut MAIN_THREAD_STORAGE: SystemThreadStorage =
         SystemThreadStorage::new(ThreadKind::Normal);
+    #[cfg(not(ramdisk))]
     static mut MAIN_THREAD: MaybeUninit<ThreadNode> = MaybeUninit::zeroed();
 
     fn reset_and_queue_test_thread(
@@ -224,6 +226,14 @@ mod tests {
         for i in 0..l {
             init_test_thread(i);
         }
+        // ext4 journal operations exceed the 4 KiB release system stack.
+        // Match the debug stack budget for the main VFS test runner only.
+        #[cfg(ramdisk)]
+        let t = thread::Builder::new(Entry::C(test_main))
+            .set_stack(thread::Stack::from_size(32 << 10).expect("Invalid main test stack"))
+            .set_priority(config::MAX_THREAD_PRIORITY / 2)
+            .build();
+        #[cfg(not(ramdisk))]
         let t = thread::build_static_thread(
             unsafe { &mut MAIN_THREAD },
             unsafe { &mut MAIN_THREAD_STORAGE },

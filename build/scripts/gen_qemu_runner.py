@@ -87,8 +87,9 @@ def do_gen(config, template, suffix='', need_log=False):
 
         f.write('block_args=()\n')
         if config.initrd:
-            f.write(GEN_INITRD_ARGS.format(
-                initrd=shlex.quote(os.path.abspath(config.initrd))))
+            f.write(
+                GEN_INITRD_ARGS.format(
+                    initrd=shlex.quote(os.path.abspath(config.initrd))))
         block_img = config.block_img
         optional_disk = (config.optional_block and block_img
                          and not config.preserve_block_img)
@@ -163,8 +164,11 @@ def main():
                         required=True)
     parser.add_argument("--out_dir", help="Output directory", required=True)
     parser.add_argument("--qemu_args", help="Extra qmeu args", default="")
-    parser.add_argument("--initrd", help="Raw root filesystem image", default="")
-    parser.add_argument("--optional_block", action="store_true",
+    parser.add_argument("--initrd",
+                        help="Raw root filesystem image",
+                        default="")
+    parser.add_argument("--optional_block",
+                        action="store_true",
                         help="Only attach a disk with --block-img")
     parser.add_argument("--block_img", help="Add block image", default="")
     parser.add_argument(
