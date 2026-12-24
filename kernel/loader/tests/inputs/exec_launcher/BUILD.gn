@@ -52,10 +52,7 @@ action("gen_launcher_relocation") {
   outputs = [ _launcher_linker_script ]
 }
 
-# Non-testonly: the kernel's `blueos` rlib (which cold-starts pid 1) is not
-# testonly and cannot depend on a testonly producer, and `gen_fat_image` does
-# not forward `testonly`. This binary is staged on the FAT image as
-# `/fat/exec_launcher.elf` and embedded into the kernel via `include_bytes!`.
+# Installed in the native ext4 boot image as /sbin/init.
 build_rust("exec_launcher") {
   crate_type = "bin"
   sources = [ "src/main.rs" ]

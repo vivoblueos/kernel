@@ -13,36 +13,13 @@
 // limitations under the License.
 
 use super::ProcessManager;
-
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+use crate::{mm::VfsElfReader, vfs::path::open_path};
 use alloc::sync::Arc;
 
-/// Candidate init programs on the rootfs, tried in order before the embedded
-/// launcher.
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+/// Both arm64 boards load the first user process from the mounted root.
 const ROOTFS_INIT_EXEC_PATHS: &[&str] = &["/sbin/init", "/etc/init", "/bin/init", "/bin/sh"];
 
-/// The first user ELF image, embedded into the kernel image at compile time.
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
-static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
-
-/// Spawn the first user-mode process end to end.
-///
-/// Builds a child process under the root and prepares its user stack, then
-/// tries each path in [`ROOTFS_INIT_EXEC_PATHS`] on the rootfs. The first one
-/// that loads becomes the init process; if none loads, the embedded
-/// [`LAUNCHER_ELF`] is used instead.
-///
-/// The user table is activated while the loader maps the prepared ELF images
-/// so `write_image`, `zero_image`, and `CodeCache::synchronize`
-/// translate user VAs through hardware `TTBR0`, then deactivated before the
-/// thread is forged — the first context switch re-activates it and `eret`s to
-/// EL0 at the entry.
-///
-/// Every failure is logged and skipped (no panic): a missing image or a stack
-/// shortage must not abort the kernel bring-up that already started the
-/// scheduler-bound kernel threads in [`crate::boot::init_apps`].
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+/// Keep the kernel shell available for diagnosis if no candidate can start.
 #[inline(never)]
 pub fn init_user_app() {
     let root = ProcessManager::get().root_process();
@@ -58,16 +35,14 @@ pub fn init_user_app() {
     // Allocate backing once. Each candidate builds its frame from the loaded ELF.
     let stack_size = blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize;
     if let Err(err) = aspace.init_user_stack(stack_size) {
+        ProcessManager::get().destroy_process(proc.pid());
         log::warn!("init_user_app: init_user_stack failed: {}", err);
         return;
     }
 
     // A failed load releases its own image range through the mapping's Drop,
-    // so the same address space is reusable for the next candidate and for
-    // the embedded fallback.
-    #[cfg(enable_vfs)]
+    // so the same address space is reusable for the next candidate.
     for &init_name in ROOTFS_INIT_EXEC_PATHS {
-        use crate::{mm::VfsElfReader, vfs::path::open_path};
         let file = match open_path(init_name, libc::O_RDONLY, 0) {
             Ok(file) => file,
             Err(_) => continue,
@@ -83,28 +58,14 @@ pub fn init_user_app() {
         }
     }
 
-    // Fallback: feed the embedded ELF bytes to the loader pipeline. The slice
-    // reader issues positional reads over the in-image `.rodata` bytes — no
-    // VFS, no virtio, no full-image heap buffer; the bytes flow reader →
-    // loader's 512-byte scratch → user pages.
-    #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
-    {
-        use crate::loader::adapters::SliceElfReader;
-        spawn_user_elf(
-            &proc,
-            &aspace,
-            stack_size,
-            "exec_launcher",
-            SliceElfReader::new(LAUNCHER_ELF),
-        );
-    }
+    ProcessManager::get().destroy_process(proc.pid());
+    log::warn!("init_user_app: no usable init on the root filesystem");
 }
 
 /// Load `reader` into `aspace` and start it as the user thread of `proc`.
 ///
 /// Returns `true` once the thread is enqueued; `false` after logging a failed
 /// load, with kernel-only TTBR0 restored and the partial image range released.
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
 fn spawn_user_elf<R: blueos_loader::ElfReader>(
     proc: &Arc<crate::process::Process>,
     aspace: &Arc<crate::mm::address_space::AddressSpace>,

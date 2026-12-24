@@ -36,7 +36,7 @@ pub const PHYS_DRAM_SIZE: usize = 0xefe0_0000;
 // Offset from the 2MiB-aligned base, published in the arm64 Image header.
 pub const TEXT_OFFSET: usize = blueos_kconfig::CONFIG_KERNEL_PHYS_BASE as usize % (2 * 1024 * 1024);
 
-// FIXME: Parse the memory banks from the device tree or firmware memory map.
+// Bootstrap mappings and fallback banks when no DTB is supplied.
 // Keep MMIO last so device attributes take precedence in shared bootstrap blocks.
 pub const MEMORY_BANKS: &[MemoryBank] = &[
     MemoryBank::RAM((

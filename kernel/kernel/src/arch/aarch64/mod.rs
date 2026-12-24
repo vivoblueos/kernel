@@ -67,6 +67,8 @@ macro_rules! enter_el1 {
     () => {
         concat!(
             "
+        // Keep the DTB address across the EL2 calls in a callee-saved register.
+        mov x20, x0
         mrs x0, cpacr_el1
         orr x0, x0, #(0x3 << 20)
         msr cpacr_el1, x0
@@ -602,7 +604,8 @@ pub(crate) extern "C" fn init() -> ! {
                 tlbi vmalle1
                 dsb ish
                 isb
-                // branch to a far address
+                // Pass the original x0 to boot::init.
+                mov x0, x20
                 br x2
                 ",
             cpu_affinities = sym cpu::CPU_AFFINITIES,

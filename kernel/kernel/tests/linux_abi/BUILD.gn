@@ -18,6 +18,9 @@ import("//build/toolchain/blueos.gni")
 
 reload_autoconf_and_build("linux_app") {
   app_conf = [ "app.conf" ]
+  if (board == "qemu_virt64_aarch64") {
+    app_conf += [ "qemu_virt64.conf" ]
+  }
   crate_name = "linux_app"
   crate_type = "bin"
   sources = [ "../../src/kernel_image.rs" ]
@@ -35,14 +38,19 @@ fetch_remote_file("linux_app_rootfs") {
   sha256 = "ea8e3003dcf16d0536271b46ed3faac236bb2283087466cd2fb4652784a7abf6"
 }
 
-_rootfs_outputs = get_target_outputs(":linux_app_rootfs")
+if (board != "rk3568") {
+  _rootfs_outputs = get_target_outputs(":linux_app_rootfs")
+  gen_qemu_runner("linux_app_runner") {
+    img = ":linux_app"
+    qemu = qemu_exe
+    machine = qemu_machine
+    deps = [ ":linux_app_rootfs" ]
+    initrd = _rootfs_outputs[0]
 
-gen_qemu_runner("linux_app_runner") {
-  img = ":linux_app"
-  qemu = qemu_exe
-  machine = qemu_machine
-  block_args = qemu_block_args
-  prebuilt_block_img = ":linux_app_rootfs"
-  prebuilt_block_img_path = _rootfs_outputs[0]
-  qemu_args = qemu_extra_args
+    # QEMU places the 239 MiB image halfway through guest RAM.
+    qemu_args = qemu_extra_args + [
+                  "-m",
+                  "512M",
+                ]
+  }
 }

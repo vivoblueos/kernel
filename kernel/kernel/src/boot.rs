@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(all(target_arch = "aarch64", paging, fdt))]
+mod fdt;
+
 #[cfg(kernel_async)]
 use crate::asynk;
 #[cfg(enable_net)]
@@ -86,9 +89,29 @@ fn init_pin_states<P: blueos_hal::pinctrl::AlterFuncPin>(pin_states: &[&P]) {
     }
 }
 
-extern "C" fn init() {
+#[cfg(target_arch = "aarch64")]
+static BOOT_DTB: Once<crate::mm::PhysicalAddress> = Once::new();
+
+/// The boot CPU's DTB physical address, if supplied. The blob itself is
+/// neither validated nor reserved by saving its address.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn boot_dtb() -> Option<crate::mm::PhysicalAddress> {
+    BOOT_DTB.get().copied()
+}
+
+extern "C" fn init(#[cfg(target_arch = "aarch64")] dtb_paddr: usize) {
     #[cfg(target_arch = "aarch64")]
-    crate::sync::local_context::init_el1_cpu_state();
+    {
+        crate::sync::local_context::init_el1_cpu_state();
+        // Only the boot CPU runs stage 0. PSCI secondaries pass a context ID in x0.
+        boards::init(move || {
+            init_runtime();
+            if dtb_paddr != 0 {
+                BOOT_DTB.call_once(|| crate::mm::PhysicalAddress::new(dtb_paddr));
+            }
+        });
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     boards::init();
     #[cfg(not(paging))]
     init_heap();
@@ -110,10 +133,15 @@ extern "C" fn init() {
     {
         use crate::devices::virtio;
         use flat_device_tree::Fdt;
-        // initialize fdt
-        // SAFETY: We trust that the FDT pointer we were given is valid, and this is the only time we
-        // use it.
-        let fdt = unsafe { Fdt::from_ptr(crate::boards::DRAM_BASE as *const u8).unwrap() };
+        // QEMU's ELF loader leaves x0 unset and places its DTB at DRAM_BASE.
+        #[cfg(all(target_arch = "aarch64", paging, fdt))]
+        let supplied = fdt::get().map(|info| info.fdt);
+        #[cfg(not(all(target_arch = "aarch64", paging, fdt)))]
+        let supplied: Option<Fdt> = None;
+        let fdt = supplied.unwrap_or_else(|| {
+            // SAFETY: The board reserves the QEMU DTB below the kernel image.
+            unsafe { Fdt::from_ptr(crate::boards::DRAM_BASE as *const u8).unwrap() }
+        });
         // initialize virtio
         virtio::init_virtio(&fdt);
     }
@@ -123,6 +151,20 @@ extern "C" fn init() {
     crate::boards::init_i2c_bus();
     #[cfg(gpio)]
     crate::boards::init_gpio();
+
+    #[cfg(ramdisk)]
+    {
+        let image = fdt::get().and_then(|info| info.initrd.as_ref()).expect(
+            "ram0 requires a boot DTB with /chosen/linux,initrd-start and linux,initrd-end",
+        );
+        let base = crate::mm::kernel_phys_to_virt(crate::mm::PhysicalAddress::new(image.start));
+        // SAFETY: Only the primary reaches this point. The validated initrd
+        // occupies reserved, writable, direct-mapped pages. Transfer its exact
+        // byte range exclusively to the block driver for the rest of boot.
+        let bytes =
+            unsafe { core::slice::from_raw_parts_mut(base.into_raw() as *mut u8, image.len()) };
+        crate::devices::block::ramdisk::register(bytes).expect("failed to register ram0");
+    }
 
     #[cfg(enable_vfs)]
     init_vfs();
@@ -145,21 +187,37 @@ extern "C" fn init() {
 
     init_apps();
 
-    // Spawn the first user-mode process once the scheduler side is ready: ELF
-    // loading, user stack and EL0 entry. Only the aarch64 virt board has the
-    // paging + user-entry path wired end to end; the ELF bytes are embedded
-    // directly into the kernel image.
-    //
-    // `not(test)` keeps this out of `--test` harness builds. The standalone
-    // `loader_integration_test` binary has its own `main` and never enters
-    // `boot::init`, so no `loader_test_exec` exclusion is needed here — and
-    // that cfg is not set on the `blueos` rlib anyway (cfgs are per-crate), so
-    // such a gate would be a no-op.
-    #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+    // Load init through the mounted root on either arm64 board.
+    #[cfg(all(user_mode, enable_vfs, ramdisk, not(test)))]
     crate::process::init::init_user_app();
 
     arch::start_schedule(scheduler::schedule);
     unreachable!("We should have jumped to the schedule loop!");
+}
+
+#[cfg(paging)]
+pub(crate) fn memory_regions() -> crate::mm::memory_bank::MemoryRegions {
+    use crate::mm::memory_bank::create_memory_region_from_memory_bank;
+    #[cfg(all(target_arch = "aarch64", paging, fdt))]
+    if let Some(info) = fdt::get() {
+        let mut regions = create_memory_region_from_memory_bank(&info.banks);
+        for payload in info.boot_regions() {
+            regions.push(payload).expect("too many boot regions");
+        }
+        regions.sort_unstable_by_key(|r| r.base.into_raw());
+        return regions;
+    }
+    create_memory_region_from_memory_bank(boards::MEMORY_BANKS)
+}
+
+/// Stage 1 runs once on the boot CPU, after the DTB address is available.
+#[cfg(all(target_arch = "aarch64", paging))]
+pub(crate) fn init_paged_memory() {
+    let regions = memory_regions();
+    init_frames(&regions);
+    crate::mm::kernel_space::init_kernel_space(&regions)
+        .expect("failed to initialize kernel address space");
+    crate::allocator::init_paged_heap().expect("failed to initialize page heap");
 }
 
 pub(crate) fn init_runtime() {

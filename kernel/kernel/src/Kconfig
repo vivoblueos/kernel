@@ -65,10 +65,19 @@ config ENABLE_BLOCK
     default n
     bool "Enable block device support"
 
+config RAMDISK
+    bool "Use the bootloader initrd as a writable RAM disk"
+    depends on AARCH64 && PAGING && ENABLE_BLOCK
+    select FDT
+    help
+      Register the raw, uncompressed initrd from /chosen as ram0.
+      Mount ram0 as the ext4 root filesystem when VFS is enabled.
+      Changes are lost on reboot.
+
 config FATFS
     default n
     bool "Enable FAT filesystem"
-    depends on ENABLE_BLOCK && !ROOTFS_EXT4
+    depends on ENABLE_BLOCK
 
 # os adapter configuration
 menu "os adapter configuration"
