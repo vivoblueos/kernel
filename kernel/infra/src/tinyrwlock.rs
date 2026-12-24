@@ -18,12 +18,9 @@
 
 //! A lock that provides data access to either one writer or many readers.
 
-use crate::intrusive::Adapter;
 use core::{
     cell::UnsafeCell,
-    fmt,
-    marker::PhantomData,
-    mem,
+    fmt, mem,
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     sync::atomic::Ordering,
@@ -816,39 +813,6 @@ fn compare_exchange(
         atomic.compare_exchange(current, new, success, failure)
     } else {
         atomic.compare_exchange_weak(current, new, success, failure)
-    }
-}
-
-#[derive(Default, Debug)]
-pub struct IRwLock<T: Sized, A: Adapter<T>> {
-    rwlock: RwLock<()>,
-    _t: PhantomData<T>,
-    _a: PhantomData<A>,
-}
-
-impl<T: Sized, A: Adapter<T>> IRwLock<T, A> {
-    pub const fn new() -> Self {
-        Self {
-            rwlock: RwLock::new(()),
-            _t: PhantomData,
-            _a: PhantomData,
-        }
-    }
-
-    #[inline]
-    fn this_mut(&self) -> &mut T {
-        let ptr = (&raw const *self).cast::<u8>().cast_mut();
-        let base = unsafe { ptr.sub(A::offset()) as *mut T };
-        unsafe { &mut *base }
-    }
-
-    #[inline]
-    pub fn write(&self) -> RwLockWriteGuard<'_, T> {
-        let g = self.rwlock.write();
-        let lock = g.lock;
-        let data = self.this_mut() as *mut T;
-        core::mem::forget(g);
-        RwLockWriteGuard { lock, data }
     }
 }
 

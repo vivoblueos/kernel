@@ -157,7 +157,7 @@ fn prepare_signal_handling(t: &ThreadNode) {
     if !l.activate_signal_context() {
         return;
     };
-    let ctx = l.saved_sp() as *mut arch::Context;
+    let ctx = t.saved_sp() as *mut arch::Context;
     let ctx = unsafe { &mut *ctx };
     // Update ctx so that signal context will be restored.
     ctx.set_return_address(arch::switch_stack as *const () as usize)
@@ -195,14 +195,8 @@ pub(crate) extern "C" fn save_context_finish_hook(
     switch_current_thread(next, old_sp)
 }
 
-/// Resolve the user address-space root a thread runs under, if any.
-///
-/// A user thread runs in its owning process's address space; kernel/idle
-/// threads own none. This is the per-thread authority for what `TTBR0_EL1`
-/// should hold while the thread is running — the scheduler derives both the
-/// outgoing (`prev`) and incoming (`next`) roots from the threads themselves,
-/// so `arch::switch_user_address_space` needs no per-CPU cache of its own.
-/// The arch layer's `Some(root)`/`None` match encodes the user/kernel split.
+/// Resolve the incoming root. The arch layer reads the outgoing translation
+/// state on this CPU, avoiding a second process lookup during the switch.
 #[cfg(user_mode)]
 fn thread_as_root(t: &Thread) -> Option<crate::mm::PhysicalAddress> {
     if t.kind() == thread::ThreadKind::User {
@@ -240,7 +234,7 @@ fn switch_current_thread(next: ThreadNode, old_sp: usize) -> usize {
     let next_as_root = thread_as_root(&next);
     let mut old = set_current_thread(next);
     #[cfg(user_mode)]
-    arch::switch_user_address_space(thread_as_root(&old), next_as_root);
+    arch::switch_user_address_space(arch::active_user_root(), next_as_root);
     #[cfg(thread_stats)]
     old.lock().increment_cycles(cycles);
     #[cfg(debugging_scheduler)]

@@ -29,7 +29,7 @@ use core::{
 use spin::Once;
 
 static mut IDLE_THREAD_BLOCKS: [SystemThreadStorage; NUM_CORES as usize] =
-    [const { SystemThreadStorage::new(ThreadKind::Idle) }; NUM_CORES as usize];
+    [const { SystemThreadStorage::new() }; NUM_CORES as usize];
 pub(super) static mut IDLE_THREADS: [MaybeUninit<ThreadNode>; NUM_CORES as usize] =
     [const { MaybeUninit::zeroed() }; NUM_CORES as usize];
 

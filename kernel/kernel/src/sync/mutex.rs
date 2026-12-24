@@ -149,10 +149,10 @@ impl Mutex {
                 self.increment_nesting_count();
                 let old = self.replace_owner(Some(this_thread.clone()));
                 debug_assert!(old.is_none());
-                let mut guard = this_thread.lock();
-                let ok = guard.add_acquired_mutex(this_mutex.clone());
+                let _guard = this_thread.lock();
+                let ok = this_thread.add_acquired_mutex(this_mutex.clone());
                 debug_assert!(ok);
-                let _ = guard.replace_pending_blocker(None);
+                let _ = this_thread.replace_pending_blocker(None);
                 #[cfg(debugging_scheduler)]
                 crate::trace!(
                     "TH:0x{:x} @ P{} has got mutex {:?}",
@@ -250,7 +250,7 @@ impl Mutex {
             // This prevents race conditions in SMP environments.
             let this_guard = this_thread.lock();
             let mut scanning_guard = scanning_thread.lock();
-            let scanning_prio = scanning_guard.priority();
+            let scanning_prio = scanning_thread.priority();
 
             // Re-read current_priority after acquiring scanning_thread's lock
             // to get the most up-to-date value. Another thread might have
@@ -262,7 +262,7 @@ impl Mutex {
             // Skip if the target thread already has a higher priority (lower number)
             // than what we're trying to promote to. This handles the case where
             // another thread in the PI chain has already promoted the target.
-            if current_priority < scanning_guard.priority() {
+            if current_priority < scanning_thread.priority() {
                 scanning_guard.promote_priority_to(current_priority);
             }
             drop(scanning_guard);

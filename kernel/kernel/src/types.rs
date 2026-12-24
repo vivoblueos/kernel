@@ -35,7 +35,7 @@ pub use blueos_infra::{
         TinyArc as Arc, TinyArcCas as ArcCas, TinyArcInner as ArcInner, TinyArcList as ArcList,
         TinyArcListIterator as ArcListIterator,
     },
-    tinyrwlock::{IRwLock, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    tinyrwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use core::marker::PhantomData;
 
