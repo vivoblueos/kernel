@@ -14,11 +14,6 @@
 
 use crate::{devices::bus::BusInterface, error::Error};
 use alloc::{collections::BTreeMap, string::String, sync::Arc};
-use blueos_infra::{
-    impl_simple_intrusive_adapter,
-    list::typed_atomic_ilist::{AtomicListHead, AtomicListIterator},
-    tinyarc::TinyArc,
-};
 use core::{
     fmt::Debug,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -36,6 +31,7 @@ mod error;
 pub mod framebuffer;
 pub mod gpio;
 pub mod i2c_core;
+pub(crate) mod io_lock;
 #[cfg(enable_net)]
 pub(crate) mod net;
 mod null;
@@ -322,26 +318,6 @@ pub const fn new_native_device_data(config: &'static dyn core::any::Any) -> Devi
     DeviceData::Native(NativeDevice::new(config))
 }
 
-type DeviceList = AtomicListHead<DeviceDataNode, Node>;
-type DeviceListIterator = AtomicListIterator<DeviceDataNode, Node>;
-
-impl_simple_intrusive_adapter!(Node, DeviceDataNode, node);
-
-#[repr(C)]
-struct DeviceDataNode {
-    pub node: DeviceList,
-    pub data: &'static DeviceData,
-}
-
-impl DeviceDataNode {
-    pub const fn new(data: &'static DeviceData) -> Self {
-        Self {
-            node: DeviceList::new(),
-            data,
-        }
-    }
-}
-
 pub struct NativeDevice {
     config: &'static dyn core::any::Any,
     is_attached: AtomicBool,
@@ -429,10 +405,10 @@ mod tests {
 
     #[test]
     fn test_device_match() {
-        let mut dummy_bus = super::bus::Bus::new(DummyBus);
-        dummy_bus
-            .register_device(&DUMMY_DEVICE_DATA)
-            .expect("Failed to register device");
+        static SECOND: DummyConfig = DummyConfig { base_addr: 0x2000 };
+        static SECOND_DEVICE: DeviceData = new_native_device_data(&SECOND);
+        static DEVICES: &[&DeviceData] = &[&SECOND_DEVICE, &DUMMY_DEVICE_DATA];
+        let dummy_bus = Bus::new(DummyBus, DEVICES);
         let driver = dummy_bus.probe_driver(&DummyDriverModule);
         assert!(driver.is_ok());
         let driver = driver.unwrap().init(&dummy_bus);
