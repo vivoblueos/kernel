@@ -121,6 +121,57 @@ impl From<ElfMachine> for u64 {
     }
 }
 
+/// Machine and data layout of the execution target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ElfTarget {
+    class: ElfClass,
+    endian: ElfData,
+    machine: ElfMachine,
+}
+
+impl ElfTarget {
+    pub const RISCV32: Self = Self {
+        class: ElfClass::Elf32,
+        endian: ElfData::Little,
+        machine: ElfMachine::Riscv,
+    };
+    pub const RISCV64: Self = Self {
+        class: ElfClass::Elf64,
+        ..Self::RISCV32
+    };
+    pub const AARCH64: Self = Self {
+        class: ElfClass::Elf64,
+        endian: ElfData::Little,
+        machine: ElfMachine::Aarch64,
+    };
+
+    pub const fn with_endian(self, endian: ElfData) -> Self {
+        Self { endian, ..self }
+    }
+
+    pub const fn class(self) -> ElfClass {
+        self.class
+    }
+
+    pub const fn endian(self) -> ElfData {
+        self.endian
+    }
+
+    pub const fn machine(self) -> ElfMachine {
+        self.machine
+    }
+
+    // RISC-V permits compressed instructions. On both targets the minimum
+    // instruction size is also the alignment required for a code pointer.
+    pub(crate) const fn instruction_size(self) -> u64 {
+        if matches!(self.machine, ElfMachine::Riscv) {
+            2
+        } else {
+            4
+        }
+    }
+}
+
 pub(crate) struct ElfHeaderInfo {
     class: ElfClass,
     endian: ElfData,

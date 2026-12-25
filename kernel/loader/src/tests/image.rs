@@ -30,39 +30,33 @@ use goblin::elf::{
 use super::{
     fixture::{ElfFixtureBuilder, ProgramHeaderFixture},
     support::SliceElfReader,
+    TARGETS,
 };
 use crate::{
     elf::{ElfHeaderInfo, ElfType, ELF_IDENT_SIZE},
     error::{ErrorContext, HeaderField, LimitKind, LoadErrorKind, LoadStage, ProgramHeaderField},
     image::ImageLoader,
     memory::TargetAddress,
-    profile::{ElfClass, ElfData, ElfMachine, LoadLimits, LoadProfile, ProgramHeaderPolicy},
     reader::ElfReader,
-    LoadError, LoadRequest, LoadResult,
+    ElfClass, ElfData, ElfMachine, ElfTarget, LoadError, LoadLimits, LoadRequest, LoadResult,
 };
 
-const PROFILES: [LoadProfile; 3] = [
-    LoadProfile::riscv32(),
-    LoadProfile::riscv64(),
-    LoadProfile::aarch64(),
-];
-
-fn fixture(profile: LoadProfile, elf_type: u16) -> ElfFixtureBuilder {
-    let machine = match profile.machine() {
+fn fixture(target: ElfTarget, elf_type: u16) -> ElfFixtureBuilder {
+    let machine = match target.machine() {
         ElfMachine::Riscv => EM_RISCV,
         ElfMachine::Aarch64 => EM_AARCH64,
         ElfMachine::Other(machine) => machine,
     };
-    match profile.class() {
+    match target.class() {
         ElfClass::Elf32 => ElfFixtureBuilder::elf32(machine, elf_type),
         ElfClass::Elf64 => ElfFixtureBuilder::elf64(machine, elf_type),
     }
 }
 
-fn loader(bytes: &[u8], profile: LoadProfile) -> ImageLoader<SliceElfReader<'_>> {
+fn loader(bytes: &[u8], target: ElfTarget) -> ImageLoader<SliceElfReader<'_>> {
     ImageLoader::new(
         SliceElfReader::new(bytes),
-        LoadRequest::new(profile, LoadLimits::DEFAULT),
+        LoadRequest::new(target, LoadLimits::DEFAULT),
     )
 }
 
@@ -80,11 +74,11 @@ fn assert_error(error: &LoadError, stage: LoadStage, kind: LoadErrorKind) {
 
 fn assert_header_error(
     bytes: &[u8],
-    profile: LoadProfile,
+    target: ElfTarget,
     kind: LoadErrorKind,
     expected: HeaderField,
 ) {
-    let error = failure(loader(bytes, profile).admit());
+    let error = failure(loader(bytes, target).admit());
     assert_error(&error, LoadStage::Admit, kind);
     assert!(
         matches!(error.context(), ErrorContext::HeaderField { field, .. } if *field == expected),
@@ -93,15 +87,15 @@ fn assert_header_error(
 }
 
 #[test]
-fn admission_accepts_dyn_and_exec_for_all_public_profiles() {
-    for profile in PROFILES {
+fn admission_accepts_dyn_and_exec_for_all_public_targets() {
+    for target in TARGETS {
         for elf_type in [ET_DYN, ET_EXEC] {
-            let bytes = fixture(profile, elf_type).with_entry(0x8123_4560).build();
-            let admitted = loader(&bytes, profile).admit().unwrap();
+            let bytes = fixture(target, elf_type).with_entry(0x8123_4560).build();
+            let admitted = loader(&bytes, target).admit().unwrap();
             let header = admitted.header();
-            assert_eq!(header.class(), profile.class());
-            assert_eq!(header.endian(), profile.endian());
-            assert_eq!(header.machine(), profile.machine());
+            assert_eq!(header.class(), target.class());
+            assert_eq!(header.endian(), target.endian());
+            assert_eq!(header.machine(), target.machine());
             assert_eq!(u64::from(header.r#type()), u64::from(elf_type));
             assert_eq!(header.entry(), 0x8123_4560);
             assert_eq!(header.program_header_count(), 0);
@@ -111,33 +105,15 @@ fn admission_accepts_dyn_and_exec_for_all_public_profiles() {
 }
 
 #[test]
-fn admission_accepts_supported_osabis_for_all_public_profiles() {
-    for profile in PROFILES {
+fn admission_leaves_osabi_and_abi_version_to_the_runtime() {
+    for target in TARGETS {
         for elf_type in [ET_DYN, ET_EXEC] {
-            for osabi in [ELFOSABI_NONE, ELFOSABI_GNU] {
-                let mut bytes = fixture(profile, elf_type).build();
-                bytes[EI_OSABI] = osabi;
-                assert!(loader(&bytes, profile).admit().unwrap().inspect().is_ok());
-            }
-        }
-    }
-}
-
-#[test]
-fn admission_rejects_nonzero_abi_versions_for_supported_osabis() {
-    for profile in PROFILES {
-        for elf_type in [ET_DYN, ET_EXEC] {
-            for osabi in [ELFOSABI_NONE, ELFOSABI_GNU] {
-                for abi_version in [1, u8::MAX] {
-                    let mut bytes = fixture(profile, elf_type).build();
+            for osabi in [ELFOSABI_NONE, ELFOSABI_GNU, ELFOSABI_FREEBSD, u8::MAX] {
+                for version in [0, 1, u8::MAX] {
+                    let mut bytes = fixture(target, elf_type).build();
                     bytes[EI_OSABI] = osabi;
-                    bytes[EI_ABIVERSION] = abi_version;
-                    assert_header_error(
-                        &bytes,
-                        profile,
-                        LoadErrorKind::UnsupportedByProfile,
-                        HeaderField::AbiVersion,
-                    );
+                    bytes[EI_ABIVERSION] = version;
+                    loader(&bytes, target).admit().unwrap().inspect().unwrap();
                 }
             }
         }
@@ -145,30 +121,19 @@ fn admission_rejects_nonzero_abi_versions_for_supported_osabis() {
 }
 
 #[test]
-fn elf_header_decoding_leaves_capability_admission_to_the_profile() {
-    for profile in PROFILES {
-        let mut bytes = fixture(profile, ET_REL).build();
-        bytes[EI_OSABI] = ELFOSABI_FREEBSD;
-        bytes[EI_ABIVERSION] = 1;
+fn elf_header_decoding_preserves_unrecognized_image_types() {
+    for target in TARGETS {
+        let bytes = fixture(target, ET_REL).build();
         let ident = bytes[..ELF_IDENT_SIZE].try_into().unwrap();
         let (class, endian) = ElfHeaderInfo::decode_ident(&ident).unwrap();
         let header = ElfHeaderInfo::decode(&bytes, class, endian).unwrap();
         assert_eq!(header.r#type(), ElfType::Other(ET_REL));
-
-        let error = failure(profile.check_header(&header));
-        assert_eq!(error.kind(), LoadErrorKind::UnsupportedByProfile);
-        assert!(matches!(
-            error.context(),
-            ErrorContext::HeaderField { field: HeaderField::Type, value }
-                if *value == u64::from(ET_REL)
-        ));
-        let error = failure(profile.check_ident_abi(ident[EI_OSABI], ident[EI_ABIVERSION]));
-        assert_eq!(error.kind(), LoadErrorKind::UnsupportedByProfile);
-        assert!(matches!(
-            error.context(),
-            ErrorContext::HeaderField { field: HeaderField::OsAbi, value }
-                if *value == u64::from(ELFOSABI_FREEBSD)
-        ));
+        assert_header_error(
+            &bytes,
+            target,
+            LoadErrorKind::Unsupported,
+            HeaderField::Type,
+        );
     }
 }
 
@@ -179,34 +144,27 @@ fn admission_reports_invalid_ident_fields() {
         (EI_CLASS, 0, LoadErrorKind::BadElf, HeaderField::Class),
         (EI_DATA, 0, LoadErrorKind::BadElf, HeaderField::Endian),
         (EI_VERSION, 0, LoadErrorKind::BadElf, HeaderField::Version),
-        (
-            EI_OSABI,
-            ELFOSABI_FREEBSD,
-            LoadErrorKind::UnsupportedByProfile,
-            HeaderField::OsAbi,
-        ),
-        (
-            EI_ABIVERSION,
-            1,
-            LoadErrorKind::UnsupportedByProfile,
-            HeaderField::AbiVersion,
-        ),
     ] {
-        let mut bytes = fixture(LoadProfile::riscv64(), ET_DYN).build();
+        let mut bytes = fixture(ElfTarget::RISCV64, ET_DYN).build();
         bytes[offset] = value;
-        assert_header_error(&bytes, LoadProfile::riscv64(), kind, field);
+        assert_header_error(&bytes, ElfTarget::RISCV64, kind, field);
     }
 }
 
 #[test]
 fn admission_rejects_truncated_ident_and_headers() {
-    for profile in PROFILES {
-        let bytes = fixture(profile, ET_DYN).build();
+    for target in TARGETS {
+        let bytes = fixture(target, ET_DYN).build();
         for len in [0, 15, 16, bytes.len() - 1] {
-            let error = failure(loader(&bytes[..len], profile).admit());
+            let error = failure(loader(&bytes[..len], target).admit());
             assert_error(&error, LoadStage::Admit, LoadErrorKind::OutOfBounds);
+            let expected = if len < ELF_IDENT_SIZE {
+                0
+            } else {
+                ELF_IDENT_SIZE as u64
+            };
             assert!(
-                matches!(error.context(), ErrorContext::FileRange { offset: 0, file_len, .. } if *file_len == len as u64)
+                matches!(error.context(), ErrorContext::FileRange { offset, file_len, .. } if *offset == expected && *file_len == len as u64)
             );
         }
     }
@@ -214,9 +172,9 @@ fn admission_rejects_truncated_ident_and_headers() {
 
 #[test]
 fn admission_rejects_extended_program_header_numbering() {
-    for profile in PROFILES {
-        let mut bytes = fixture(profile, ET_DYN).build();
-        let count_offset = if profile.class() == ElfClass::Elf32 {
+    for target in TARGETS {
+        let mut bytes = fixture(target, ET_DYN).build();
+        let count_offset = if target.class() == ElfClass::Elf32 {
             44
         } else {
             56
@@ -224,17 +182,13 @@ fn admission_rejects_extended_program_header_numbering() {
         bytes[count_offset..count_offset + 2].copy_from_slice(&u16::MAX.to_le_bytes());
         // Even a permissive count limit must not interpret PN_XNUM literally.
         let request = LoadRequest::new(
-            profile,
+            target,
             LoadLimits::DEFAULT
                 .with_max_file_len(u64::MAX)
                 .with_max_program_headers(u16::MAX),
         );
         let error = failure(ImageLoader::new(SliceElfReader::new(&bytes), request).admit());
-        assert_error(
-            &error,
-            LoadStage::Admit,
-            LoadErrorKind::UnsupportedByProfile,
-        );
+        assert_error(&error, LoadStage::Admit, LoadErrorKind::Unsupported);
         assert!(matches!(
             error.context(),
             ErrorContext::HeaderField {
@@ -247,8 +201,8 @@ fn admission_rejects_extended_program_header_numbering() {
 
 #[test]
 fn admission_checks_version_and_structure_sizes_for_both_classes() {
-    for profile in [LoadProfile::riscv32(), LoadProfile::riscv64()] {
-        let size_offset = if profile.class() == ElfClass::Elf32 {
+    for target in [ElfTarget::RISCV32, ElfTarget::RISCV64] {
+        let size_offset = if target.class() == ElfClass::Elf32 {
             40
         } else {
             52
@@ -258,68 +212,72 @@ fn admission_checks_version_and_structure_sizes_for_both_classes() {
             (size_offset, HeaderField::HeaderSize),
             (size_offset + 2, HeaderField::ProgramHeaderSize),
         ] {
-            let mut bytes = fixture(profile, ET_DYN).build();
+            let mut bytes = fixture(target, ET_DYN).build();
             bytes[offset] = 0;
-            assert_header_error(&bytes, profile, LoadErrorKind::BadElf, field);
+            assert_header_error(&bytes, target, LoadErrorKind::BadElf, field);
         }
     }
 }
 
 #[test]
 fn admission_rejects_mismatched_class_machine_and_type() {
-    let bytes = fixture(LoadProfile::riscv32(), ET_DYN).build();
+    let bytes = fixture(ElfTarget::RISCV32, ET_DYN).build();
     assert_header_error(
         &bytes,
-        LoadProfile::riscv64(),
-        LoadErrorKind::UnsupportedByProfile,
+        ElfTarget::RISCV64,
+        LoadErrorKind::Unsupported,
         HeaderField::Class,
     );
-    let bytes = fixture(LoadProfile::riscv64(), ET_DYN).build();
+    let bytes = fixture(ElfTarget::RISCV64, ET_DYN).build();
     assert_header_error(
         &bytes,
-        LoadProfile::aarch64(),
-        LoadErrorKind::UnsupportedByProfile,
+        ElfTarget::AARCH64,
+        LoadErrorKind::Unsupported,
         HeaderField::Machine,
     );
-    let mut bytes = fixture(LoadProfile::aarch64(), ET_DYN).build();
+    let mut bytes = fixture(ElfTarget::AARCH64, ET_DYN).build();
     bytes[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
     assert_header_error(
         &bytes,
-        LoadProfile::aarch64(),
-        LoadErrorKind::UnsupportedByProfile,
+        ElfTarget::AARCH64,
+        LoadErrorKind::Unsupported,
         HeaderField::Machine,
     );
-    let bytes = fixture(LoadProfile::riscv64(), ET_REL).build();
+    let bytes = fixture(ElfTarget::RISCV64, ET_REL).build();
     assert_header_error(
         &bytes,
-        LoadProfile::riscv64(),
-        LoadErrorKind::UnsupportedByProfile,
+        ElfTarget::RISCV64,
+        LoadErrorKind::Unsupported,
         HeaderField::Type,
     );
 }
 
 #[test]
-fn admission_applies_the_machine_specific_flags_policy() {
-    for profile in PROFILES {
-        let rejected: &[u32] = if profile == LoadProfile::aarch64() {
-            &[1, u32::MAX]
-        } else {
-            &[2, 4, 6, 8, 9]
-        };
-        for &flags in rejected {
-            let bytes = fixture(profile, ET_DYN).with_flags(flags).build();
+fn admission_checks_the_register_model_and_leaves_calling_conventions_to_the_runtime() {
+    for target in [ElfTarget::RISCV32, ElfTarget::RISCV64] {
+        for flags in [8, 9] {
+            let bytes = fixture(target, ET_DYN).with_flags(flags).build();
             assert_header_error(
                 &bytes,
-                profile,
-                LoadErrorKind::UnsupportedByProfile,
+                target,
+                LoadErrorKind::Unsupported,
                 HeaderField::Flags,
             );
         }
+        for flags in [0, 1, 2, 4, 6, 0x10, 0x11] {
+            let bytes = fixture(target, ET_DYN).with_flags(flags).build();
+            assert_eq!(
+                loader(&bytes, target).admit().unwrap().header().flags(),
+                flags
+            );
+        }
     }
-    for profile in [LoadProfile::riscv32(), LoadProfile::riscv64()] {
-        let bytes = fixture(profile, ET_DYN).with_flags(1).build();
-        assert_eq!(loader(&bytes, profile).admit().unwrap().header().flags(), 1);
-    }
+    let bytes = fixture(ElfTarget::AARCH64, ET_DYN).with_flags(1).build();
+    loader(&bytes, ElfTarget::AARCH64)
+        .admit()
+        .unwrap()
+        .inspect()
+        .unwrap();
 }
 
 /// Change numeric fields of this one-program-header fixture to big endian.
@@ -377,8 +335,8 @@ fn big_endian(mut bytes: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
-fn endian_decoding_is_independent_of_the_native_profiles() {
-    for native in [LoadProfile::riscv32(), LoadProfile::riscv64()] {
+fn endian_decoding_is_independent_of_the_native_targets() {
+    for native in [ElfTarget::RISCV32, ElfTarget::RISCV64] {
         let bytes = big_endian(
             fixture(native, ET_DYN)
                 .with_entry(0x1234_5678)
@@ -388,17 +346,11 @@ fn endian_decoding_is_independent_of_the_native_profiles() {
         assert_header_error(
             &bytes,
             native,
-            LoadErrorKind::UnsupportedByProfile,
+            LoadErrorKind::Unsupported,
             HeaderField::Endian,
         );
-        let profile = LoadProfile::new(
-            native.class(),
-            ElfData::Big,
-            native.machine(),
-            native.header_flags(),
-            native.entry_mode(),
-        );
-        let image = loader(&bytes, profile).admit().unwrap().inspect().unwrap();
+        let target = native.with_endian(ElfData::Big);
+        let image = loader(&bytes, target).admit().unwrap().inspect().unwrap();
         assert_eq!(image.header().entry(), 0x1234_5678);
         assert_eq!(image.program_headers()[0].vaddr().get(), 0x1000);
         assert_eq!(image.program_headers()[0].file_size(), 4);
@@ -439,9 +391,30 @@ impl ElfReader for ProbeReader<'_> {
 }
 
 #[test]
+fn default_limits_do_not_charge_unmapped_file_contents() {
+    let target = ElfTarget::RISCV64;
+    let bytes = fixture(target, ET_DYN)
+        .with_program_header(ProgramHeaderFixture::load())
+        .build();
+    let reads = Cell::new(0);
+    let reader = ProbeReader {
+        bytes: &bytes,
+        file_len: 128 * 1024 * 1024,
+        reads: &reads,
+        fail_at: None,
+    };
+    ImageLoader::new(reader, LoadRequest::new(target, LoadLimits::DEFAULT))
+        .admit()
+        .unwrap()
+        .inspect()
+        .unwrap();
+    assert_eq!(reads.get(), 3);
+}
+
+#[test]
 fn file_and_header_count_limits_precede_further_reads() {
-    let profile = LoadProfile::riscv64();
-    let bytes = fixture(profile, ET_DYN)
+    let target = ElfTarget::RISCV64;
+    let bytes = fixture(target, ET_DYN)
         .with_program_header(ProgramHeaderFixture::load())
         .build();
     for (limits, expected_reads, resource) in [
@@ -465,7 +438,7 @@ fn file_and_header_count_limits_precede_further_reads() {
             reads: &reads,
             fail_at: None,
         };
-        let error = failure(ImageLoader::new(reader, LoadRequest::new(profile, limits)).admit());
+        let error = failure(ImageLoader::new(reader, LoadRequest::new(target, limits)).admit());
         assert_error(&error, LoadStage::Admit, LoadErrorKind::ResourceLimit);
         assert_eq!(reads.get(), expected_reads);
         assert!(matches!(
@@ -492,7 +465,7 @@ fn file_and_header_count_limits_precede_further_reads() {
         .with_max_program_headers(1);
     ImageLoader::new(
         SliceElfReader::new(&bytes),
-        LoadRequest::new(profile, exact_limits),
+        LoadRequest::new(target, exact_limits),
     )
     .admit()
     .unwrap()
@@ -502,13 +475,13 @@ fn file_and_header_count_limits_precede_further_reads() {
 
 #[test]
 fn admission_rejects_overlapping_truncated_and_overflowing_header_tables() {
-    let profile = LoadProfile::riscv64();
+    let target = ElfTarget::RISCV64;
     for (offset, file_len, kind) in [
         (63, 120, LoadErrorKind::BadElf),
         (100, 120, LoadErrorKind::OutOfBounds),
         (u64::MAX - 4, u64::MAX, LoadErrorKind::IntegerOverflow),
     ] {
-        let mut bytes = fixture(profile, ET_DYN)
+        let mut bytes = fixture(target, ET_DYN)
             .with_program_header(ProgramHeaderFixture::load())
             .build();
         bytes[32..40].copy_from_slice(&offset.to_le_bytes());
@@ -522,25 +495,25 @@ fn admission_rejects_overlapping_truncated_and_overflowing_header_tables() {
         let error = failure(
             ImageLoader::new(
                 reader,
-                LoadRequest::new(profile, LoadLimits::DEFAULT.with_max_file_len(u64::MAX)),
+                LoadRequest::new(target, LoadLimits::DEFAULT.with_max_file_len(u64::MAX)),
             )
             .admit(),
         );
         assert_error(&error, LoadStage::Admit, kind);
         assert_eq!(reads.get(), 2); // No program header is read after an invalid table extent.
     }
-    let mut bytes = fixture(LoadProfile::riscv32(), ET_DYN)
+    let mut bytes = fixture(ElfTarget::RISCV32, ET_DYN)
         .with_program_header(ProgramHeaderFixture::load())
         .build();
     bytes.pop();
-    let error = failure(loader(&bytes, LoadProfile::riscv32()).admit());
+    let error = failure(loader(&bytes, ElfTarget::RISCV32).admit());
     assert_error(&error, LoadStage::Admit, LoadErrorKind::OutOfBounds);
 }
 
 #[test]
 fn reader_failures_keep_their_context_and_acquire_the_correct_stage() {
-    let profile = LoadProfile::riscv64();
-    let bytes = fixture(profile, ET_DYN)
+    let target = ElfTarget::RISCV64;
+    let bytes = fixture(target, ET_DYN)
         .with_program_header(ProgramHeaderFixture::load())
         .build();
     for call in 0..=3 {
@@ -552,7 +525,7 @@ fn reader_failures_keep_their_context_and_acquire_the_correct_stage() {
             fail_at: Some(call),
         };
         let error = failure(
-            ImageLoader::new(reader, LoadRequest::new(profile, LoadLimits::DEFAULT))
+            ImageLoader::new(reader, LoadRequest::new(target, LoadLimits::DEFAULT))
                 .admit()
                 .and_then(|image| image.inspect()),
         );
@@ -566,7 +539,7 @@ fn reader_failures_keep_their_context_and_acquire_the_correct_stage() {
             LoadErrorKind::Io,
         );
         if call != 0 {
-            let expected_offset = if call == 3 { 64 } else { 0 };
+            let expected_offset = [0, 0, ELF_IDENT_SIZE as u64, 64][call];
             assert!(
                 matches!(error.context(), ErrorContext::FileRange { offset, file_len: 120, .. } if *offset == expected_offset)
             );
@@ -577,12 +550,12 @@ fn reader_failures_keep_their_context_and_acquire_the_correct_stage() {
 
 #[test]
 fn inspection_reads_only_headers_without_following_sections_or_payload() {
-    for profile in PROFILES {
-        let mut bytes = fixture(profile, ET_DYN)
+    for target in TARGETS {
+        let mut bytes = fixture(target, ET_DYN)
             .with_program_header(ProgramHeaderFixture::load())
             .build();
         // Section metadata is deliberately inaccessible; loading uses segments.
-        if profile.class() == ElfClass::Elf32 {
+        if target.class() == ElfClass::Elf32 {
             bytes[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
             bytes[48..50].copy_from_slice(&1u16.to_le_bytes());
         } else {
@@ -596,20 +569,20 @@ fn inspection_reads_only_headers_without_following_sections_or_payload() {
             reads: &reads,
             fail_at: Some(4),
         };
-        let image = ImageLoader::new(reader, LoadRequest::new(profile, LoadLimits::DEFAULT))
+        let image = ImageLoader::new(reader, LoadRequest::new(target, LoadLimits::DEFAULT))
             .admit()
             .unwrap()
             .inspect()
             .unwrap();
         assert_eq!(image.program_headers().len(), 1);
-        assert_eq!(reads.get(), 3); // Ident, full ELF header, one program header.
+        assert_eq!(reads.get(), 3); // Ident, remaining ELF header, one program header.
     }
 }
 
 #[test]
 fn inspected_program_headers_match_an_independent_parser() {
-    for profile in PROFILES {
-        let bytes = fixture(profile, ET_DYN)
+    for target in TARGETS {
+        let bytes = fixture(target, ET_DYN)
             .with_program_header(ProgramHeaderFixture {
                 vaddr: TargetAddress::new(0x8123_4560),
                 flags: PF_R | PF_W,
@@ -620,7 +593,7 @@ fn inspected_program_headers_match_an_independent_parser() {
                 ..ProgramHeaderFixture::load()
             })
             .build();
-        let image = loader(&bytes, profile).admit().unwrap().inspect().unwrap();
+        let image = loader(&bytes, target).admit().unwrap().inspect().unwrap();
         let parsed = Elf::parse(&bytes).unwrap();
         assert_eq!(image.program_headers().len(), parsed.program_headers.len());
         for (actual, expected) in image.program_headers().iter().zip(&parsed.program_headers) {
@@ -636,47 +609,44 @@ fn inspected_program_headers_match_an_independent_parser() {
 }
 
 #[test]
-fn inspection_rejects_file_sizes_larger_than_memory_sizes() {
-    for profile in PROFILES {
-        for kind in [PT_LOAD, PT_DYNAMIC] {
-            let bytes = fixture(profile, ET_DYN)
-                .with_program_header(ProgramHeaderFixture {
-                    kind,
-                    filesz: 4,
-                    memsz: 3,
-                    ..ProgramHeaderFixture::load()
-                })
-                .build();
-            let error = failure(loader(&bytes, profile).admit().unwrap().inspect());
-            assert_error(&error, LoadStage::Inspect, LoadErrorKind::BadElf);
-            assert!(matches!(
-                error.context(),
-                ErrorContext::ProgramHeader {
-                    index: 0,
-                    field: ProgramHeaderField::FileRange,
-                    value: 4
-                }
-            ));
-        }
+fn inspection_rejects_load_file_sizes_larger_than_memory_sizes() {
+    for target in TARGETS {
+        let bytes = fixture(target, ET_DYN)
+            .with_program_header(ProgramHeaderFixture {
+                filesz: 4,
+                memsz: 3,
+                ..ProgramHeaderFixture::load()
+            })
+            .build();
+        let error = failure(loader(&bytes, target).admit().unwrap().inspect());
+        assert_error(&error, LoadStage::Inspect, LoadErrorKind::BadElf);
+        assert!(matches!(
+            error.context(),
+            ErrorContext::ProgramHeader {
+                index: 0,
+                field: ProgramHeaderField::FileRange,
+                value: 4
+            }
+        ));
     }
 }
 
 #[test]
 fn inspection_rejects_segment_file_and_virtual_range_errors() {
-    let profile = LoadProfile::riscv64();
+    let target = ElfTarget::RISCV64;
     for (offset, vaddr, kind) in [
         (119, 0x1000, LoadErrorKind::OutOfBounds),
         (u64::MAX - 1, 0x1000, LoadErrorKind::IntegerOverflow),
         (0, u64::MAX - 1, LoadErrorKind::IntegerOverflow),
     ] {
-        let bytes = fixture(profile, ET_DYN)
+        let bytes = fixture(target, ET_DYN)
             .with_program_header(ProgramHeaderFixture {
                 offset,
                 vaddr: TargetAddress::new(vaddr),
                 ..ProgramHeaderFixture::load()
             })
             .build();
-        let error = failure(loader(&bytes, profile).admit().unwrap().inspect());
+        let error = failure(loader(&bytes, target).admit().unwrap().inspect());
         assert_error(&error, LoadStage::Inspect, kind);
         if offset != 0 {
             assert!(
@@ -697,21 +667,21 @@ fn inspection_rejects_segment_file_and_virtual_range_errors() {
 
 #[test]
 fn inspection_accepts_bss_only_and_file_end_ranges() {
-    for profile in PROFILES {
-        let file_len = if profile.class() == ElfClass::Elf32 {
+    for target in TARGETS {
+        let file_len = if target.class() == ElfClass::Elf32 {
             84
         } else {
             120
         };
         for filesz in [0, 4] {
-            let bytes = fixture(profile, ET_DYN)
+            let bytes = fixture(target, ET_DYN)
                 .with_program_header(ProgramHeaderFixture {
                     offset: file_len - filesz,
                     filesz,
                     ..ProgramHeaderFixture::load()
                 })
                 .build();
-            let image = loader(&bytes, profile).admit().unwrap().inspect().unwrap();
+            let image = loader(&bytes, target).admit().unwrap().inspect().unwrap();
             assert_eq!(image.program_headers()[0].file_size(), filesz);
         }
     }
@@ -728,15 +698,9 @@ fn inspection_rejects_duplicate_singleton_headers() {
         PT_NULL,
         PT_GNU_STACK,
     ];
-    for profile in PROFILES {
-        for duplicate in [
-            None,
-            Some(PT_DYNAMIC),
-            Some(PT_PHDR),
-            Some(PT_GNU_RELRO),
-            Some(PT_GNU_STACK),
-        ] {
-            let mut builder = fixture(profile, ET_DYN);
+    for target in TARGETS {
+        for duplicate in [None, Some(PT_PHDR), Some(PT_GNU_STACK)] {
+            let mut builder = fixture(target, ET_DYN);
             for kind in KINDS {
                 builder = builder.with_program_header(ProgramHeaderFixture {
                     kind,
@@ -752,7 +716,7 @@ fn inspection_rejects_duplicate_singleton_headers() {
                 });
             }
             let bytes = builder.build();
-            let result = loader(&bytes, profile).admit().unwrap().inspect();
+            let result = loader(&bytes, target).admit().unwrap().inspect();
             if let Some(kind) = duplicate {
                 let error = failure(result);
                 assert_error(&error, LoadStage::Inspect, LoadErrorKind::BadElf);
@@ -764,9 +728,7 @@ fn inspection_rejects_duplicate_singleton_headers() {
                         value,
                     } if *value == u64::from(kind) && matches!(
                         (kind, field),
-                        (PT_DYNAMIC, ProgramHeaderField::DuplicateDynamic)
-                            | (PT_PHDR, ProgramHeaderField::DuplicatePhdr)
-                            | (PT_GNU_RELRO, ProgramHeaderField::DuplicateRelro)
+                        (PT_PHDR, ProgramHeaderField::DuplicatePhdr)
                             | (PT_GNU_STACK, ProgramHeaderField::DuplicateStack)
                     )
                 ));
@@ -779,19 +741,54 @@ fn inspection_rejects_duplicate_singleton_headers() {
 }
 
 #[test]
+fn only_local_planning_rejects_duplicate_dynamic_and_relro_headers() {
+    for target in TARGETS {
+        for kind in [PT_DYNAMIC, PT_GNU_RELRO] {
+            let header = ProgramHeaderFixture {
+                kind,
+                ..ProgramHeaderFixture::load()
+            };
+            let mut bytes = fixture(target, ET_DYN)
+                .with_entry(0x1000)
+                .with_program_header(ProgramHeaderFixture {
+                    filesz: 0x100,
+                    ..ProgramHeaderFixture::load()
+                })
+                .with_program_header(header)
+                .with_program_header(header)
+                .build();
+            bytes.resize(0x100, 0);
+            let inspect = || loader(&bytes, target).admit().unwrap().inspect().unwrap();
+            let error = failure(inspect().plan());
+            assert_error(&error, LoadStage::Plan, LoadErrorKind::BadElf);
+            assert!(matches!(
+                error.context(),
+                ErrorContext::ProgramHeader { index: 2, field, value }
+                    if *value == u64::from(kind) && matches!(
+                        (kind, field),
+                        (PT_DYNAMIC, ProgramHeaderField::DuplicateDynamic)
+                            | (PT_GNU_RELRO, ProgramHeaderField::DuplicateRelro)
+                    )
+            ));
+            assert!(inspect().plan_for_interpreter(16).is_ok());
+        }
+    }
+}
+
+#[test]
 fn inspection_accepts_repeated_load_and_note_headers() {
-    let profile = LoadProfile::riscv64();
+    let target = ElfTarget::RISCV64;
     for kind in [PT_LOAD, PT_NOTE, PT_GNU_EH_FRAME] {
         let header = ProgramHeaderFixture {
             kind,
             ..ProgramHeaderFixture::load()
         };
-        let bytes = fixture(profile, ET_DYN)
+        let bytes = fixture(target, ET_DYN)
             .with_program_header(header)
             .with_program_header(header)
             .build();
         assert_eq!(
-            loader(&bytes, profile)
+            loader(&bytes, target)
                 .admit()
                 .unwrap()
                 .inspect()
@@ -804,62 +801,33 @@ fn inspection_accepts_repeated_load_and_note_headers() {
 }
 
 #[test]
-fn inspection_accepts_interpreter_metadata_and_rejects_tls_and_unknown_segment_types() {
-    for profile in PROFILES {
-        for kind in [PT_INTERP, PT_TLS, PT_SHLIB, 0x1234_5678] {
-            let bytes = fixture(profile, ET_DYN)
+fn inspection_preserves_runtime_and_unknown_program_headers() {
+    for target in TARGETS {
+        for kind in [PT_INTERP, PT_TLS, PT_SHLIB, 0x1234_5678, 0x7000_0003] {
+            let bytes = fixture(target, ET_DYN)
                 .with_program_header(ProgramHeaderFixture {
                     kind,
                     ..ProgramHeaderFixture::load()
                 })
                 .build();
-            let result = loader(&bytes, profile).admit().unwrap().inspect();
-            if kind == PT_INTERP {
-                assert_eq!(result.unwrap().program_headers()[0].r#type(), PT_INTERP);
-                continue;
-            }
-            let error = failure(result);
-            assert_error(
-                &error,
-                LoadStage::Inspect,
-                LoadErrorKind::UnsupportedByProfile,
-            );
-            assert!(
-                matches!(error.context(), ErrorContext::ProgramHeader { index: 0, value, .. } if *value == u64::from(kind))
-            );
-            let expected_context = match kind {
-                PT_TLS => matches!(
-                    error.context(),
-                    ErrorContext::ProgramHeader {
-                        field: ProgramHeaderField::UnsupportedTls,
-                        ..
-                    }
-                ),
-                _ => matches!(
-                    error.context(),
-                    ErrorContext::ProgramHeader {
-                        field: ProgramHeaderField::Type,
-                        ..
-                    }
-                ),
-            };
-            assert!(expected_context, "{error:?}");
+            let image = loader(&bytes, target).admit().unwrap().inspect().unwrap();
+            assert_eq!(image.program_headers()[0].r#type(), kind);
         }
     }
 }
 
 #[test]
 fn inspection_checks_stack_execution_policy() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for flags in [PF_R | PF_W, PF_R | PF_W | PF_X] {
-            let bytes = fixture(profile, ET_DYN)
+            let bytes = fixture(target, ET_DYN)
                 .with_program_header(ProgramHeaderFixture {
                     kind: PT_GNU_STACK,
                     flags,
                     ..ProgramHeaderFixture::load()
                 })
                 .build();
-            let result = loader(&bytes, profile).admit().unwrap().inspect();
+            let result = loader(&bytes, target).admit().unwrap().inspect();
             if flags & PF_X == 0 {
                 assert!(result.is_ok());
             } else {
@@ -867,7 +835,7 @@ fn inspection_checks_stack_execution_policy() {
                 assert_error(
                     &error,
                     LoadStage::Inspect,
-                    LoadErrorKind::UnsupportedByProfile,
+                    LoadErrorKind::PermissionConflict,
                 );
                 assert!(matches!(
                     error.context(),
@@ -882,185 +850,13 @@ fn inspection_checks_stack_execution_policy() {
 }
 
 #[test]
-fn inspection_uses_the_callers_program_header_whitelist() {
-    const CUSTOM_HEADER: u32 = 0x6000_0042;
-    const ALLOWED: &[u32] = &[PT_NOTE, PT_INTERP, PT_TLS, CUSTOM_HEADER];
-    for base in PROFILES {
-        let profile = base.with_program_header_policy(ProgramHeaderPolicy::new(ALLOWED, false));
-        for &kind in ALLOWED {
-            let bytes = fixture(profile, ET_DYN)
-                .with_program_header(ProgramHeaderFixture {
-                    kind,
-                    ..ProgramHeaderFixture::load()
-                })
-                .build();
-            let image = loader(&bytes, profile).admit().unwrap().inspect().unwrap();
-            assert_eq!(image.program_headers()[0].r#type(), kind);
-        }
-        // The caller's whitelist replaces the defaults instead of adding to them.
-        let bytes = fixture(profile, ET_DYN)
-            .with_program_header(ProgramHeaderFixture::load())
-            .build();
-        let error = failure(loader(&bytes, profile).admit().unwrap().inspect());
-        assert_error(
-            &error,
-            LoadStage::Inspect,
-            LoadErrorKind::UnsupportedByProfile,
-        );
-        assert!(matches!(
-            error.context(),
-            ErrorContext::ProgramHeader {
-                index: 0,
-                field: ProgramHeaderField::Type,
-                value,
-            } if *value == u64::from(PT_LOAD)
-        ));
-    }
-}
-
-#[test]
-fn additional_program_headers_extend_one_profile_without_replacing_defaults() {
-    for base in PROFILES {
-        let profile = base.with_additional_program_headers(&[PT_TLS]);
-        let bytes = fixture(profile, ET_DYN)
-            .with_program_header(ProgramHeaderFixture::load())
-            .with_program_header(ProgramHeaderFixture {
-                kind: PT_TLS,
-                ..ProgramHeaderFixture::load()
-            })
-            .build();
-        assert_eq!(
-            loader(&bytes, profile)
-                .admit()
-                .unwrap()
-                .inspect()
-                .unwrap()
-                .program_headers()
-                .len(),
-            2
-        );
-        // Updating this profile must not change another copy's default policy.
-        let error = failure(loader(&bytes, base).admit().unwrap().inspect());
-        assert_error(
-            &error,
-            LoadStage::Inspect,
-            LoadErrorKind::UnsupportedByProfile,
-        );
-        assert!(matches!(
-            error.context(),
-            ErrorContext::ProgramHeader {
-                index: 1,
-                field: ProgramHeaderField::UnsupportedTls,
-                ..
-            }
-        ));
-        let profile = profile.with_additional_program_headers(&[]);
-        let error = failure(loader(&bytes, profile).admit().unwrap().inspect());
-        assert_error(
-            &error,
-            LoadStage::Inspect,
-            LoadErrorKind::UnsupportedByProfile,
-        );
-    }
-}
-
-#[test]
-fn additional_program_header_configuration_preserves_other_policy_settings() {
-    const CUSTOM_HEADER: u32 = 0x6000_0042;
-    const POLICY: ProgramHeaderPolicy = ProgramHeaderPolicy::new(&[PT_GNU_STACK], true)
-        .with_additional_types(&[CUSTOM_HEADER, PT_TLS]);
-    for base in PROFILES {
-        for profile in [
-            base.with_program_header_policy(ProgramHeaderPolicy::new(&[PT_GNU_STACK], true))
-                .with_additional_program_headers(&[CUSTOM_HEADER, PT_TLS]),
-            base.with_program_header_policy(POLICY),
-        ] {
-            let mut builder = fixture(profile, ET_DYN);
-            for kind in [PT_GNU_STACK, CUSTOM_HEADER, PT_TLS] {
-                builder = builder.with_program_header(ProgramHeaderFixture {
-                    kind,
-                    flags: PF_R | PF_W | PF_X,
-                    ..ProgramHeaderFixture::load()
-                });
-            }
-            let bytes = builder.build();
-            assert_eq!(
-                loader(&bytes, profile)
-                    .admit()
-                    .unwrap()
-                    .inspect()
-                    .unwrap()
-                    .program_headers()
-                    .len(),
-                3
-            );
-            // Extra types must not restore types excluded by a custom base policy.
-            let bytes = fixture(profile, ET_DYN)
-                .with_program_header(ProgramHeaderFixture::load())
-                .build();
-            let error = failure(loader(&bytes, profile).admit().unwrap().inspect());
-            assert_error(
-                &error,
-                LoadStage::Inspect,
-                LoadErrorKind::UnsupportedByProfile,
-            );
-        }
-    }
-}
-
-#[test]
-fn inspection_uses_the_callers_executable_stack_policy() {
-    for base in PROFILES {
-        for allowed in [false, true] {
-            let profile = base.with_program_header_policy(
-                base.program_header_policy().with_executable_stack(allowed),
-            );
-            let bytes = fixture(profile, ET_DYN)
-                .with_program_header(ProgramHeaderFixture {
-                    kind: PT_NOTE,
-                    ..ProgramHeaderFixture::load()
-                })
-                .with_program_header(ProgramHeaderFixture {
-                    kind: PT_GNU_STACK,
-                    flags: PF_R | PF_W | PF_X,
-                    ..ProgramHeaderFixture::load()
-                })
-                .build();
-            let result = loader(&bytes, profile).admit().unwrap().inspect();
-            if allowed {
-                assert_eq!(result.unwrap().program_headers().len(), 2);
-            } else {
-                let error = failure(result);
-                assert_error(
-                    &error,
-                    LoadStage::Inspect,
-                    LoadErrorKind::UnsupportedByProfile,
-                );
-                assert!(matches!(
-                    error.context(),
-                    ErrorContext::ProgramHeader {
-                        index: 1,
-                        field: ProgramHeaderField::ExecutableStack,
-                        ..
-                    }
-                ));
-            }
-        }
-    }
-}
-
-#[test]
-fn custom_program_header_policies_preserve_structural_checks() {
-    for base in PROFILES {
-        let profile = base.with_program_header_policy(ProgramHeaderPolicy::new(
-            &[PT_LOAD, PT_TLS, PT_GNU_STACK],
-            true,
-        ));
+fn inspection_checks_ranges_only_for_consumed_program_headers() {
+    for target in TARGETS {
         for (kind, offset, filesz, memsz, expected) in [
             (PT_LOAD, 0, 2, 1, LoadErrorKind::BadElf),
-            (PT_TLS, 0x1000, 4, 4, LoadErrorKind::OutOfBounds),
+            (PT_INTERP, 0x1000, 4, 4, LoadErrorKind::OutOfBounds),
         ] {
-            let bytes = fixture(profile, ET_DYN)
+            let bytes = fixture(target, ET_DYN)
                 .with_program_header(ProgramHeaderFixture {
                     kind,
                     offset,
@@ -1069,19 +865,19 @@ fn custom_program_header_policies_preserve_structural_checks() {
                     ..ProgramHeaderFixture::load()
                 })
                 .build();
-            let error = failure(loader(&bytes, profile).admit().unwrap().inspect());
+            let error = failure(loader(&bytes, target).admit().unwrap().inspect());
             assert_error(&error, LoadStage::Inspect, expected);
         }
         let stack = ProgramHeaderFixture {
             kind: PT_GNU_STACK,
-            flags: PF_R | PF_W | PF_X,
+            flags: PF_R | PF_W,
             ..ProgramHeaderFixture::load()
         };
-        let bytes = fixture(profile, ET_DYN)
+        let bytes = fixture(target, ET_DYN)
             .with_program_header(stack)
             .with_program_header(stack)
             .build();
-        let error = failure(loader(&bytes, profile).admit().unwrap().inspect());
+        let error = failure(loader(&bytes, target).admit().unwrap().inspect());
         assert_error(&error, LoadStage::Inspect, LoadErrorKind::BadElf);
         assert!(matches!(
             error.context(),
@@ -1095,48 +891,42 @@ fn custom_program_header_policies_preserve_structural_checks() {
 }
 
 #[test]
-fn inspection_ignores_undefined_fields_in_null_entries() {
-    let profile = LoadProfile::riscv64();
-    let bytes = fixture(profile, ET_DYN)
+fn inspection_uses_only_the_interpreter_file_range() {
+    let target = ElfTarget::RISCV64;
+    let bytes = fixture(target, ET_DYN)
         .with_program_header(ProgramHeaderFixture {
-            kind: PT_NULL,
-            offset: u64::MAX,
+            kind: PT_INTERP,
             vaddr: TargetAddress::new(u64::MAX),
-            filesz: u64::MAX,
-            memsz: u64::MAX,
+            memsz: 1,
             ..ProgramHeaderFixture::load()
         })
         .build();
-    assert_eq!(
-        loader(&bytes, profile)
-            .admit()
-            .unwrap()
-            .inspect()
-            .unwrap()
-            .program_headers()[0]
-            .r#type(),
-        PT_NULL
-    );
+    assert!(loader(&bytes, target).admit().unwrap().inspect().is_ok());
 }
 
 #[test]
-fn inspection_interprets_processor_specific_headers_by_machine() {
-    for profile in PROFILES {
-        let bytes = fixture(profile, ET_DYN)
+fn inspection_ignores_opaque_header_fields() {
+    let target = ElfTarget::RISCV64;
+    for kind in [PT_NULL, PT_TLS, PT_DYNAMIC, PT_GNU_RELRO, 0x1234_5678] {
+        let bytes = fixture(target, ET_DYN)
             .with_program_header(ProgramHeaderFixture {
-                kind: 0x7000_0003,
+                kind,
+                offset: u64::MAX,
+                vaddr: TargetAddress::new(u64::MAX),
+                filesz: u64::MAX,
+                memsz: u64::MAX,
                 ..ProgramHeaderFixture::load()
             })
             .build();
-        let result = loader(&bytes, profile).admit().unwrap().inspect();
-        if profile == LoadProfile::aarch64() {
-            assert_error(
-                &failure(result),
-                LoadStage::Inspect,
-                LoadErrorKind::UnsupportedByProfile,
-            );
-        } else {
-            assert!(result.is_ok());
-        }
+        assert_eq!(
+            loader(&bytes, target)
+                .admit()
+                .unwrap()
+                .inspect()
+                .unwrap()
+                .program_headers()[0]
+                .r#type(),
+            kind
+        );
     }
 }

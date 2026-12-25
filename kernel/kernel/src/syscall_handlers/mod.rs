@@ -830,9 +830,13 @@ fn execve_impl(
             path_str.as_bytes(),
         ) {
             Ok(s) => s,
-            Err(_) => {
-                log::warn!("execve: build_user_stack failed");
-                return -(libc::ENOMEM as c_long);
+            Err(err) => {
+                log::warn!("execve: build_user_stack failed: {:?}", err);
+                // The initial argument and environment frame exceeded the stack.
+                if err == crate::error::code::ENOSPC {
+                    return -(libc::E2BIG as c_long);
+                }
+                return err.to_errno() as c_long;
             }
         };
         let sp = start.sp();

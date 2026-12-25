@@ -13,9 +13,10 @@
 // limitations under the License.
 
 //! Single-image validation, layout, mapping, relocation and runtime finalization.
-//! Follow admit, inspect, plan, allocate, map, decode, relocate, then seal. Planning
-//! scans dynamic tags once from the stable reader; decode reads records from the
-//! mapped image. Map applies segment/hole permissions after all initialization;
+//! All paths admit, inspect, plan, allocate and map. An interpreted executable
+//! hands both mappings to the runtime without decoding dynamic metadata.
+//! Local loading reads dynamic entries during planning and decodes relocation
+//! records from the mapped image. Map applies permissions after initialization;
 //! relocation validates every write before applying any. Seal prepares the image's
 //! lifecycle plan, synchronizes code and removes RELRO writes.
 //! ELF table parsing and record formats are implemented in `crate::elf`.
@@ -34,7 +35,7 @@ mod seal;
 
 pub(crate) use decode::DecodedImage;
 pub(crate) use image_loader::ImageLoader;
-pub(crate) use map::{MappedImage, PublishedImage};
+pub(crate) use map::{InterpretedImage, MappedImage};
 pub(crate) use plan::PlannedImage;
 pub(crate) use relocate::RelocatedImage;
 pub(crate) use seal::SealedImage;

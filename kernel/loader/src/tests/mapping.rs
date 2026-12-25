@@ -17,6 +17,7 @@
 use super::{
     fixture::{ElfFixtureBuilder, ProgramHeaderFixture},
     support::SliceElfReader,
+    TARGETS,
 };
 use crate::{
     error::{ErrorContext, LoadErrorKind, LoadStage},
@@ -25,8 +26,8 @@ use crate::{
         AllocationOffset, ImageLayout, MemoryPermissions, Placement, ProtectionLevel,
         TargetAddress, TargetRange,
     },
-    profile::{ElfClass, LoadLimits, LoadProfile},
-    ElfReader, ImageAllocator, ImageMapping, LoadError, LoadRequest, LoadResult,
+    ElfClass, ElfReader, ElfTarget, ImageAllocator, ImageMapping, LoadError, LoadLimits,
+    LoadRequest, LoadResult,
 };
 use alloc::{rc::Rc, vec, vec::Vec};
 use blueos_test_macro::test;
@@ -36,24 +37,13 @@ use goblin::elf::{
     program_header::{PF_R, PF_W, PT_NOTE},
 };
 
-const PROFILES: [LoadProfile; 3] = [
-    LoadProfile::riscv32(),
-    LoadProfile::riscv64(),
-    LoadProfile::aarch64(),
-];
 const PAYLOAD: usize = 0x200;
 
-fn fixture(
-    profile: LoadProfile,
-    kind: u16,
-    vaddr: u64,
-    file_len: usize,
-    memory_len: u64,
-) -> Vec<u8> {
-    let builder = match profile.class() {
+fn fixture(target: ElfTarget, kind: u16, vaddr: u64, file_len: usize, memory_len: u64) -> Vec<u8> {
+    let builder = match target.class() {
         ElfClass::Elf32 => ElfFixtureBuilder::elf32(EM_RISCV, kind),
         ElfClass::Elf64 => ElfFixtureBuilder::elf64(
-            if profile == LoadProfile::aarch64() {
+            if target == ElfTarget::AARCH64 {
                 EM_AARCH64
             } else {
                 EM_RISCV
@@ -79,10 +69,10 @@ fn fixture(
     bytes
 }
 
-fn planned(bytes: &[u8], profile: LoadProfile) -> PlannedImage<SliceElfReader<'_>> {
+fn planned(bytes: &[u8], target: ElfTarget) -> PlannedImage<SliceElfReader<'_>> {
     ImageLoader::new(
         SliceElfReader::new(bytes),
-        LoadRequest::new(profile, LoadLimits::DEFAULT),
+        LoadRequest::new(target, LoadLimits::DEFAULT),
     )
     .admit()
     .unwrap()
@@ -100,8 +90,8 @@ fn loaded_program_header_table_requires_complete_file_backing() {
             Ok(())
         }
     }
-    for profile in PROFILES {
-        let (header_size, entry_size) = match profile.class() {
+    for target in TARGETS {
+        let (header_size, entry_size) = match target.class() {
             ElfClass::Elf32 => (52, 32),
             ElfClass::Elf64 => (64, 56),
         };
@@ -110,10 +100,10 @@ fn loaded_program_header_table_requires_complete_file_backing() {
             (0x200, 0x200, false),
             (0, header_size + entry_size - 1, false),
         ] {
-            let builder = match profile.class() {
+            let builder = match target.class() {
                 ElfClass::Elf32 => ElfFixtureBuilder::elf32(EM_RISCV, ET_DYN),
                 ElfClass::Elf64 => ElfFixtureBuilder::elf64(
-                    if profile == LoadProfile::aarch64() {
+                    if target == ElfTarget::AARCH64 {
                         EM_AARCH64
                     } else {
                         EM_RISCV
@@ -134,7 +124,7 @@ fn loaded_program_header_table_requires_complete_file_backing() {
             bytes.resize((offset + 0x200) as usize, 0);
             let image = crate::load_elf(
                 SliceElfReader::new(&bytes),
-                LoadRequest::new(profile, LoadLimits::DEFAULT),
+                LoadRequest::new(target, LoadLimits::DEFAULT),
                 MockMemory::new(0x8000),
                 &mut Cache,
             )
@@ -376,8 +366,8 @@ impl Drop for ObservedReader<'_> {
 
 #[test]
 fn mapping_copies_bounded_chunks_and_zeros_only_bss() {
-    for profile in PROFILES {
-        let bytes = fixture(profile, ET_DYN, 0x1000, 1200, 1221);
+    for target in TARGETS {
+        let bytes = fixture(target, ET_DYN, 0x1000, 1200, 1221);
         let reads = Rc::new(RefCell::new(ReadState::default()));
         let reader = ObservedReader {
             bytes: &bytes,
@@ -385,7 +375,7 @@ fn mapping_copies_bounded_chunks_and_zeros_only_bss() {
         };
         let memory = MockMemory::new(0x8000);
         let state = memory.state.clone();
-        let allocated = ImageLoader::new(reader, LoadRequest::new(profile, LoadLimits::DEFAULT))
+        let allocated = ImageLoader::new(reader, LoadRequest::new(target, LoadLimits::DEFAULT))
             .admit()
             .unwrap()
             .inspect()
@@ -422,11 +412,11 @@ fn mapping_copies_bounded_chunks_and_zeros_only_bss() {
 
 #[test]
 fn allocation_passes_complete_sorted_layout_and_normalized_alignment() {
-    for profile in PROFILES {
-        let mut builder = match profile.class() {
+    for target in TARGETS {
+        let mut builder = match target.class() {
             ElfClass::Elf32 => ElfFixtureBuilder::elf32(EM_RISCV, ET_DYN),
             ElfClass::Elf64 => ElfFixtureBuilder::elf64(
-                if profile == LoadProfile::aarch64() {
+                if target == ElfTarget::AARCH64 {
                     EM_AARCH64
                 } else {
                     EM_RISCV
@@ -462,7 +452,7 @@ fn allocation_passes_complete_sorted_layout_and_normalized_alignment() {
         let bytes = builder.build();
         let memory = MockMemory::new(0x8000);
         let state = memory.state.clone();
-        let allocated = planned(&bytes, profile).allocate(memory).unwrap();
+        let allocated = planned(&bytes, target).allocate(memory).unwrap();
         {
             let state = state.borrow();
             let layout = state.layout.as_ref().unwrap();
@@ -487,7 +477,7 @@ fn allocation_passes_complete_sorted_layout_and_normalized_alignment() {
 
 #[test]
 fn mapping_keeps_gaps_untouched() {
-    let profile = LoadProfile::riscv32();
+    let target = ElfTarget::RISCV32;
     let bytes = ElfFixtureBuilder::elf32(EM_RISCV, ET_DYN)
         .with_entry(0x1000)
         .with_program_header(ProgramHeaderFixture::load())
@@ -498,7 +488,7 @@ fn mapping_keeps_gaps_untouched() {
         })
         .build();
     let memory = MockMemory::new(0x8000);
-    let mapped = planned(&bytes, profile)
+    let mapped = planned(&bytes, target)
         .allocate(memory)
         .unwrap()
         .map()
@@ -514,15 +504,15 @@ fn mapping_keeps_gaps_untouched() {
 
 #[test]
 fn mapping_bss_only_segments_does_not_read_payload() {
-    for profile in PROFILES {
-        let bytes = fixture(profile, ET_DYN, 0x1000, 0, 32);
+    for target in TARGETS {
+        let bytes = fixture(target, ET_DYN, 0x1000, 0, 32);
         let reads = Rc::new(RefCell::new(ReadState::default()));
         let reader = ObservedReader {
             bytes: &bytes,
             state: reads.clone(),
         };
         let memory = MockMemory::new(0x8000);
-        let mapped = ImageLoader::new(reader, LoadRequest::new(profile, LoadLimits::DEFAULT))
+        let mapped = ImageLoader::new(reader, LoadRequest::new(target, LoadLimits::DEFAULT))
             .admit()
             .unwrap()
             .inspect()
@@ -544,12 +534,12 @@ fn mapping_bss_only_segments_does_not_read_payload() {
 
 #[test]
 fn mapping_supports_fixed_placement_and_downward_relocation() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for kind in [ET_DYN, ET_EXEC] {
-            let bytes = fixture(profile, kind, 0x1000, 17, 48);
+            let bytes = fixture(target, kind, 0x1000, 17, 48);
             let memory = MockMemory::new(0x100);
             let state = memory.state.clone();
-            let mapped = planned(&bytes, profile)
+            let mapped = planned(&bytes, target)
                 .allocate(memory)
                 .unwrap()
                 .map()
@@ -574,7 +564,7 @@ fn mapping_supports_fixed_placement_and_downward_relocation() {
 
 #[test]
 fn allocation_rejects_malformed_backend_handles_before_io() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for fault in [
             Fault::Short,
             Fault::WrongAlignment,
@@ -586,11 +576,11 @@ fn allocation_rejects_malformed_backend_handles_before_io() {
             } else {
                 ET_DYN
             };
-            let bytes = fixture(profile, kind, 0x1000, 17, 48);
+            let bytes = fixture(target, kind, 0x1000, 17, 48);
             let mut memory = MockMemory::new(0x8000);
             memory.fault = fault;
             let state = memory.state.clone();
-            let error = failure(planned(&bytes, profile).allocate(memory));
+            let error = failure(planned(&bytes, target).allocate(memory));
             assert_eq!(error.stage(), Some(LoadStage::Allocate));
             assert_eq!(error.kind(), LoadErrorKind::Backend);
             assert!(matches!(error.context(), ErrorContext::Allocation { .. }));
@@ -602,13 +592,13 @@ fn allocation_rejects_malformed_backend_handles_before_io() {
 
 #[test]
 fn allocation_checks_target_width_without_host_pointer_restrictions() {
-    for profile in PROFILES {
-        let bytes = fixture(profile, ET_DYN, 0x1000, 17, 48);
+    for target in TARGETS {
+        let bytes = fixture(target, ET_DYN, 0x1000, 17, 48);
         for base in [0x1_0000_0000, u64::MAX - 15] {
             let memory = MockMemory::new(base);
             let state = memory.state.clone();
-            let result = planned(&bytes, profile).allocate(memory);
-            if base == 0x1_0000_0000 && profile.class() == ElfClass::Elf64 {
+            let result = planned(&bytes, target).allocate(memory);
+            if base == 0x1_0000_0000 && target.class() == ElfClass::Elf64 {
                 let mapped = result.unwrap().map().unwrap();
                 assert_eq!(mapped.entry().unwrap().get(), base + 4);
             } else {
@@ -623,8 +613,8 @@ fn allocation_checks_target_width_without_host_pointer_restrictions() {
 
 #[test]
 fn allocation_prepare_failure_releases_input_without_an_allocation_handle() {
-    let profile = LoadProfile::riscv32();
-    let bytes = fixture(profile, ET_DYN, 0x1000, 17, 48);
+    let target = ElfTarget::RISCV32;
+    let bytes = fixture(target, ET_DYN, 0x1000, 17, 48);
     let reads = Rc::new(RefCell::new(ReadState::default()));
     let reader = ObservedReader {
         bytes: &bytes,
@@ -634,7 +624,7 @@ fn allocation_prepare_failure_releases_input_without_an_allocation_handle() {
     memory.fault = Fault::Prepare;
     let state = memory.state.clone();
     let error = failure(
-        ImageLoader::new(reader, LoadRequest::new(profile, LoadLimits::DEFAULT))
+        ImageLoader::new(reader, LoadRequest::new(target, LoadLimits::DEFAULT))
             .admit()
             .unwrap()
             .inspect()
@@ -653,8 +643,8 @@ fn allocation_prepare_failure_releases_input_without_an_allocation_handle() {
 #[test]
 fn mapping_reader_failures_keep_context_and_discard_partial_scratch() {
     for fail_on in [1, 2] {
-        let profile = LoadProfile::riscv32();
-        let bytes = fixture(profile, ET_DYN, 0x1000, 1200, 1221);
+        let target = ElfTarget::RISCV32;
+        let bytes = fixture(target, ET_DYN, 0x1000, 1200, 1221);
         let reads = Rc::new(RefCell::new(ReadState {
             fail_on: Some(fail_on),
             ..ReadState::default()
@@ -666,7 +656,7 @@ fn mapping_reader_failures_keep_context_and_discard_partial_scratch() {
         let memory = MockMemory::new(0x8000);
         let state = memory.state.clone();
         let error = failure(
-            ImageLoader::new(reader, LoadRequest::new(profile, LoadLimits::DEFAULT))
+            ImageLoader::new(reader, LoadRequest::new(target, LoadLimits::DEFAULT))
                 .admit()
                 .unwrap()
                 .inspect()
@@ -694,12 +684,12 @@ fn mapping_reader_failures_keep_context_and_discard_partial_scratch() {
 #[test]
 fn mapping_partial_backend_failures_drop_allocation_once() {
     for fault in [Fault::Write(1), Fault::Write(2), Fault::Zero] {
-        let profile = LoadProfile::riscv32();
-        let bytes = fixture(profile, ET_DYN, 0x1000, 1200, 1221);
+        let target = ElfTarget::RISCV32;
+        let bytes = fixture(target, ET_DYN, 0x1000, 1200, 1221);
         let mut memory = MockMemory::new(0x8000);
         memory.fault = fault;
         let state = memory.state.clone();
-        let error = failure(planned(&bytes, profile).allocate(memory).unwrap().map());
+        let error = failure(planned(&bytes, target).allocate(memory).unwrap().map());
         assert_eq!(error.stage(), Some(LoadStage::Map));
         assert_eq!(error.kind(), LoadErrorKind::Backend);
         assert_eq!(state.borrow().drops, 1);
@@ -709,15 +699,15 @@ fn mapping_partial_backend_failures_drop_allocation_once() {
 
 #[test]
 fn dropping_allocated_and_mapped_images_releases_each_allocation_once() {
-    let profile = LoadProfile::riscv32();
-    let bytes = fixture(profile, ET_DYN, 0x1000, 17, 48);
+    let target = ElfTarget::RISCV32;
+    let bytes = fixture(target, ET_DYN, 0x1000, 17, 48);
     let mut memory = MockMemory::new(0x8000);
     let state = memory.state.clone();
-    let allocated = planned(&bytes, profile).allocate(&mut memory).unwrap();
+    let allocated = planned(&bytes, target).allocate(&mut memory).unwrap();
     assert_eq!(state.borrow().drops, 0);
     drop(allocated);
     assert_eq!(state.borrow().drops, 1);
-    let mapped = planned(&bytes, profile)
+    let mapped = planned(&bytes, target)
         .allocate(&mut memory)
         .unwrap()
         .map()
@@ -728,11 +718,11 @@ fn dropping_allocated_and_mapped_images_releases_each_allocation_once() {
 
 #[test]
 fn mapping_checks_runtime_entry_alignment_before_payload_access() {
-    for profile in PROFILES {
-        let bytes = match profile.class() {
+    for target in TARGETS {
+        let bytes = match target.class() {
             ElfClass::Elf32 => ElfFixtureBuilder::elf32(EM_RISCV, ET_DYN),
             ElfClass::Elf64 => ElfFixtureBuilder::elf64(
-                if profile == LoadProfile::aarch64() {
+                if target == ElfTarget::AARCH64 {
                     EM_AARCH64
                 } else {
                     EM_RISCV
@@ -748,7 +738,7 @@ fn mapping_checks_runtime_entry_alignment_before_payload_access() {
         .build();
         let memory = MockMemory::new(0x8001);
         let state = memory.state.clone();
-        let error = failure(planned(&bytes, profile).allocate(memory).unwrap().map());
+        let error = failure(planned(&bytes, target).allocate(memory).unwrap().map());
         assert_eq!(error.stage(), Some(LoadStage::Map));
         assert_eq!(error.kind(), LoadErrorKind::InvalidAlignment);
         assert_eq!(state.borrow().writes, 0);

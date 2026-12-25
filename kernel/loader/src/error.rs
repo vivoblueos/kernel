@@ -35,7 +35,10 @@ pub enum LoadStage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LoadErrorKind {
     BadElf,
-    UnsupportedByProfile,
+    /// The target or the requested loading path cannot execute this image.
+    Unsupported,
+    /// A local relocation table format or record cannot be processed.
+    UnsupportedRelocation,
     InvalidAlignment,
     IncorrectLayout,
     PermissionConflict,
@@ -53,8 +56,6 @@ pub enum HeaderField {
     Class,
     Endian,
     Version,
-    OsAbi,
-    AbiVersion,
     Type,
     Machine,
     Flags,

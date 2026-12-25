@@ -12,17 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Checked single-image RELATIVE writes through an owning memory mapping.
-//! Profile admission and all record checks finish before the first write.
+//! Check relocation formats and apply single-image RELATIVE relocations.
+//! Check every record before the first relocation write.
 
 use crate::{
-    elf::{ElfClass, ElfData, LoadSegmentInfo, RelocationRecord},
+    elf::{DynamicInfo, ElfClass, ElfData, LoadSegmentInfo, RelocationAddend, RelocationRecord},
     error::{ErrorContext, LoadErrorKind},
     memory::{AllocationOffset, ImageMapping, MemoryPermissions, TargetRange},
-    profile::LoadProfile,
-    LoadError, LoadResult,
+    ElfMachine, ElfTarget, LoadError, LoadResult,
 };
 use alloc::vec::Vec;
+use goblin::elf::reloc::{R_AARCH64_NONE, R_AARCH64_RELATIVE, R_RISCV_NONE, R_RISCV_RELATIVE};
+
+/// Reject packed tables that the local REL/RELA decoder would skip.
+pub(crate) fn check_formats(dynamic: &DynamicInfo, machine: ElfMachine) -> LoadResult<()> {
+    // These tags are missing from goblin 0.9.
+    const DT_RELR: u64 = 36;
+    const DT_CREL: u64 = 0x4000_0026;
+    const DT_AARCH64_AUTH_RELR: u64 = 0x7000_0012;
+    const DT_ANDROID_REL: u64 = 0x6000_000f;
+    const DT_ANDROID_RELA: u64 = 0x6000_0011;
+    const DT_ANDROID_RELR: u64 = 0x6fff_e000;
+
+    for (tag, value) in dynamic.entries() {
+        if matches!(
+            tag,
+            DT_RELR | DT_CREL | DT_ANDROID_REL | DT_ANDROID_RELA | DT_ANDROID_RELR
+        ) || (machine == ElfMachine::Aarch64 && tag == DT_AARCH64_AUTH_RELR)
+        {
+            return Err(LoadError::new(
+                LoadErrorKind::UnsupportedRelocation,
+                ErrorContext::DynamicTag { tag, value },
+            ));
+        }
+    }
+    Ok(())
+}
 
 struct PlannedWrite {
     offset: AllocationOffset,
@@ -32,12 +57,12 @@ struct PlannedWrite {
 
 pub(crate) fn apply(
     allocation: &mut impl ImageMapping,
-    profile: &LoadProfile,
+    target: ElfTarget,
     segments: &[LoadSegmentInfo],
     image_range: TargetRange,
     records: &[RelocationRecord],
 ) -> LoadResult<()> {
-    let width = match profile.class() {
+    let width = match target.class() {
         ElfClass::Elf32 => 4,
         ElfClass::Elf64 => 8,
     };
@@ -45,10 +70,17 @@ pub(crate) fn apply(
     let bias = i128::from(base.get()) - i128::from(image_range.start().get());
     let mut writes: Vec<PlannedWrite> = Vec::new();
     for (index, record) in records.iter().enumerate() {
-        let Some(addend) = profile.check_relative_relocation(record)? else {
-            continue;
-        };
         let fail = |kind| record_error(record, kind);
+        let addend = match (target.machine(), record.raw_type, record.addend) {
+            (ElfMachine::Riscv, R_RISCV_NONE, _) | (ElfMachine::Aarch64, R_AARCH64_NONE, _) => {
+                continue
+            }
+            (ElfMachine::Riscv, R_RISCV_RELATIVE, RelocationAddend::Explicit(addend))
+            | (ElfMachine::Aarch64, R_AARCH64_RELATIVE, RelocationAddend::Explicit(addend)) => {
+                addend
+            }
+            _ => return Err(fail(LoadErrorKind::UnsupportedRelocation)),
+        };
         if record.symbol_index != 0 {
             return Err(fail(LoadErrorKind::BadElf));
         }
@@ -86,7 +118,7 @@ pub(crate) fn apply(
         }
         let value = u64::try_from(bias + i128::from(addend))
             .map_err(|_| fail(LoadErrorKind::IntegerOverflow))?;
-        if profile.class() == ElfClass::Elf32 && value > u64::from(u32::MAX) {
+        if target.class() == ElfClass::Elf32 && value > u64::from(u32::MAX) {
             return Err(fail(LoadErrorKind::IntegerOverflow));
         }
         writes
@@ -109,7 +141,7 @@ pub(crate) fn apply(
     }
     for write in writes {
         let mut bytes = [0; 8];
-        match (profile.class(), profile.endian()) {
+        match (target.class(), target.endian()) {
             (ElfClass::Elf32, ElfData::Little) => {
                 bytes[..4].copy_from_slice(&(write.value as u32).to_le_bytes())
             }

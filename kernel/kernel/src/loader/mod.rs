@@ -15,7 +15,7 @@
 //! Kernel host adapters for loading ELF images.
 //!
 //! The loader core stays independent of kernel types. This module supplies
-//! memory mapping, instruction publication and the native profile. Flat
+//! memory mapping, instruction publication and the native target. Flat
 //! applications keep their image and ABI buffers in startup storage. User-mode
 //! callers supply an address space and receive the mapped executable and its
 //! optional interpreter.
@@ -30,5 +30,5 @@ pub use application::{Application, ApplicationError, ApplicationExit, Applicatio
 pub use blueos_header::startup::StartupArguments;
 #[cfg(user_mode)]
 pub(crate) use load::load_user_elf;
-pub use load::{board_load_profile, load_image, load_request};
+pub use load::{load_image, load_request};
 pub use startup::{ElfAuxv, StartupError, StartupStorage};

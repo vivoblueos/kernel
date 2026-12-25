@@ -22,7 +22,7 @@ use crate::{
     LoadError, LoadResult,
 };
 
-/// Logical R/W/X combinations shared by loader policies and memory backends.
+/// Logical R/W/X combinations shared by the loader and memory backends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryPermissions(u8);
 
@@ -38,10 +38,6 @@ impl MemoryPermissions {
 
     pub const fn without(self, rhs: Self) -> Self {
         Self(self.0 & !rhs.0)
-    }
-
-    pub(crate) const fn bits(self) -> u8 {
-        self.0
     }
 
     pub const fn contains(self, requested: Self) -> bool {

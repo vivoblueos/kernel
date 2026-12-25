@@ -14,13 +14,12 @@
 
 //! Lifecycle plans use relocated target pointers and never execute fixture code.
 
-use super::{failure, plan, tags, Allocation, Allocator, Fixture, State, BASE, PROFILES, RELVA};
+use super::{failure, plan, tags, Allocation, Allocator, Fixture, State, BASE, RELVA, TARGETS};
 use crate::{
     error::{ErrorContext, LimitKind, LoadErrorKind, LoadStage},
     image::RelocatedImage,
     memory::{TargetAddress, TargetRange},
-    profile::{ElfClass, ElfData, LoadLimits, LoadProfile, LoadPurpose},
-    CodeCache, LoadResult,
+    CodeCache, ElfClass, ElfData, ElfTarget, LoadLimits, LoadPurpose, LoadResult,
 };
 use alloc::{rc::Rc, vec, vec::Vec};
 use blueos_test_macro::test;
@@ -66,8 +65,8 @@ fn relocated(
         .unwrap()
 }
 
-fn width(profile: LoadProfile) -> u64 {
-    match profile.class() {
+fn width(target: ElfTarget) -> u64 {
+    match target.class() {
         ElfClass::Elf32 => 4,
         ElfClass::Elf64 => 8,
     }
@@ -79,10 +78,10 @@ fn addresses(values: &[u64]) -> Vec<TargetAddress> {
 
 #[test]
 fn lifecycle_orders_direct_calls_and_arrays_without_running_code() {
-    for profile in PROFILES {
-        let size = width(profile);
+    for target in TARGETS {
+        let size = width(target);
         let mut fixture = Fixture::new(
-            profile,
+            target,
             &[
                 (DT_PREINIT_ARRAY, ARRAY),
                 (DT_PREINIT_ARRAYSZ, 2 * size),
@@ -127,15 +126,15 @@ fn lifecycle_orders_direct_calls_and_arrays_without_running_code() {
 
 #[test]
 fn lifecycle_reads_arrays_after_relative_relocation() {
-    for profile in PROFILES {
-        let mut dynamic = tags(profile.class(), DT_RELA, RELVA, 1);
+    for target in TARGETS {
+        let mut dynamic = tags(target.class(), DT_RELA, RELVA, 1);
         dynamic.extend([
             (DT_INIT_ARRAY, ARRAY),
-            (DT_INIT_ARRAYSZ, width(profile)),
+            (DT_INIT_ARRAYSZ, width(target)),
             (DT_NULL, 0),
         ]);
-        let mut fixture = Fixture::new(profile, &dynamic);
-        let relative = if profile.machine() == LoadProfile::aarch64().machine() {
+        let mut fixture = Fixture::new(target, &dynamic);
+        let relative = if target.machine() == ElfTarget::AARCH64.machine() {
             R_AARCH64_RELATIVE
         } else {
             R_RISCV_RELATIVE
@@ -154,24 +153,18 @@ fn lifecycle_reads_arrays_after_relative_relocation() {
 
 #[test]
 fn lifecycle_handles_target_endian_and_full_width_pointers() {
-    for mut profile in PROFILES {
-        profile = LoadProfile::new(
-            profile.class(),
-            ElfData::Big,
-            profile.machine(),
-            profile.header_flags(),
-            profile.entry_mode(),
-        );
-        let base = if profile.class() == ElfClass::Elf32 {
+    for target in TARGETS {
+        let target = target.with_endian(ElfData::Big);
+        let base = if target.class() == ElfClass::Elf32 {
             0x8000
         } else {
             0x1_0000_8000
         };
         let mut fixture = Fixture::new(
-            profile,
+            target,
             &[
                 (DT_INIT_ARRAY, ARRAY),
-                (DT_INIT_ARRAYSZ, width(profile)),
+                (DT_INIT_ARRAYSZ, width(target)),
                 (DT_FINI, BASE + 16),
                 (DT_NULL, 0),
             ],
@@ -187,15 +180,15 @@ fn lifecycle_handles_target_endian_and_full_width_pointers() {
 
 #[test]
 fn lifecycle_allows_empty_plans_and_unused_array_slots() {
-    for profile in PROFILES {
-        let size = width(profile);
+    for target in TARGETS {
+        let size = width(target);
         let sentinel = if size == 4 {
             u64::from(u32::MAX)
         } else {
             u64::MAX
         };
         let mut fixture = Fixture::new(
-            profile,
+            target,
             &[
                 (DT_INIT, 0),
                 (DT_FINI, 0),
@@ -213,7 +206,7 @@ fn lifecycle_allows_empty_plans_and_unused_array_slots() {
         assert!(image.lifecycle().preinit().is_empty());
         assert_eq!(image.lifecycle().init(), addresses(&[0x8008]));
         assert!(image.lifecycle().fini().is_empty());
-        let fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+        let fixture = Fixture::new(target, &[(DT_NULL, 0)]);
         let state = Rc::new(State::default());
         let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable)
             .seal(&mut Cache::default())
@@ -222,7 +215,7 @@ fn lifecycle_allows_empty_plans_and_unused_array_slots() {
         assert!(image.lifecycle().fini().is_empty());
         assert_eq!(state.reads.get(), 0);
         drop(image);
-        let mut fixture = Fixture::new(profile, &[(DT_NULL, 0)]);
+        let mut fixture = Fixture::new(target, &[(DT_NULL, 0)]);
         fixture.ph(2, 0, u64::from(PT_NOTE));
         let image = relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable)
             .seal(&mut Cache::default())
@@ -237,8 +230,8 @@ fn lifecycle_allows_empty_plans_and_unused_array_slots() {
 
 #[test]
 fn lifecycle_validates_array_geometry_before_allocating() {
-    for profile in PROFILES {
-        let size = width(profile);
+    for target in TARGETS {
+        let size = width(target);
         for (dynamic, tag, value) in [
             (vec![(DT_INIT_ARRAY, ARRAY)], DT_INIT_ARRAY, ARRAY),
             (vec![(DT_INIT_ARRAYSZ, size)], DT_INIT_ARRAYSZ, size),
@@ -265,7 +258,7 @@ fn lifecycle_validates_array_geometry_before_allocating() {
         ] {
             let mut dynamic = dynamic;
             dynamic.push((DT_NULL, 0));
-            let fixture = Fixture::new(profile, &dynamic);
+            let fixture = Fixture::new(target, &dynamic);
             let state = Rc::new(State::default());
             let error = failure(plan(
                 &fixture,
@@ -286,14 +279,14 @@ fn lifecycle_validates_array_geometry_before_allocating() {
 
 #[test]
 fn lifecycle_budget_counts_slots_and_direct_calls_before_allocation() {
-    for profile in PROFILES {
+    for target in TARGETS {
         let fixture = Fixture::new(
-            profile,
+            target,
             &[
                 (DT_INIT, BASE),
                 (DT_FINI, BASE + 8),
                 (DT_INIT_ARRAY, ARRAY),
-                (DT_INIT_ARRAYSZ, 3 * width(profile)),
+                (DT_INIT_ARRAYSZ, 3 * width(target)),
                 (DT_NULL, 0),
             ],
         );
@@ -328,14 +321,14 @@ fn lifecycle_budget_counts_slots_and_direct_calls_before_allocation() {
 
 #[test]
 fn lifecycle_zero_length_and_bss_arrays_do_not_require_file_backing() {
-    for profile in PROFILES {
+    for target in TARGETS {
         let mut fixture = Fixture::new(
-            profile,
+            target,
             &[
                 (DT_PREINIT_ARRAY, 1),
                 (DT_PREINIT_ARRAYSZ, 0),
                 (DT_INIT_ARRAY, ARRAY),
-                (DT_INIT_ARRAYSZ, 2 * width(profile)),
+                (DT_INIT_ARRAYSZ, 2 * width(target)),
                 (DT_NULL, 0),
             ],
         );
@@ -351,10 +344,10 @@ fn lifecycle_zero_length_and_bss_arrays_do_not_require_file_backing() {
 }
 
 #[test]
-fn lifecycle_profile_rejects_shared_object_preinit() {
-    for profile in PROFILES {
+fn lifecycle_rejects_shared_object_preinit() {
+    for target in TARGETS {
         let mut fixture = Fixture::new(
-            profile,
+            target,
             &[
                 (DT_PREINIT_ARRAY, ARRAY),
                 (DT_PREINIT_ARRAYSZ, 0),
@@ -369,7 +362,7 @@ fn lifecycle_profile_rejects_shared_object_preinit() {
             LoadLimits::DEFAULT,
             state.clone(),
         ));
-        assert_eq!(error.kind(), LoadErrorKind::UnsupportedByProfile);
+        assert_eq!(error.kind(), LoadErrorKind::Unsupported);
         assert!(matches!(
             error.context(),
             ErrorContext::DynamicTag {
@@ -383,13 +376,13 @@ fn lifecycle_profile_rejects_shared_object_preinit() {
 
 #[test]
 fn lifecycle_rejects_invalid_targets_and_releases_mapping() {
-    for profile in PROFILES {
+    for target in TARGETS {
         for value in [0x8001, 0x8100, 0x9000, 0x8fff, 0x7ff8] {
             let mut fixture = Fixture::new(
-                profile,
+                target,
                 &[
                     (DT_INIT_ARRAY, ARRAY),
-                    (DT_INIT_ARRAYSZ, width(profile)),
+                    (DT_INIT_ARRAYSZ, width(target)),
                     (DT_NULL, 0),
                 ],
             );
@@ -414,7 +407,7 @@ fn lifecycle_rejects_invalid_targets_and_releases_mapping() {
             BASE + 0x1000,
             u64::from(u32::MAX) - 7,
         ] {
-            let fixture = Fixture::new(profile, &[(DT_INIT, value), (DT_NULL, 0)]);
+            let fixture = Fixture::new(target, &[(DT_INIT, value), (DT_NULL, 0)]);
             let state = Rc::new(State::default());
             let error = failure(
                 relocated(&fixture, state.clone(), 0x8000, LoadPurpose::Executable)
@@ -424,8 +417,8 @@ fn lifecycle_rejects_invalid_targets_and_releases_mapping() {
             assert_eq!(state.drops.get(), 1);
         }
         // A callback needs a complete instruction within its executable segment.
-        let value = BASE + 0x100 - u64::from(profile.entry_mode().minimum_instruction_size());
-        let mut fixture = Fixture::new(profile, &[(DT_INIT, value), (DT_NULL, 0)]);
+        let value = BASE + 0x100 - target.instruction_size();
+        let mut fixture = Fixture::new(target, &[(DT_INIT, value), (DT_NULL, 0)]);
         fixture.ph(0, 3, 0xff);
         fixture.ph(0, 4, 0xff);
         let error = failure(
@@ -438,12 +431,12 @@ fn lifecycle_rejects_invalid_targets_and_releases_mapping() {
 
 #[test]
 fn lifecycle_backend_read_failure_preserves_context_and_releases_mapping() {
-    let profile = LoadProfile::riscv32();
+    let target = ElfTarget::RISCV32;
     let mut fixture = Fixture::new(
-        profile,
+        target,
         &[
             (DT_INIT_ARRAY, ARRAY),
-            (DT_INIT_ARRAYSZ, width(profile)),
+            (DT_INIT_ARRAYSZ, width(target)),
             (DT_NULL, 0),
         ],
     );
@@ -467,8 +460,8 @@ fn lifecycle_backend_read_failure_preserves_context_and_releases_mapping() {
 
 #[test]
 fn lifecycle_direct_address_can_relocate_to_runtime_zero() {
-    for profile in PROFILES {
-        let fixture = Fixture::new(profile, &[(DT_INIT, BASE), (DT_NULL, 0)]);
+    for target in TARGETS {
+        let fixture = Fixture::new(target, &[(DT_INIT, BASE), (DT_NULL, 0)]);
         let image = relocated(&fixture, Rc::default(), 0, LoadPurpose::Executable)
             .seal(&mut Cache::default())
             .unwrap();
@@ -478,18 +471,18 @@ fn lifecycle_direct_address_can_relocate_to_runtime_zero() {
 
 #[test]
 fn lifecycle_checks_runtime_array_alignment_with_weak_segment_alignment() {
-    for profile in PROFILES {
-        let size = width(profile);
+    for target in TARGETS {
+        let size = width(target);
         let base = 0x8000 + size / 2;
         let mut fixture = Fixture::new(
-            profile,
+            target,
             &[
                 (DT_INIT_ARRAY, ARRAY),
                 (DT_INIT_ARRAYSZ, size),
                 (DT_NULL, 0),
             ],
         );
-        let (start, stride, align, len) = match profile.class() {
+        let (start, stride, align, len) = match target.class() {
             ElfClass::Elf32 => (52, 32, 28, 4),
             ElfClass::Elf64 => (64, 56, 48, 8),
         };
@@ -508,9 +501,9 @@ fn lifecycle_checks_runtime_array_alignment_with_weak_segment_alignment() {
 
 #[test]
 fn lifecycle_shared_object_retains_init_and_fini_without_an_entry() {
-    for profile in PROFILES {
+    for target in TARGETS {
         let mut fixture = Fixture::new(
-            profile,
+            target,
             &[(DT_INIT, BASE), (DT_FINI, BASE + 8), (DT_NULL, 0)],
         );
         fixture.entry(0);

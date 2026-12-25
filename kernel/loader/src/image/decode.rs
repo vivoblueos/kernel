@@ -46,7 +46,7 @@ impl<A: ImageMapping> DecodedImage<A> {
     fn relocate_inner(mut self) -> LoadResult<RelocatedImage<A>> {
         relocation::apply(
             &mut self.allocation,
-            self.request.profile(),
+            self.request.target(),
             &self.segments,
             self.image_range,
             &self.relocations,

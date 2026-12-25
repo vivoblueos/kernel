@@ -12,36 +12,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Complete standalone loading and ownership of its finalized result.
-//! Internal image stages remain reusable by the later dynamic linker.
+//! Standalone relocation and process startup with an optional ELF interpreter.
 
 mod loaded;
 pub use loaded::{LoadedExecutable, LoadedImage};
 
 use crate::{
+    elf::ProgramHeaderInfo,
     error::{ErrorContext, LoadErrorKind, LoadStage, ProgramHeaderField},
-    image::{ImageLoader, PlannedImage, PublishedImage},
-    memory::TargetAddress,
-    profile::{LoadLimits, LoadProfile, LoadPurpose},
-    CodeCache, ElfReader, ImageAllocator, LoadError, LoadResult,
+    image::{ImageLoader, InterpretedImage, PlannedImage},
+    memory::{ProtectionLevel, TargetAddress},
+    CodeCache, ElfReader, ElfTarget, ImageAllocator, LoadError, LoadLimits, LoadResult,
 };
 use alloc::ffi::CString;
 use core::ffi::CStr;
-use goblin::elf::program_header::{PT_GNU_PROPERTY, PT_INTERP, PT_TLS};
+use goblin::elf::{
+    dynamic::DT_NEEDED,
+    program_header::{PT_INTERP, PT_TLS},
+};
+
+/// Whether loading requires an application entry or a loadable shared object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoadPurpose {
+    Executable,
+    SharedObject,
+}
 
 /// Parameters for one single-image loading attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LoadRequest {
-    profile: LoadProfile,
+    target: ElfTarget,
+    required_protection: ProtectionLevel,
     limits: LoadLimits,
     purpose: LoadPurpose,
 }
 
 impl LoadRequest {
     /// Require an application entry unless changed to `SharedObject`.
-    pub const fn new(profile: LoadProfile, limits: LoadLimits) -> Self {
+    pub const fn new(target: ElfTarget, limits: LoadLimits) -> Self {
         Self {
-            profile,
+            target,
+            required_protection: ProtectionLevel::LogicalOnly,
             limits,
             purpose: LoadPurpose::Executable,
         }
@@ -56,8 +67,29 @@ impl LoadRequest {
         self.purpose
     }
 
-    pub const fn profile(&self) -> &LoadProfile {
-        &self.profile
+    pub const fn target(&self) -> ElfTarget {
+        self.target
+    }
+
+    /// Require hardware enforcement, or permit a flat mapping's logical checks.
+    pub const fn with_required_protection(mut self, level: ProtectionLevel) -> Self {
+        self.required_protection = level;
+        self
+    }
+
+    pub const fn required_protection(&self) -> ProtectionLevel {
+        self.required_protection
+    }
+
+    pub(crate) fn check_protection_level(&self, provided: ProtectionLevel) -> LoadResult<()> {
+        let required = self.required_protection();
+        if required == ProtectionLevel::HardwareEnforced && provided != required {
+            return Err(LoadError::new(
+                LoadErrorKind::PermissionConflict,
+                ErrorContext::Protection { required, provided },
+            ));
+        }
+        Ok(())
     }
 
     pub const fn limits(&self) -> &LoadLimits {
@@ -67,9 +99,9 @@ impl LoadRequest {
 
 /// Load and finalize one self-contained ELF without executing its code.
 ///
-/// Accepts fixed-address ET_EXEC and relocatable ET_DYN images admitted by
-/// `request.profile()`. DT_NEEDED dependencies are rejected before allocation;
-/// relocations must be NONE or supported explicit-addend RELATIVE records.
+/// Accepts fixed-address ET_EXEC and relocatable ET_DYN images for the target.
+/// PT_INTERP, PT_TLS and DT_NEEDED require runtime support outside this path.
+/// Relocations must be NONE or supported explicit-addend RELATIVE records.
 /// `SharedObject` permits a self-contained library without an entry, but does
 /// not enable dependency loading or symbol binding.
 ///
@@ -103,21 +135,14 @@ where
         .admit()
         .and_then(|image| image.inspect())
         .and_then(|image| {
-            if let Some(index) = image
-                .program_headers()
-                .iter()
-                .position(|header| header.r#type() == PT_INTERP)
-            {
-                return Err(interpreter_not_supported(index as u16));
-            }
+            check_standalone_headers(image.program_headers())?;
             image.plan()
         })
-        .and_then(|image| load_standalone(image, request, allocator, cache))
+        .and_then(|image| load_standalone(image, allocator, cache))
 }
 
 fn load_standalone<R, M, C>(
     image: PlannedImage<R>,
-    request: LoadRequest,
     allocator: M,
     cache: &mut C,
 ) -> LoadResult<LoadedImage<M::Allocation>>
@@ -126,11 +151,15 @@ where
     M: ImageAllocator,
     C: CodeCache + ?Sized,
 {
-    if let Some(dynamic) = image.dynamic() {
-        request
-            .profile()
-            .check_standalone_dynamic(dynamic)
-            .map_err(|error| error.at_stage(LoadStage::Plan))?;
+    if let Some(value) = image.dynamic().and_then(|info| info.needed().next()) {
+        return Err(LoadError::new(
+            LoadErrorKind::Unsupported,
+            ErrorContext::DynamicTag {
+                tag: DT_NEEDED,
+                value,
+            },
+        )
+        .at_stage(LoadStage::Plan));
     }
     image
         .allocate(allocator)
@@ -158,6 +187,9 @@ impl<R: ElfReader> ExecutablePlan<R> {
 }
 
 /// Inspect and plan the main image before opening its interpreter or mapping it.
+/// The page size describes the interpreter ABI for both ELF images.
+/// With PT_INTERP, a readable PT_LOAD must cover the full program-header table
+/// so that the host can supply AT_PHDR on the initial stack.
 pub fn plan_executable<R: ElfReader>(
     reader: R,
     request: LoadRequest,
@@ -170,7 +202,7 @@ pub fn plan_executable<R: ElfReader>(
         ));
     }
     let request = request.with_purpose(LoadPurpose::Executable);
-    ImageLoader::new(reader, interpreted_request(request))
+    ImageLoader::new(reader, request)
         .admit()
         .and_then(|image| image.inspect())
         .and_then(|image| {
@@ -180,6 +212,7 @@ pub fn plan_executable<R: ElfReader>(
             let planned = if interpreter_path.is_some() {
                 image.plan_for_interpreter(page_size)
             } else {
+                check_standalone_headers(image.program_headers())?;
                 image.plan()
             };
             planned.map(|image| ExecutablePlan {
@@ -223,7 +256,7 @@ where
         );
     }
     let Some(interpreter_reader) = interpreter_reader else {
-        return load_standalone(executable, request, allocator, cache).and_then(|image| {
+        return load_standalone(executable, allocator, cache).and_then(|image| {
             let entry = image.entry().ok_or_else(missing_entry)?;
             Ok(LoadedExecutable {
                 program_headers: image.program_headers(),
@@ -262,7 +295,7 @@ where
     M: ImageAllocator,
     C: CodeCache + ?Sized,
 {
-    let interpreter = ImageLoader::new(interpreter_reader, interpreted_request(request))
+    let interpreter = ImageLoader::new(interpreter_reader, request)
         .admit()
         .and_then(|image| image.inspect())
         .and_then(|image| {
@@ -273,13 +306,15 @@ where
             {
                 return Err(interpreter_not_supported(index as u16));
             }
-            image.plan_for_interpreter(page_size)
+            image.plan_as_interpreter(page_size)
         })?;
-    let executable = map_for_interpreter(executable, &mut allocator, cache)?;
-    let interpreter = map_for_interpreter(interpreter, allocator, cache)?;
+    let executable = map_for_interpreter(executable, &mut allocator, None)?;
+    let interpreter = map_for_interpreter(interpreter, allocator, Some(&executable.allocation))?;
+    executable.publish(cache)?;
+    interpreter.publish(cache)?;
     Ok(LoadedExecutable {
-        entry: interpreter.entry.ok_or_else(missing_entry)?,
-        executable_entry: executable.entry.ok_or_else(missing_entry)?,
+        entry: interpreter.entry,
+        executable_entry: executable.entry,
         program_headers: executable.program_headers,
         interpreter_base: Some(TargetAddress::new(interpreter.load_bias as u64)),
         executable: executable.allocation,
@@ -287,28 +322,40 @@ where
     })
 }
 
-fn map_for_interpreter<R, M, C>(
+fn map_for_interpreter<R: ElfReader, M: ImageAllocator>(
     image: PlannedImage<R>,
     allocator: M,
-    cache: &mut C,
-) -> LoadResult<PublishedImage<M::Allocation>>
-where
-    R: ElfReader,
-    M: ImageAllocator,
-    C: CodeCache + ?Sized,
-{
+    existing: Option<&M::Allocation>,
+) -> LoadResult<InterpretedImage<M::Allocation>> {
     image
         .allocate(allocator)
-        .and_then(|image| image.map())
-        .and_then(|image| image.hand_off(cache))
+        .and_then(|image| {
+            if let Some(existing) = existing {
+                image.check_disjoint(existing)?;
+            }
+            image.map()
+        })
+        .and_then(|image| image.into_interpreted())
 }
 
-fn interpreted_request(mut request: LoadRequest) -> LoadRequest {
-    request.profile =
-        request
-            .profile
-            .with_additional_program_headers(&[PT_INTERP, PT_TLS, PT_GNU_PROPERTY]);
-    request
+// A standalone load has no interpreter or TLS runtime.
+fn check_standalone_headers(headers: &[ProgramHeaderInfo]) -> LoadResult<()> {
+    for (index, header) in headers.iter().enumerate() {
+        match header.r#type() {
+            PT_INTERP => return Err(interpreter_not_supported(index as u16)),
+            PT_TLS => {
+                return Err(LoadError::program_header(
+                    index as u16,
+                    ProgramHeaderField::UnsupportedTls,
+                    u64::from(PT_TLS),
+                    LoadErrorKind::Unsupported,
+                )
+                .at_stage(LoadStage::Plan))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn missing_entry() -> LoadError {
@@ -320,7 +367,7 @@ fn interpreter_not_supported(index: u16) -> LoadError {
         index,
         ProgramHeaderField::UnsupportedInterpreter,
         u64::from(PT_INTERP),
-        LoadErrorKind::UnsupportedByProfile,
+        LoadErrorKind::Unsupported,
     )
     .at_stage(LoadStage::Plan)
 }
