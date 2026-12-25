@@ -419,6 +419,63 @@ mod tests {
     }
 
     #[test]
+    fn absolute_clock_nanosleep_preserves_remaining_time() {
+        const TIMER_ABSTIME: libc::c_int = 1;
+        let sleep_absolute = |deadline: &timespec| {
+            let mut remaining = timespec {
+                tv_sec: 7,
+                tv_nsec: 123,
+            };
+            let rc = unsafe {
+                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, deadline, &mut remaining)
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(
+                (remaining.tv_sec, remaining.tv_nsec),
+                (7, 123),
+                "rmtp was modified for absolute deadline ({}, {})",
+                deadline.tv_sec,
+                deadline.tv_nsec
+            );
+        };
+
+        let expired = timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        sleep_absolute(&expired);
+
+        let now = read_clock(CLOCK_MONOTONIC);
+        let mut future = timespec {
+            tv_sec: now.tv_sec,
+            tv_nsec: now.tv_nsec + 20_000_000,
+        };
+        if future.tv_nsec >= NANOSECONDS_PER_SECOND as c_long {
+            future.tv_sec += 1;
+            future.tv_nsec -= NANOSECONDS_PER_SECOND as c_long;
+        }
+        sleep_absolute(&future);
+        let after = read_clock(CLOCK_MONOTONIC);
+        assert_elapsed_at_least(&now, &after, 10_000_000 as i128);
+    }
+
+    #[test]
+    fn relative_clock_nanosleep_clears_remaining_time() {
+        let request = timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+        let mut remaining = timespec {
+            tv_sec: 7,
+            tv_nsec: 123,
+        };
+
+        let rc = unsafe { clock_nanosleep(CLOCK_MONOTONIC, 0, &request, &mut remaining) };
+        assert_eq!(rc, 0);
+        assert_eq!((remaining.tv_sec, remaining.tv_nsec), (0, 0));
+    }
+
+    #[test]
     fn check_monotonic_clock_nanosleep() {
         let req = timespec {
             tv_sec: 0,
