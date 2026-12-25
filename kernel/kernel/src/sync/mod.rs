@@ -21,6 +21,8 @@ pub use local_context::execution_guard_held;
 pub mod mqueue;
 pub mod mutex;
 pub mod posix_mqueue;
+#[cfg(kernel_async)]
+pub mod rcu;
 pub mod rwspinlock;
 pub mod semaphore;
 pub mod spinlock;
