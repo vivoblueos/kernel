@@ -22,8 +22,8 @@ mod user;
 pub(crate) use user::UserPageTable;
 
 use super::{
-    first_fit::{FirstFitFrameAllocator, OwnedFrame},
-    FrameAllocator, PageFormat,
+    frame::{GlobalFrameAllocator, OwnedFrame},
+    PageFormat,
 };
 use crate::mm::{
     kernel_phys_to_virt, MemAttribute, MemFlags, MemType, PhysicalAddress, VirtualAddress,
@@ -40,21 +40,21 @@ pub enum FrameInit {
 }
 
 #[must_use = "dropping an inactive mapper releases its page tables"]
-pub struct PageMapper<F: FrameAllocator, P: PageFormat = crate::arch::page::PageEntry> {
+pub struct PageMapper<'a, P: PageFormat = crate::arch::page::PageEntry> {
     root_addr: usize,
     owns_tables: bool,
-    allocator: F,
+    allocator: &'a GlobalFrameAllocator,
     format: PhantomData<P>,
 }
 
-impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
+impl<'a, P: PageFormat> PageMapper<'a, P> {
     /// Allocate and clear a new root table.
     ///
     /// # Safety
     /// P must describe the configured hardware format. Every frame returned by
     /// the allocator must be exclusively owned, writable through the kernel
     /// direct mapping, and remain valid for the lifetime of these page tables.
-    pub unsafe fn create(allocator: F) -> Result<Self, &'static str> {
+    pub unsafe fn create(allocator: &'a GlobalFrameAllocator) -> Result<Self, &'static str> {
         if !P::PAGE_SIZE.is_power_of_two()
             || P::PAGE_SIZE < size_of::<usize>()
             || P::LEVELS == 0
@@ -619,7 +619,7 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
     }
 }
 
-impl PageMapper<&FirstFitFrameAllocator> {
+impl PageMapper<'_> {
     /// Consume exactly one initialized frame from the same allocator.
     /// As with map_range, the caller must synchronize an active table.
     pub(crate) fn map_owned_frame(
@@ -645,7 +645,7 @@ impl PageMapper<&FirstFitFrameAllocator> {
     }
 }
 
-impl<F: FrameAllocator, P: PageFormat> Drop for PageMapper<F, P> {
+impl<P: PageFormat> Drop for PageMapper<'_, P> {
     fn drop(&mut self) {
         if self.owns_tables {
             // SAFETY: no CPU can use this tree. Each managed leaf owns one
@@ -655,7 +655,7 @@ impl<F: FrameAllocator, P: PageFormat> Drop for PageMapper<F, P> {
     }
 }
 
-impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
+impl<P: PageFormat> PageMapper<'_, P> {
     /// Recursively tear down an inactive tree, optionally keeping its root
     /// empty for reuse after a failed fork.
     unsafe fn release_table(&mut self, table: usize, level: u8, free_table: bool) {

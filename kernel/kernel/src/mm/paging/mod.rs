@@ -12,14 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod first_fit;
+pub mod frame;
 pub mod mapper;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::mm::{
-    memory_bank::MemoryBank, CachePolicy, MemAttribute, MemFlags, MemType, PhysicalAddress,
-};
+use crate::mm::{memory_bank::MemoryBank, CachePolicy, MemAttribute, MemFlags, MemType};
 
 // Used before BSS initialization; retain publication when CPU0 clears BSS so
 // secondary CPUs can still enter through the shared bootstrap table.
@@ -174,30 +172,4 @@ pub enum FrameDeallocationError {
     InvalidRange,
     Reserved,
     NotAllocated,
-}
-
-/// Exclusive ownership of physical page frames.
-///
-/// Methods use shared references; implementations must synchronize concurrent
-/// access to shared allocator state internally, including access through
-/// different handles to the same frame pool. Callers do not need an external
-/// lock to serialize allocation, deallocation, or usage queries.
-///
-/// # Safety
-/// Allocations must be aligned, disjoint, writable through the kernel direct
-/// map, and remain live until explicitly freed. Failed allocation must not
-/// consume frames. Reserved memory must never be returned or freed. These
-/// guarantees must hold under concurrent calls as well.
-pub unsafe trait FrameAllocator {
-    fn alloc_frame(&self) -> Option<PhysicalAddress>;
-
-    /// # Safety
-    /// The caller must own this live allocation, with no remaining users or
-    /// hardware translations, and must release it exactly once.
-    fn free_frame(&self, frame: PhysicalAddress) -> Result<(), FrameDeallocationError>;
-
-    /// Add one owner to a live frame shared by multiple mappings.
-    fn retain_frame(&self, frame: PhysicalAddress) -> Result<(), FrameDeallocationError>;
-
-    fn usage(&self) -> FrameUsage;
 }

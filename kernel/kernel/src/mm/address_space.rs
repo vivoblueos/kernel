@@ -34,7 +34,7 @@ pub use crate::loader::startup::stack::StackStart as UserStackStart;
 use crate::{
     arch::page::PageEntry,
     mm::{
-        paging::{first_fit::FirstFitFrameAllocator, mapper::UserPageTable, PageFormat},
+        paging::{frame::GlobalFrameAllocator, mapper::UserPageTable, PageFormat},
         PhysicalAddress, MAX_USERSPACE_VADDR,
     },
 };
@@ -103,7 +103,7 @@ impl AddressSpace {
     pub fn new() -> Result<Self, error::Error> {
         #[cfg(paging)]
         {
-            Self::new_with_allocator(FirstFitFrameAllocator::instance())
+            Self::new_with_allocator(GlobalFrameAllocator::instance())
         }
         #[cfg(not(paging))]
         {
@@ -115,9 +115,7 @@ impl AddressSpace {
     }
 
     #[cfg(paging)]
-    fn new_with_allocator(
-        allocator: &'static FirstFitFrameAllocator,
-    ) -> Result<Self, error::Error> {
+    fn new_with_allocator(allocator: &'static GlobalFrameAllocator) -> Result<Self, error::Error> {
         let pages = UserPageTable::new(allocator)?;
         Ok(Self {
             root_address: pages.root_address(),
@@ -634,7 +632,7 @@ mod tests {
     #[cfg(paging)]
     #[test]
     fn address_space_creation_reports_missing_root_frame() {
-        static EMPTY: FirstFitFrameAllocator = FirstFitFrameAllocator::new();
+        static EMPTY: GlobalFrameAllocator = GlobalFrameAllocator::new();
         assert_eq!(
             AddressSpace::new_with_allocator(&EMPTY).unwrap_err(),
             error::code::ENOMEM,

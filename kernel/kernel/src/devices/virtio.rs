@@ -140,7 +140,7 @@ unsafe impl Hal for VirtioHal {
         let layout = Layout::from_size_align(pages * PAGE_SIZE, PAGE_SIZE).unwrap();
         #[cfg(paging)]
         {
-            let physical = crate::mm::paging::first_fit::FirstFitFrameAllocator::instance()
+            let physical = crate::mm::paging::frame::GlobalFrameAllocator::instance()
                 .alloc_frames(pages)
                 .unwrap_or_else(|| handle_alloc_error(layout));
             let ptr = kernel_phys_to_virt(physical).into_raw() as *mut u8;
@@ -168,7 +168,7 @@ unsafe impl Hal for VirtioHal {
     unsafe fn dma_dealloc(paddr: PhysAddr, vaddr: NonNull<u8>, pages: usize) -> i32 {
         #[cfg(paging)]
         unsafe {
-            crate::mm::paging::first_fit::FirstFitFrameAllocator::instance()
+            crate::mm::paging::frame::GlobalFrameAllocator::instance()
                 .free_frames(PhysicalAddress::new(paddr), pages)
                 .expect("release DMA pages");
         }

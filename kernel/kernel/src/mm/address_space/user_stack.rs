@@ -346,7 +346,7 @@ mod tests {
     use super::*;
     use crate::mm::{
         kernel_phys_to_virt,
-        paging::first_fit::{tests::Fixture, FrameState},
+        paging::frame::{tests::Fixture, FrameState},
         CachePolicy, MemAttribute, MemType, VirtualAddress,
     };
     use alloc::sync::Arc;

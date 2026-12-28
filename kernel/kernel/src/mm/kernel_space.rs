@@ -19,7 +19,7 @@ use super::{
     kernel_phys_to_virt,
     memory_bank::MemoryRegion,
     paging::{
-        first_fit::FirstFitFrameAllocator,
+        frame::GlobalFrameAllocator,
         mapper::{FrameInit, PageMapper},
         PageFormat,
     },
@@ -41,7 +41,7 @@ static KERNEL_SPACE: Once<KernelAddressSpace> = Once::new();
 #[must_use]
 pub struct KernelAddressSpace {
     regions: [Option<Vma>; REGION_COUNT],
-    mapper: SpinLockIrq<PageMapper<&'static FirstFitFrameAllocator, PageEntry>>,
+    mapper: SpinLockIrq<PageMapper<'static>>,
 }
 
 impl KernelAddressSpace {
@@ -175,7 +175,7 @@ impl KernelAddressSpace {
 
 pub(crate) fn init_kernel_space(regions: &[MemoryRegion]) -> Result<(), &'static str> {
     KERNEL_SPACE.try_call_once(|| {
-        let allocator = FirstFitFrameAllocator::instance();
+        let allocator = GlobalFrameAllocator::instance();
         // SAFETY: boot initialized the physical allocator and the boot direct
         // map. New table frames are disjoint from the reserved kernel image,
         // and these tables are retained permanently by KERNEL_SPACE.
@@ -261,7 +261,7 @@ mod tests {
             phase.store(4 * iteration + 1, Ordering::Release);
             wait(&phase, 4 * iteration + 2);
             let old = space.translate(start).unwrap();
-            let replacement = FirstFitFrameAllocator::instance()
+            let replacement = GlobalFrameAllocator::instance()
                 .alloc_owned_frame()
                 .unwrap();
             assert_ne!(old, replacement.address());

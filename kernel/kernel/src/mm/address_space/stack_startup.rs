@@ -47,7 +47,7 @@ mod tests {
         address_space::AddressSpace,
         kernel_phys_to_virt,
         paging::{
-            first_fit::{tests::Fixture, FrameState},
+            frame::{tests::Fixture, FrameState},
             PageFormat,
         },
     };

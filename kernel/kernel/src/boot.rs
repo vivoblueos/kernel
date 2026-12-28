@@ -245,15 +245,15 @@ fn init_apps() {
 #[inline(never)]
 #[cfg(all(paging, not(allocator_buddy)))]
 pub(crate) fn init_frames(regions: &[crate::mm::memory_bank::MemoryRegion]) {
-    use crate::mm::paging::first_fit::FirstFitFrameAllocator;
+    use crate::mm::paging::frame::GlobalFrameAllocator;
 
-    // SAFETY: CPU0 calls this once after runtime initialization. The static
-    // array is exclusively transferred to FirstFit. The reserved regions cover
-    // this array, the kernel, stacks and boot table; heap backing follows later.
+    // SAFETY: CPU0 calls this once after runtime initialization. Reserved
+    // regions cover the frame metadata, kernel, stacks and boot table.
+    // Heap backing is allocated later.
     unsafe {
-        FirstFitFrameAllocator::instance()
+        GlobalFrameAllocator::instance()
             .init(regions)
-            .expect("failed to initialize FirstFit frame allocator");
+            .expect("failed to initialize global frame allocator");
     }
 }
 

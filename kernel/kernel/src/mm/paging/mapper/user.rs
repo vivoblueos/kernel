@@ -26,8 +26,8 @@ use crate::{
     mm::{
         kernel_phys_to_virt,
         paging::{
-            first_fit::{FirstFitFrameAllocator, OwnedFrame},
-            FrameAllocator, PageFormat,
+            frame::{GlobalFrameAllocator, OwnedFrame},
+            PageFormat,
         },
         MemAttribute, MemFlags, PhysicalAddress, VirtualAddress, MAX_USERSPACE_VADDR,
     },
@@ -36,18 +36,18 @@ use core::ops::Range;
 
 #[must_use = "dropping a user table releases its managed frames and page tables"]
 pub(crate) struct UserPageTable<'a> {
-    mapper: PageMapper<&'a FirstFitFrameAllocator>,
+    mapper: PageMapper<'a>,
 }
 
 impl<'a> UserPageTable<'a> {
-    pub(crate) fn new(allocator: &'a FirstFitFrameAllocator) -> Result<Self, error::Error> {
+    pub(crate) fn new(allocator: &'a GlobalFrameAllocator) -> Result<Self, error::Error> {
         // SAFETY: this allocator supplies disjoint, direct-map-writable frames.
         // The configured user root starts inactive and is retired before drop.
         let mapper = unsafe { PageMapper::create(allocator) }.map_err(|_| error::code::ENOMEM)?;
         Ok(Self { mapper })
     }
 
-    pub(crate) fn allocator(&self) -> &'a FirstFitFrameAllocator {
+    pub(crate) fn allocator(&self) -> &'a GlobalFrameAllocator {
         self.mapper.allocator
     }
 
@@ -60,7 +60,7 @@ impl<'a> UserPageTable<'a> {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_mapper(&mut self) -> &mut PageMapper<&'a FirstFitFrameAllocator> {
+    pub(crate) fn test_mapper(&mut self) -> &mut PageMapper<'a> {
         &mut self.mapper
     }
 
@@ -211,8 +211,7 @@ impl<'a> UserPageTable<'a> {
                     .existing_slot(va)
                     .expect("managed parent leaf");
                 let entry = unsafe { src.read() };
-                let phys = PageMapper::<&FirstFitFrameAllocator>::recover_pfn(entry)
-                    .expect("managed backing");
+                let phys = PageMapper::<PageEntry>::recover_pfn(entry).expect("managed backing");
                 let dst = self.mapper.leaf_slot(va).map_err(|_| error::code::ENOMEM)?;
                 debug_assert_eq!(unsafe { dst.read() }, 0);
                 let child = Self::fork_descriptor(entry);
@@ -261,7 +260,7 @@ impl<'a> UserPageTable<'a> {
 mod tests {
     use super::*;
     use crate::mm::{
-        paging::first_fit::{tests::Fixture, FrameState},
+        paging::frame::{tests::Fixture, FrameState},
         CachePolicy, MemType,
     };
     use blueos_test_macro::test;

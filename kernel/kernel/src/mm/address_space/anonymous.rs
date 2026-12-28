@@ -611,7 +611,7 @@ mod tests {
 
     #[test]
     fn anonymous_fault_oom_returns_allocated_tables() {
-        use crate::mm::paging::first_fit::{tests::Fixture, FrameState};
+        use crate::mm::paging::frame::{tests::Fixture, FrameState};
         let fixture = Fixture::new([FrameState::Free; 2]);
         let allocator = fixture.frame_allocator();
         let mut regions = RegionState::default();

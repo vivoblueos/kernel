@@ -12,110 +12,64 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{AllocatorState, FirstFitFrameAllocator, FrameState};
-use crate::mm::{
-    kernel_phys_to_virt, kernel_virt_to_phys,
-    memory_bank::MemoryRegion,
-    paging::{
-        mapper::{FrameInit, PageMapper},
-        FrameDeallocationError, FrameStats, PageFormat,
-    },
-    CachePolicy, MemAttribute, MemFlags, MemType, PhysicalAddress, VirtualAddress,
+use super::{
+    AllocatorState, DefaultAlgorithm, FrameAlgorithm, FrameAllocation, FrameState,
+    GlobalFrameAllocator, PAGE_SIZE,
 };
-use alloc::{alloc::Layout, boxed::Box};
+use crate::{
+    arch::page::PageEntry,
+    mm::{
+        kernel_phys_to_virt, kernel_virt_to_phys,
+        memory_bank::MemoryRegion,
+        paging::{
+            mapper::{FrameInit, PageMapper},
+            FrameDeallocationError, FrameStats, PageFormat,
+        },
+        CachePolicy, MemAttribute, MemFlags, MemType, PhysicalAddress, VirtualAddress,
+    },
+};
+use alloc::boxed::Box;
 use blueos_test_macro::test;
-use core::ptr::NonNull;
-
-const PAGE_SIZE: usize = 4096;
 
 /// Private suballocator over exclusively owned, physically contiguous frame
 /// backing. Its state and backing outlive every allocation used by each test.
 #[must_use]
-pub(crate) struct Fixture<const N: usize> {
-    allocator: FirstFitFrameAllocator,
-    _states: Box<[FrameState; N]>,
-    backing: NonNull<u8>,
-    layout: Layout,
+pub(crate) struct Fixture<const N: usize, A = DefaultAlgorithm> {
+    allocator: GlobalFrameAllocator<A>,
+    _backing: FrameAllocation<'static>,
     managed_base: PhysicalAddress,
 }
 
 impl<const N: usize> Fixture<N> {
-    // Test allocators own private metadata instead of reinitializing the
-    // kernel's global STATES through the boot-only init interface.
-    fn allocator(
-        base: PhysicalAddress,
-        states: &'static mut [FrameState],
-    ) -> FirstFitFrameAllocator {
-        let free = states.iter().filter(|s| **s == FrameState::Free).count();
-        let reserved = states
-            .iter()
-            .filter(|s| **s == FrameState::Reserved)
-            .count();
-        let allocated = states.len() - free - reserved;
-        let first_free = states
-            .iter()
-            .position(|s| *s == FrameState::Free)
-            .unwrap_or(states.len());
-        FirstFitFrameAllocator {
-            state: crate::sync::SpinLockIrq::new(Some(AllocatorState {
-                base: base.into_raw(),
-                page_size: PAGE_SIZE,
-                states,
-                first_free,
-                reserved,
-                allocated,
-                free,
-                peak_allocated: allocated,
-            })),
-        }
-    }
-
     pub(crate) fn new(states: [FrameState; N]) -> Self {
-        let layout = Layout::from_size_align(N * PAGE_SIZE, PAGE_SIZE).unwrap();
-        let physical = FirstFitFrameAllocator::instance()
-            .alloc_frames(N)
-            .expect("fixture physical backing");
-        let backing = NonNull::new(kernel_phys_to_virt(physical).into_raw() as *mut u8).unwrap();
-        let mut states = Box::new(states);
-        let base = kernel_virt_to_phys(VirtualAddress::new(backing.as_ptr() as usize));
-        // SAFETY: the fixture owns stable backing and metadata allocations. All
-        // returned frames are released before fixture teardown, and metadata
-        // outlives the allocator field.
-        let allocator =
-            unsafe { Self::allocator(base, &mut *(&mut *states as *mut [FrameState; N])) };
-        Self {
-            allocator,
-            _states: states,
-            backing,
-            layout,
-            managed_base: base,
-        }
+        Self::with_backing(states, false)
     }
 
     fn with_misaligned_base(states: [FrameState; N]) -> Self {
-        let layout = Layout::from_size_align((N + 1) * PAGE_SIZE, PAGE_SIZE).unwrap();
-        let physical = FirstFitFrameAllocator::instance()
-            .alloc_frames(N + 1)
-            .unwrap();
-        let backing = NonNull::new(kernel_phys_to_virt(physical).into_raw() as *mut u8).unwrap();
-        let physical = kernel_virt_to_phys(VirtualAddress::new(backing.as_ptr() as usize));
-        let skip = usize::from((physical.into_raw() & (4 * PAGE_SIZE - 1)) == 0);
-        let managed_base = PhysicalAddress::new(physical.into_raw() + skip * PAGE_SIZE);
-        let mut states = Box::new(states);
-        // SAFETY: the N-page managed window lies inside this fixture's N+1
-        // backing pages, with the same lifetime guarantees as `new`.
-        let allocator =
-            unsafe { Self::allocator(managed_base, &mut *(&mut *states as *mut [FrameState; N])) };
+        Self::with_backing(states, true)
+    }
+}
+
+impl<const N: usize, A: FrameAlgorithm> Fixture<N, A> {
+    fn with_backing(states: [FrameState; N], misaligned: bool) -> Self {
+        let backing = GlobalFrameAllocator::instance()
+            .alloc_owned_frames(N + usize::from(misaligned))
+            .expect("fixture physical backing");
+        let physical = backing.address().into_raw();
+        let skip = misaligned && physical.is_multiple_of(4 * PAGE_SIZE);
+        let base = physical + usize::from(skip) * PAGE_SIZE;
+        // The fixture reclaims this allocation after taking the state out of the lock.
+        let states = Box::leak(Box::new(states));
         Self {
-            allocator,
-            _states: states,
-            backing,
-            layout,
-            managed_base,
+            allocator: GlobalFrameAllocator {
+                state: crate::sync::SpinLockIrq::new(Some(AllocatorState::new(base, states))),
+            },
+            _backing: backing,
+            managed_base: PhysicalAddress::new(base),
         }
     }
 
-    pub(crate) fn frame_allocator(&self) -> &FirstFitFrameAllocator {
+    pub(crate) fn frame_allocator(&self) -> &GlobalFrameAllocator<A> {
         &self.allocator
     }
 
@@ -128,18 +82,75 @@ impl<const N: usize> Fixture<N> {
     }
 }
 
-impl<const N: usize> Drop for Fixture<N> {
+impl<const N: usize, A> Drop for Fixture<N, A> {
     fn drop(&mut self) {
-        // All guards borrow this fixture and have already been dropped.
-        unsafe {
-            FirstFitFrameAllocator::instance()
-                .free_frames(
-                    kernel_virt_to_phys(VirtualAddress::new(self.backing.as_ptr() as usize)),
-                    self.layout.size() / PAGE_SIZE,
-                )
-                .unwrap();
+        let state = self.allocator.state.lock().take().unwrap();
+        // SAFETY: with_backing leaked this boxed array. Taking the state
+        // removes the only reference, and all guards have already dropped.
+        unsafe { drop(Box::from_raw(state.states)) };
+    }
+}
+
+#[test]
+fn frame_policy_only_recovers_pages_after_the_last_release() {
+    // An independent free index, choosing the highest available page first.
+    struct LastFit {
+        free: [bool; 3],
+    }
+
+    impl FrameAlgorithm for LastFit {
+        fn new(_base_pfn: usize, states: &[FrameState]) -> Self {
+            Self {
+                free: core::array::from_fn(|i| states[i] == FrameState::Free),
+            }
+        }
+
+        fn allocate(
+            &mut self,
+            _: &[FrameState],
+            count: usize,
+            align_pages: usize,
+        ) -> Option<usize> {
+            assert_eq!((count, align_pages), (1, 1));
+            let index = self.free.iter().rposition(|free| *free)?;
+            self.free[index] = false;
+            Some(index)
+        }
+
+        fn release(&mut self, index: usize) {
+            assert!(!self.free[index]);
+            self.free[index] = true;
         }
     }
+
+    let fixture = Fixture::<3, LastFit>::with_backing(
+        [FrameState::Free, FrameState::Reserved, FrameState::Free],
+        false,
+    );
+    let allocator = fixture.frame_allocator();
+    let high = allocator.alloc_owned_frame().unwrap();
+    let address = high.address();
+    assert_eq!(address, fixture.frame(2));
+    allocator.retain_frame(address).unwrap();
+    drop(high);
+    assert!(allocator.is_exclusive(address));
+    let low = allocator.alloc_owned_frame().unwrap();
+    assert_eq!(low.address(), fixture.frame(0));
+    assert!(allocator.alloc_frame().is_none());
+    // SAFETY: release the retained reference, which was never mapped.
+    unsafe { allocator.free_frame(address) }.unwrap();
+    assert_eq!(allocator.alloc_owned_frame().unwrap().address(), address);
+    drop(low);
+    assert_eq!(
+        allocator.frame_stats(),
+        Some(FrameStats {
+            total: 3,
+            reserved: 1,
+            allocated: 0,
+            free: 2,
+            peak_allocated: 2,
+        })
+    );
 }
 
 #[test]
@@ -245,7 +256,7 @@ fn reserved_holes_bound_free_runs_and_preserve_statistics() {
 
 #[test]
 fn frame_statistics_track_initial_allocations_and_empty_free_runs() {
-    let fresh = FirstFitFrameAllocator::new();
+    let fresh = GlobalFrameAllocator::new();
     assert_eq!(fresh.frame_stats(), None);
     assert_eq!(fresh.largest_free_run(), None);
     use FrameState::{Allocated as A, Reserved as R};
@@ -300,12 +311,11 @@ fn boot_frame_states_match_disjoint_memory_regions() {
     with_region_stack(|| {
         use crate::mm::memory_bank::create_memory_region_from_memory_bank;
         let regions = create_memory_region_from_memory_bank(crate::boards::MEMORY_BANKS);
-        let state = FirstFitFrameAllocator::instance().state.lock();
+        let state = GlobalFrameAllocator::instance().state.lock();
         let state = state
             .as_ref()
             .expect("boot initialized the frame allocator");
         assert_eq!(state.base, crate::boards::PHYS_DRAM_BASE as usize);
-        assert_eq!(state.page_size, PAGE_SIZE);
         assert_eq!(
             state.states.len(),
             crate::boards::PHYS_DRAM_SIZE as usize / PAGE_SIZE
@@ -437,7 +447,7 @@ fn frame_contiguous_failure_preserves_fragmented_pages() {
 fn frame_free_rejects_invalid_reserved_and_duplicate_ranges() {
     use FrameDeallocationError::{InvalidRange, NotAllocated, NotInitialized, Reserved};
     use FrameState::{Free as F, Reserved as R};
-    let fresh = FirstFitFrameAllocator::new();
+    let fresh = GlobalFrameAllocator::new();
     assert_eq!(
         unsafe { fresh.free_frame(PhysicalAddress::new(0)) },
         Err(NotInitialized)
@@ -470,7 +480,7 @@ fn frame_free_rejects_invalid_reserved_and_duplicate_ranges() {
 fn frame_guards_rollback_and_zero_recycled_user_pages() {
     let fixture = Fixture::new([FrameState::Free; 3]);
     let allocator = &fixture.allocator;
-    fn fail(allocator: &FirstFitFrameAllocator) -> Option<()> {
+    fn fail(allocator: &GlobalFrameAllocator) -> Option<()> {
         let _first = allocator.alloc_owned_frames(2)?;
         let _second = allocator.alloc_owned_frames(2)?;
         Some(())
@@ -502,7 +512,7 @@ fn page_table_allocation_failure_returns_all_table_frames() {
     let fixture = Fixture::new([FrameState::Free; 2]);
     let allocator = &fixture.allocator;
     for _ in 0..32 {
-        let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+        let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
         assert!(mapper
             .prepare_range(VirtualAddress::new(0x4000), PAGE_SIZE)
             .is_err());
@@ -511,7 +521,7 @@ fn page_table_allocation_failure_returns_all_table_frames() {
     assert_eq!(allocator.usage().unwrap().free(), 2);
     {
         let _all = allocator.alloc_owned_frames(2).unwrap();
-        assert!(unsafe { PageMapper::<_>::create(allocator) }.is_err());
+        assert!(unsafe { PageMapper::<PageEntry>::create(allocator) }.is_err());
     }
     assert_eq!(allocator.usage().unwrap().free(), 2);
 }
@@ -523,7 +533,7 @@ fn page_table_cleanup_keeps_leaf_backing_owned_by_caller() {
     let data = allocator.alloc_zeroed_frame().unwrap();
     let data_addr = data.address();
     {
-        let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+        let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
         mapper
             .map_range(
                 VirtualAddress::new(0x8000),
@@ -538,7 +548,7 @@ fn page_table_cleanup_keeps_leaf_backing_owned_by_caller() {
         assert_eq!(mapper.translate(0x8000), Some(data_addr));
         assert_eq!(
             allocator.usage().unwrap().free(),
-            8 - 1 - crate::arch::page::PageEntry::LEVELS as usize
+            8 - 1 - PageEntry::LEVELS as usize
         );
         // A separate branch shares the same data page. Cleanup must walk both
         // branches and must not release either leaf's backing allocation.
@@ -556,7 +566,7 @@ fn page_table_cleanup_keeps_leaf_backing_owned_by_caller() {
         assert_eq!(mapper.translate(0x4000_0000), Some(data_addr));
         assert_eq!(
             allocator.usage().unwrap().free(),
-            8 - 3 - crate::arch::page::PageEntry::LEVELS as usize
+            8 - 3 - PageEntry::LEVELS as usize
         );
     }
     assert_eq!(allocator.usage().unwrap().free(), 7);
@@ -567,7 +577,7 @@ fn page_table_cleanup_keeps_leaf_backing_owned_by_caller() {
 #[test]
 fn boot_runtime_frames_do_not_overlap_live_heap_buffers() {
     let buffer = alloc::vec![0xa5u8; 2 * PAGE_SIZE];
-    let page = FirstFitFrameAllocator::instance()
+    let page = GlobalFrameAllocator::instance()
         .alloc_zeroed_frame()
         .unwrap();
     for offset in (0..buffer.len()).step_by(PAGE_SIZE) {
@@ -593,7 +603,7 @@ fn heap_backing_uses_privileged_non_executable_leaf_entries() {
 #[test]
 fn writable_executable_mapping_is_rejected_without_allocating_tables() {
     let fixture = Fixture::new([FrameState::Free; 8]);
-    let mut mapper = unsafe { PageMapper::<_>::create(&fixture.allocator) }.unwrap();
+    let mut mapper = unsafe { PageMapper::<PageEntry>::create(&fixture.allocator) }.unwrap();
     let before = fixture.allocator.frame_stats().unwrap();
     assert!(mapper
         .map_range(
@@ -614,7 +624,7 @@ fn writable_executable_mapping_is_rejected_without_allocating_tables() {
 fn retained_kernel_table_is_not_reclaimed_on_mapper_drop() {
     let fixture = Fixture::new([FrameState::Free; 2]);
     let allocator = &fixture.allocator;
-    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
     let root = mapper.root_address();
     mapper.retain_tables();
     drop(mapper);
@@ -634,7 +644,7 @@ fn frame_concurrent_allocations_remain_exclusive_across_yields() {
     for worker in 0..4 {
         let done = done.clone();
         crate::thread::spawn(move || {
-            let allocator = FirstFitFrameAllocator::instance();
+            let allocator = GlobalFrameAllocator::instance();
             for iteration in 0..32 {
                 let run = allocator.alloc_owned_frames(2).unwrap();
                 let bytes = kernel_phys_to_virt(run.address()).into_raw() as *mut u8;
@@ -770,7 +780,7 @@ fn rejecting_a_foreign_frame_returns_it_to_its_test_pool() {
     let local = Fixture::new([FrameState::Free; 8]);
     let other = Fixture::new([FrameState::Free; 8]);
     let allocator = local.frame_allocator();
-    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
     let va = VirtualAddress::new(PAGE_SIZE);
     let attrs = MemAttribute {
         flags: MemFlags::READ | MemFlags::USER,
@@ -788,7 +798,7 @@ fn rejecting_a_foreign_frame_returns_it_to_its_test_pool() {
 fn managed_leaves_survive_reprotection_and_release_only_their_references() {
     let fixture = Fixture::new([FrameState::Free; 16]);
     let allocator = fixture.frame_allocator();
-    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
     let attrs = MemAttribute {
         flags: MemFlags::READ | MemFlags::USER,
         memory_type: MemType::Normal(CachePolicy::WriteBack),
@@ -830,7 +840,7 @@ fn managed_leaves_survive_reprotection_and_release_only_their_references() {
 fn managed_walk_skips_holes_and_stops_at_leaf_boundaries() {
     let fixture = Fixture::new([FrameState::Free; 16]);
     let allocator = fixture.frame_allocator();
-    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
     let attrs = MemAttribute {
         flags: MemFlags::READ | MemFlags::USER,
         memory_type: MemType::Normal(CachePolicy::WriteBack),
@@ -866,14 +876,14 @@ fn managed_walk_skips_holes_and_stops_at_leaf_boundaries() {
 #[test]
 fn owned_virtual_range_uses_scattered_frames_and_reclaims_tables() {
     use FrameState::{Free as F, Reserved as R};
-    let count = crate::arch::page::PageEntry::LEVELS as usize + 3;
+    let count = PageEntry::LEVELS as usize + 3;
     let mut states = [R; 14];
     for i in 0..count {
         states[2 * i] = F;
     }
     let fixture = Fixture::new(states);
     let allocator = &fixture.allocator;
-    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
     let before = allocator.frame_stats().unwrap();
     let va = VirtualAddress::new(0x1000);
     unsafe {
@@ -921,7 +931,7 @@ fn owned_user_mapping_zeroes_recycled_pages_and_preserves_permissions() {
             .write_bytes(0xa5, 8 * PAGE_SIZE);
     }
     let allocator = &fixture.allocator;
-    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
     let va = VirtualAddress::new(0x4000);
     let mut synchronizations = 0;
     unsafe {
@@ -960,9 +970,9 @@ fn owned_user_mapping_zeroes_recycled_pages_and_preserves_permissions() {
 fn owned_mapping_synchronizes_before_releasing_data_and_tables() {
     let fixture = Fixture::new([FrameState::Free; 8]);
     let allocator = &fixture.allocator;
-    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
     let va = VirtualAddress::new(0x4000);
-    let levels = crate::arch::page::PageEntry::LEVELS as usize;
+    let levels = PageEntry::LEVELS as usize;
     let mut published_allocated = 0;
     unsafe {
         mapper.map_owned_range(
@@ -999,7 +1009,7 @@ fn owned_mapping_synchronizes_before_releasing_data_and_tables() {
 fn owned_mapping_rejects_invalid_attributes_before_allocating() {
     let fixture = Fixture::new([FrameState::Free; 8]);
     let allocator = &fixture.allocator;
-    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
     let before = allocator.frame_stats().unwrap();
     for attributes in [
         MemAttribute {
@@ -1034,7 +1044,7 @@ fn owned_mapping_rejects_invalid_attributes_before_allocating() {
 fn invalid_owned_range_cannot_release_a_valid_mapping_with_the_same_indices() {
     let fixture = Fixture::new([FrameState::Free; 8]);
     let allocator = &fixture.allocator;
-    let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+    let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
     let va = VirtualAddress::new(0x4000);
     let attributes = MemAttribute {
         flags: MemFlags::READ | MemFlags::WRITE | MemFlags::USER,
@@ -1043,9 +1053,7 @@ fn invalid_owned_range_cannot_release_a_valid_mapping_with_the_same_indices() {
     unsafe { mapper.map_owned_range(va, PAGE_SIZE, attributes, FrameInit::Zeroed, || {}) }.unwrap();
     let frame = mapper.translate(va.into_raw()).unwrap();
     let before = allocator.frame_stats().unwrap();
-    let invalid_va = VirtualAddress::new(
-        va.into_raw() | (1usize << crate::arch::page::PageEntry::VIRT_ADDR_BITS),
-    );
+    let invalid_va = VirtualAddress::new(va.into_raw() | (1usize << PageEntry::VIRT_ADDR_BITS));
     assert!(unsafe {
         mapper.map_owned_range(invalid_va, PAGE_SIZE, attributes, FrameInit::Zeroed, || {
             panic!("invalid address must not reach publication or rollback");
@@ -1061,12 +1069,12 @@ fn invalid_owned_range_cannot_release_a_valid_mapping_with_the_same_indices() {
 
 #[test]
 fn owned_mapping_oom_rolls_back_partial_tables_and_backing() {
-    for free in 1..crate::arch::page::PageEntry::LEVELS as usize + 3 {
+    for free in 1..PageEntry::LEVELS as usize + 3 {
         let mut states = [FrameState::Reserved; 8];
         states[..free].fill(FrameState::Free);
         let fixture = Fixture::new(states);
         let allocator = &fixture.allocator;
-        let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+        let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
         let before = allocator.frame_stats().unwrap();
         let va = VirtualAddress::new(0x1000);
         let mut synchronizations = 0;

@@ -23,14 +23,14 @@ use crate::mm::{
     kernel_phys_to_virt,
     page_fault::UserFaultError,
     paging::{
-        first_fit::{FirstFitFrameAllocator, OwnedFrame},
+        frame::{GlobalFrameAllocator, OwnedFrame},
         PageFormat,
     },
     MemFlags,
 };
 
 fn read_frame<'a>(
-    allocator: &'a FirstFitFrameAllocator,
+    allocator: &'a GlobalFrameAllocator,
     page: &FilePage,
 ) -> Result<OwnedFrame<'a>, UserFaultError> {
     let frame = allocator
@@ -91,7 +91,7 @@ impl FilePage {
     pub(super) fn populate(
         &self,
         space: &AddressSpace,
-        allocator: &FirstFitFrameAllocator,
+        allocator: &GlobalFrameAllocator,
     ) -> Result<bool, UserFaultError> {
         let frame = read_frame(allocator, self);
         let regions = space.regions.irqsave_read();
