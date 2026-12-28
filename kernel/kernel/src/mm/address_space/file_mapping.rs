@@ -28,10 +28,6 @@ use crate::mm::{
     },
     MemFlags,
 };
-use blueos_loader::{
-    memory::{TargetAddress, TargetRange},
-    CodeCache,
-};
 
 fn read_frame<'a>(
     allocator: &'a FirstFitFrameAllocator,
@@ -60,12 +56,7 @@ fn read_frame<'a>(
         _ => return Err(UserFaultError::Unsupported),
     }
     if page.flags.contains(MemFlags::EXECUTE) {
-        crate::arch::Aarch64CodeCache::new()
-            .synchronize(TargetRange::new(
-                TargetAddress::new(addr as u64),
-                PageEntry::PAGE_SIZE as u64,
-            ))
-            .map_err(|_| UserFaultError::FileIo)?;
+        crate::arch::cache::sync_executable_frame(bytes).map_err(|_| UserFaultError::FileIo)?;
     }
     Ok(frame)
 }

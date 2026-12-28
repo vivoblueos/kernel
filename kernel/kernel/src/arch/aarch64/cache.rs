@@ -21,9 +21,16 @@ use aarch64_cpu::asm::barrier::{dsb, isb, ISH, SY};
 
 use blueos_loader::{
     error::{ErrorContext, LoadErrorKind},
-    memory::TargetRange,
+    memory::{TargetAddress, TargetRange},
     CodeCache, LoadError, LoadResult,
 };
+
+/// Make writes through the kernel direct map visible to instruction fetch
+/// before the pager installs the executable user mapping.
+pub(crate) fn sync_executable_frame(bytes: &[u8]) -> LoadResult<()> {
+    let start = TargetAddress::new(bytes.as_ptr() as u64);
+    Aarch64CodeCache::new().synchronize(TargetRange::new(start, bytes.len() as u64))
+}
 
 /// Synchronize a range mapped on the calling CPU.
 pub struct Aarch64CodeCache;
