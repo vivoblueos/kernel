@@ -1,0 +1,5 @@
+// TOTAL-TIMEOUT: 30
+// COUNT: init_user_app: spawned user process /sbin/init == 1
+// COUNT: execve: replacing image with /bin/exec_app == 1
+// ASSERT-FAIL: init_user_app: no usable init
+// ASSERT-SUCC: user retired

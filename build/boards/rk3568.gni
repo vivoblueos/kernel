@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import("//build/boards/arm64_user.gni")
+
 board_default_toolchain = "blueos_aarch64"
 default_linker_script = "${root_gen_dir}/link.pre.ld"
 qemu_exe = ""

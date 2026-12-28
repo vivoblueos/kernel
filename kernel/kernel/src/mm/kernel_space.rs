@@ -29,6 +29,10 @@ use crate::{arch::page::PageEntry, sync::SpinLockIrq};
 use spin::Once;
 
 // Disjoint image, boot-data, available RAM and MMIO regions prepared at boot.
+#[cfg(all(target_arch = "aarch64", fdt))]
+// Up to 48 banks plus the kernel sections, boot payloads and split RAM.
+const REGION_COUNT: usize = 64;
+#[cfg(not(all(target_arch = "aarch64", fdt)))]
 const REGION_COUNT: usize = 12 + 4 * crate::boards::MEMORY_BANKS.len();
 
 pub const HEAP_START: usize =

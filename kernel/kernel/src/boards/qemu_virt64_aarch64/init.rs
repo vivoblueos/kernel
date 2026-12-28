@@ -35,22 +35,12 @@ use core::sync::atomic::Ordering;
 static STAGING: SmpStagedInit = SmpStagedInit::new();
 
 const NUM_CORES: usize = blueos_kconfig::CONFIG_NUM_CORES as usize;
-pub(crate) fn init() {
-    STAGING.run(0, true, crate::boot::init_runtime);
-    STAGING.run(1, true, || {
-        #[cfg(paging)]
-        {
-            let regions = crate::mm::memory_bank::create_memory_region_from_memory_bank(
-                crate::boards::MEMORY_BANKS,
-            );
-            crate::boot::init_frames(&regions);
-            crate::mm::kernel_space::init_kernel_space(&regions)
-                .expect("failed to initialize kernel address space");
-            crate::allocator::init_paged_heap().expect("failed to initialize page heap");
-        }
-        #[cfg(not(paging))]
-        crate::boot::init_heap();
-    });
+pub(crate) fn init(init_runtime: impl FnOnce() + 'static) {
+    STAGING.run(0, true, init_runtime);
+    #[cfg(paging)]
+    STAGING.run(1, true, crate::boot::init_paged_memory);
+    #[cfg(not(paging))]
+    STAGING.run(1, true, crate::boot::init_heap);
     STAGING.run(2, false, || {
         #[cfg(paging)]
         {
@@ -122,13 +112,17 @@ pub const DRAM_BASE: usize = mmu::kernel_phys_to_virt(PhysicalAddress::new(0x400
 
 crate::define_pin_states!(None);
 
-#[cfg(any(fatfs, rootfs_ext4))]
+#[cfg(fatfs)]
 pub const BLOCK_STORAGE_DEVICE_NAME: &str = "virt-storage";
 #[cfg(fatfs)]
 pub const BLOCK_STORAGE_MOUNT_POINT: &str = "fat";
 
-pub const BLOCK_STORAGE_POLICY: crate::boards::BlockStoragePolicy =
-    crate::boards::BlockStoragePolicy::Required;
+// The virtio FAT volume is an optional data disk when ram0 supplies root.
+pub const BLOCK_STORAGE_POLICY: crate::boards::BlockStoragePolicy = if cfg!(ramdisk) {
+    crate::boards::BlockStoragePolicy::Optional
+} else {
+    crate::boards::BlockStoragePolicy::Required
+};
 
 // virtio block device is registered in virtio::init_virtio(); no extra init.
 #[cfg(enable_block)]
