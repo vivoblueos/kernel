@@ -805,6 +805,10 @@ impl InodeOps for TmpInode {
             warn!("resize: inode is not a file");
             return Err(code::EISDIR);
         };
+        if size > data.len() {
+            data.try_reserve(size - data.len())
+                .map_err(|_| code::ENOMEM)?;
+        }
         data.resize(size, 0);
         inner.attr.size = size;
         Ok(())
