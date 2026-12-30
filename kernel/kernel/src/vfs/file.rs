@@ -194,6 +194,43 @@ pub struct File {
     offset: Mutex<usize>, // also lock for read/ write
 }
 
+/// A distinct mmap reservation keeps the underlying regular file alive.
+#[cfg(paging)]
+#[derive(Debug)]
+pub(crate) struct MappedFile {
+    inode: Arc<dyn crate::vfs::inode::InodeOps>,
+    // Disk inodes hold weak references to their filesystem.
+    _filesystem: Option<Arc<dyn crate::vfs::fs::FileSystem>>,
+}
+
+#[cfg(paging)]
+impl PartialEq for MappedFile {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self, other)
+    }
+}
+
+#[cfg(paging)]
+impl Eq for MappedFile {}
+
+#[cfg(paging)]
+impl MappedFile {
+    /// Fill an initially zeroed page, leaving any partial EOF tail untouched.
+    pub(crate) fn read_page(&self, offset: usize, dst: &mut [u8]) -> Result<usize, Error> {
+        let inode = &self.inode;
+        let len = dst.len().min(inode.size().saturating_sub(offset));
+        let mut done = 0;
+        while done < len {
+            let n = inode.read_at(offset + done, &mut dst[done..len], false)?;
+            if n == 0 {
+                break;
+            }
+            done += n;
+        }
+        Ok(done)
+    }
+}
+
 impl File {
     pub fn new(
         dcache: Arc<Dcache>,
@@ -217,6 +254,21 @@ impl File {
             open_flags: AtomicI32::new(access_mode as i32 | flags.bits()),
             offset: Mutex::new(0),
         })
+    }
+
+    #[cfg(paging)]
+    pub(crate) fn mapping_source(&self) -> Result<Arc<MappedFile>, Error> {
+        if self.type_() != InodeFileType::Regular {
+            return Err(code::ENODEV);
+        }
+        if !self.access_mode().is_readable() {
+            return Err(code::EACCES);
+        }
+        let inode = self.dcache.inode().clone();
+        Ok(Arc::new(MappedFile {
+            _filesystem: inode.fs(),
+            inode,
+        }))
     }
 
     pub fn dcache(&self) -> Arc<Dcache> {
