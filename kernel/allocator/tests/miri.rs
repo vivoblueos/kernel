@@ -338,6 +338,52 @@ fn slab_heap_cross_class_reallocate() {
     assert_eq!(heap.allocated(), 0);
 }
 
+// `realloc(p, SIZE_MAX)` has to fail and leave `p` alone. A size that does
+// not fit in a `Layout` must not reach `Layout::from_size_align_unchecked`.
+#[test]
+fn reallocate_unknown_align_rejects_sizes_beyond_isize_max() {
+    let small = layout(16, 8);
+
+    let mut arena = [MaybeUninit::uninit(); SMALL_ARENA_SIZE];
+    let mut tlsf: Tlsf<'_, u32, u32, 16, 16> = Tlsf::new();
+    tlsf.insert_free_block(&mut arena);
+    let pointer = tlsf.allocate(&small).expect("TLSF allocation failed");
+    for new_size in [usize::MAX, isize::MAX as usize] {
+        assert!(unsafe { tlsf.reallocate_unknown_align(pointer, new_size) }.is_none());
+    }
+    unsafe { tlsf.deallocate(pointer, small.align()) };
+    assert_eq!(tlsf.allocated(), 0);
+
+    static mut LLFF_ARENA: Arena<SMALL_ARENA_SIZE> =
+        Arena([const { MaybeUninit::uninit() }; SMALL_ARENA_SIZE]);
+    let mut llff = LlffHeap::from_slice(unsafe { static_arena(addr_of_mut!(LLFF_ARENA)) });
+    let pointer = llff
+        .allocate_first_fit(&small)
+        .expect("LLFF allocation failed");
+    for new_size in [usize::MAX, isize::MAX as usize] {
+        assert!(unsafe { llff.realloc_unknown_align(pointer, new_size) }.is_none());
+    }
+    unsafe { llff.deallocate(pointer, &small) };
+    assert_eq!(llff.allocated(), 0);
+
+    type TestHeap = SlabHeap<1, 1, 1, 1, 1, 1, 1, 1, 1, 1>;
+    let mut slab_arena = Arena([MaybeUninit::uninit(); LARGE_ARENA_SIZE]);
+    let slab_arena = &mut slab_arena.0[..];
+    let mut slab = TestHeap::new();
+    unsafe {
+        slab.init(
+            slab_arena.as_mut_ptr().expose_provenance(),
+            slab_arena.len(),
+        )
+    };
+    let pointer = slab.allocate(&small).expect("SlabHeap allocation failed");
+    for new_size in [usize::MAX, isize::MAX as usize] {
+        assert!(unsafe { slab.reallocate_unknown_align(pointer, new_size) }.is_none());
+    }
+    unsafe { slab.deallocate(pointer, &small) };
+    assert_eq!(slab.allocated(), 0);
+}
+
 #[cfg(allocator = "slab_dynamic")]
 #[test]
 fn dynamic_slab_heap_small_and_system_allocations() {
