@@ -385,6 +385,15 @@ impl Writer<'_> {
     /// Mark n bytes as written and advance the write index.
     pub fn push_done(&mut self, n: usize) {
         // trace!("  ringbuf: push {:?}", n);
+        let available = self
+            .push_bufs()
+            .into_iter()
+            .map(|(_, len)| len)
+            .sum::<usize>();
+        assert!(
+            n <= available,
+            "push_done called with {n} bytes, but only {available} bytes are available"
+        );
         let end = self.0.end.load(Ordering::Relaxed);
 
         // Ordering: write `end` last, with Release ordering.
@@ -827,6 +836,19 @@ mod tests {
                     1
                 });
             }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "push_done called with 1000 bytes")]
+    fn push_done_rejects_more_than_available() {
+        let mut b = [0; 4];
+        let rb = RingBuffer::new();
+        unsafe {
+            rb.init(b.as_mut_ptr(), b.len());
+            // The writer exposes only four bytes, so publishing 1000 would
+            // move the write index outside the ring buffer.
+            rb.writer().push_done(1000);
         }
     }
 
