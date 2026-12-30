@@ -17,7 +17,7 @@ use crate::{
     mm::{
         kernel_phys_to_virt,
         kernel_space::{KernelAddressSpace, HEAP_END, HEAP_START},
-        paging::{first_fit::FirstFitFrameAllocator, FrameStats},
+        paging::{frame::GlobalFrameAllocator, FrameStats},
         PhysicalAddress, KERNEL_VIRT_OFFSET,
     },
     sync::SpinLockIrq,
@@ -74,7 +74,7 @@ impl VmapState {
     // The mapper must undo partial mappings before returning an error.
     fn allocate(
         &self,
-        allocator: &FirstFitFrameAllocator,
+        allocator: &GlobalFrameAllocator,
         request: PageRequest,
         map: impl FnOnce(usize, usize) -> Result<(), &'static str>,
     ) -> Option<PageSpan> {
@@ -117,7 +117,7 @@ static VMAP: VmapState = VmapState::new();
 // No GlobalAlloc, TinyArc, Vec or heap mapping is used by this metadata pool.
 fn acquire_metadata(
     state: &VmapState,
-    allocator: &FirstFitFrameAllocator,
+    allocator: &GlobalFrameAllocator,
 ) -> Option<(*mut Mapping, usize)> {
     {
         let head = state.pool.lock();
@@ -164,7 +164,7 @@ fn acquire_metadata(
 /// that referenced its `Area`.
 unsafe fn release_metadata(
     state: &VmapState,
-    allocator: &FirstFitFrameAllocator,
+    allocator: &GlobalFrameAllocator,
     mapping: *mut Mapping,
 ) {
     // SAFETY: the caller guarantees `mapping` is a live slot whose `pool` field
@@ -223,7 +223,7 @@ unsafe fn release_metadata(
 #[must_use = "unpublished virtual mappings are rolled back on drop"]
 struct MappingReservation<'a> {
     state: &'a VmapState,
-    allocator: &'a FirstFitFrameAllocator,
+    allocator: &'a GlobalFrameAllocator,
     node: Option<NonNull<Mapping>>,
     reserved: bool,
     mapped: bool,
@@ -232,7 +232,7 @@ struct MappingReservation<'a> {
 impl<'a> MappingReservation<'a> {
     fn new(
         state: &'a VmapState,
-        allocator: &'a FirstFitFrameAllocator,
+        allocator: &'a GlobalFrameAllocator,
         pages: usize,
     ) -> Option<Self> {
         let (mapping, pool) = acquire_metadata(state, allocator)?;
@@ -315,15 +315,11 @@ pub struct VmapSource;
 // translations; both physical backing and descriptor storage are exclusively owned.
 unsafe impl PageSource for VmapSource {
     fn allocate(&self, request: PageRequest) -> Option<PageSpan> {
-        VMAP.allocate(
-            FirstFitFrameAllocator::instance(),
-            request,
-            |start, pages| {
-                KernelAddressSpace::get()
-                    .ok_or("kernel space not initialized")?
-                    .map_heap(start, pages)
-            },
-        )
+        VMAP.allocate(GlobalFrameAllocator::instance(), request, |start, pages| {
+            KernelAddressSpace::get()
+                .ok_or("kernel space not initialized")?
+                .map_heap(start, pages)
+        })
     }
 
     /// # Safety
@@ -357,13 +353,13 @@ unsafe impl PageSource for VmapSource {
         unsafe {
             release_metadata(
                 &VMAP,
-                FirstFitFrameAllocator::instance(),
+                GlobalFrameAllocator::instance(),
                 node.as_ptr().cast::<Mapping>(),
             );
         }
     }
     fn frame_stats(&self) -> FrameStats {
-        FirstFitFrameAllocator::instance()
+        GlobalFrameAllocator::instance()
             .frame_stats()
             .expect("frame allocator initialized")
     }
@@ -414,13 +410,16 @@ impl<P: PageSource> Drop for PendingPages<'_, P> {
 mod tests {
     use super::*;
     use crate as blueos;
-    use crate::mm::{
-        paging::{
-            first_fit::{tests::Fixture, FrameState},
-            mapper::{FrameInit, PageMapper},
-            PageFormat,
+    use crate::{
+        arch::page::PageEntry,
+        mm::{
+            paging::{
+                frame::{tests::Fixture, FrameState},
+                mapper::{FrameInit, PageMapper},
+                PageFormat,
+            },
+            CachePolicy, MemAttribute, MemFlags, MemType, VirtualAddress,
         },
-        CachePolicy, MemAttribute, MemFlags, MemType, VirtualAddress,
     };
     use blueos_test_macro::test;
     use core::cell::Cell;
@@ -430,12 +429,12 @@ mod tests {
         // Global VA/frame snapshots can change while other CPUs allocate or
         // release memory. Exercise the real rollback path with private state
         // and a small frame budget, without exhausting the kernel's frames.
-        for free in 2..crate::arch::page::PageEntry::LEVELS as usize + 4 {
-            let mut states = [FrameState::Reserved; 8];
-            states[..free].fill(FrameState::Free);
+        for free in 2..PageEntry::LEVELS as usize + 4 {
+            let mut states = [FrameState::RESERVED; 8];
+            states[..free].fill(FrameState::FREE);
             let fixture = Fixture::new(states);
             let allocator = fixture.frame_allocator();
-            let mut mapper = unsafe { PageMapper::<_>::create(allocator) }.unwrap();
+            let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();
             let before = allocator.frame_stats().unwrap();
             let state = VmapState::new();
             let mapped = Cell::new(false);
