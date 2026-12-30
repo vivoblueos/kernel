@@ -90,9 +90,9 @@ mod tests {
 
     #[test]
     fn user_stack_write_crosses_fragmented_frames_and_checks_bounds() {
-        let mut frames = [FrameState::Reserved; 16];
+        let mut frames = [FrameState::RESERVED; 16];
         for index in (0..16).step_by(2) {
-            frames[index] = FrameState::Free;
+            frames[index] = FrameState::FREE;
         }
         let fixture = Fixture::new(frames);
         let allocator = fixture.frame_allocator();
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn user_stack_startup_requires_an_initialized_stack() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let allocator = fixture.frame_allocator();
         let regions = RegionState::default();
         let mut state = UserPageTable::new(allocator).unwrap();
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn user_stack_kernel_writes_back_only_the_pages_they_touch() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let mut regions = RegionState::default();
         let mut state = UserPageTable::new(fixture.frame_allocator()).unwrap();
         let layout = regions.init_user_stack(TOP, 2 * P).unwrap();
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn user_stack_startup_encodes_arguments_environment_and_auxiliary_vector() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let allocator = fixture.frame_allocator();
         let mut regions = RegionState::default();
         let mut state = UserPageTable::new(allocator).unwrap();
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn user_stack_startup_copies_execfn_and_random_bytes() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let mut regions = RegionState::default();
         let mut state = UserPageTable::new(fixture.frame_allocator()).unwrap();
         regions.init_user_stack(TOP, P).unwrap();
@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn user_stack_startup_empty_tables_and_rebuild_clear_padding() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let mut regions = RegionState::default();
         let mut state = UserPageTable::new(fixture.frame_allocator()).unwrap();
         regions.init_user_stack(TOP, P).unwrap();
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn user_stack_startup_invalid_inputs_preserve_previous_image() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let mut regions = RegionState::default();
         let mut state = UserPageTable::new(fixture.frame_allocator()).unwrap();
         let layout = regions.init_user_stack(TOP, P).unwrap();
@@ -373,7 +373,7 @@ mod tests {
 
     #[test]
     fn user_stack_startup_exact_capacity_and_overflow_preserve_guard() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let mut regions = RegionState::default();
         let mut state = UserPageTable::new(fixture.frame_allocator()).unwrap();
         let layout = regions.init_user_stack(TOP, P).unwrap();

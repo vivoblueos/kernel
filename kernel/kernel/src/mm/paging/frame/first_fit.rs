@@ -28,20 +28,20 @@ impl FrameAlgorithm for FirstFit {
             base_pfn,
             first_free: states
                 .iter()
-                .position(|s| *s == FrameState::Free)
+                .position(|s| s.is_free())
                 .unwrap_or(states.len()),
         }
     }
 
-    fn allocate(
+    unsafe fn allocate(
         &mut self,
-        states: &[FrameState],
+        states: &mut [FrameState],
         count: usize,
         align_pages: usize,
     ) -> Option<usize> {
         let mut run = 0;
         for index in self.first_free..states.len() {
-            if states[index] != FrameState::Free {
+            if !states[index].is_free() {
                 run = 0;
                 continue;
             }
@@ -56,7 +56,7 @@ impl FrameAlgorithm for FirstFit {
                 if first == self.first_free {
                     self.first_free = states[end..]
                         .iter()
-                        .position(|s| *s == FrameState::Free)
+                        .position(|s| s.is_free())
                         .map_or(states.len(), |offset| end + offset);
                 }
                 return Some(first);
@@ -65,7 +65,7 @@ impl FrameAlgorithm for FirstFit {
         None
     }
 
-    fn release(&mut self, index: usize) {
+    unsafe fn release(&mut self, _: &mut [FrameState], index: usize) {
         self.first_free = self.first_free.min(index);
     }
 }

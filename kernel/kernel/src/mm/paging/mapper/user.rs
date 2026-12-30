@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn failed_fork_releases_partial_child_and_keeps_parent_writable() {
-        let fixture = Fixture::new([FrameState::Free; 32]);
+        let fixture = Fixture::new([FrameState::FREE; 32]);
         let allocator = fixture.frame_allocator();
         let mut parent = UserPageTable::new(allocator).unwrap();
         let mut child = UserPageTable::new(allocator).unwrap();
@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn last_cow_owner_can_write_without_a_spare_frame() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let allocator = fixture.frame_allocator();
         let mut parent = UserPageTable::new(allocator).unwrap();
         let mut child = UserPageTable::new(allocator).unwrap();
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn readonly_and_cow_leaves_have_distinct_write_semantics() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let allocator = fixture.frame_allocator();
         let mut parent = UserPageTable::new(allocator).unwrap();
         let mut child = UserPageTable::new(allocator).unwrap();

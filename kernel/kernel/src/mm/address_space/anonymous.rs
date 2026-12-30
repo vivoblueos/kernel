@@ -612,7 +612,7 @@ mod tests {
     #[test]
     fn anonymous_fault_oom_returns_allocated_tables() {
         use crate::mm::paging::frame::{tests::Fixture, FrameState};
-        let fixture = Fixture::new([FrameState::Free; 2]);
+        let fixture = Fixture::new([FrameState::FREE; 2]);
         let allocator = fixture.frame_allocator();
         let mut regions = RegionState::default();
         let mut state = UserPageTable::new(allocator).unwrap();

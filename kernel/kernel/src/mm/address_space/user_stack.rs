@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn user_stack_is_zeroed_guarded_and_owned() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let allocator = fixture.frame_allocator();
         let mut regions = RegionState::default();
         let mut state = UserPageTable::new(allocator).unwrap();
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn user_stack_rejects_invalid_layout_without_allocating() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let allocator = fixture.frame_allocator();
         let mut regions = RegionState::default();
         let before = allocator.frame_stats().unwrap();
@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn user_stack_reservation_does_not_allocate_backing() {
         for budget in 0..4 {
-            let fixture = Fixture::new([FrameState::Free; 16]);
+            let fixture = Fixture::new([FrameState::FREE; 16]);
             let allocator = fixture.frame_allocator();
             let mut regions = RegionState::default();
             let state = UserPageTable::new(allocator).unwrap();
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn user_stack_drop_preserves_unrelated_leaf_backing() {
-        let fixture = Fixture::new([FrameState::Free; 16]);
+        let fixture = Fixture::new([FrameState::FREE; 16]);
         let allocator = fixture.frame_allocator();
         let unrelated = allocator.alloc_zeroed_frame().unwrap();
         let mut regions = RegionState::default();

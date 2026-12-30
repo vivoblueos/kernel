@@ -430,8 +430,8 @@ mod tests {
         // release memory. Exercise the real rollback path with private state
         // and a small frame budget, without exhausting the kernel's frames.
         for free in 2..PageEntry::LEVELS as usize + 4 {
-            let mut states = [FrameState::Reserved; 8];
-            states[..free].fill(FrameState::Free);
+            let mut states = [FrameState::RESERVED; 8];
+            states[..free].fill(FrameState::FREE);
             let fixture = Fixture::new(states);
             let allocator = fixture.frame_allocator();
             let mut mapper = unsafe { PageMapper::<PageEntry>::create(allocator) }.unwrap();

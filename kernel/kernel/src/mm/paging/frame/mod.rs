@@ -19,7 +19,11 @@
 //! `alloc_zeroed_frame` before exposing a page to users. Guards return frames
 //! on drop; `into_raw` transfers ownership to a mapping's lifecycle manager.
 
+pub mod buddy;
 pub mod first_fit;
+mod state;
+
+pub use state::FrameState;
 
 use super::{FrameDeallocationError, FrameStats, FrameUsage};
 use crate::{
@@ -33,33 +37,39 @@ pub(crate) mod tests;
 const PHYS_BASE: usize = crate::boards::PHYS_DRAM_BASE as usize;
 const PAGE_SIZE: usize = <crate::arch::page::PageEntry as PageFormat>::PAGE_SIZE;
 const FRAME_COUNT: usize = crate::boards::PHYS_DRAM_SIZE as usize / PAGE_SIZE;
-static mut STATES: [FrameState; FRAME_COUNT] = [FrameState::Free; FRAME_COUNT];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum FrameState {
-    Free,
-    Reserved,
-    Allocated(u32),
-}
+static mut STATES: [FrameState; FRAME_COUNT] = [FrameState::FREE; FRAME_COUNT];
 
 /// Placement policy for a single physical frame pool. All calls run under
 /// the pool's IRQ-saving lock and must neither block nor allocate from the heap.
+/// Only metadata on free pages may be changed by a policy.
 pub trait FrameAlgorithm {
-    /// Indices in `states` are relative to the physical page number `base_pfn`.
+    /// Construct a movable policy. Indices are relative to `base_pfn`.
     fn new(base_pfn: usize, states: &[FrameState]) -> Self;
 
-    /// Select and remove a free run from the policy's index, returning its
-    /// first index. Alignment is absolute, in pages. Failure changes nothing.
-    fn allocate(
+    /// Build the free index after the policy reaches its final address.
+    ///
+    /// # Safety
+    /// Call once. The policy must stay in place while in use. Free frames
+    /// must be exclusive, writable direct-mapped RAM throughout membership.
+    unsafe fn init(&mut self, _states: &mut [FrameState]) {}
+
+    /// Remove an aligned run from the index, restoring its entries to `FrameState::FREE`.
+    /// Failure changes nothing. Alignment is absolute, in pages.
+    ///
+    /// # Safety
+    /// Use the initialized pool and its original, synchronized state array.
+    /// Count must be positive and alignment a power of two.
+    unsafe fn allocate(
         &mut self,
-        states: &[FrameState],
+        states: &mut [FrameState],
         count: usize,
         align_pages: usize,
     ) -> Option<usize>;
 
-    /// A frame's last reference was released. Make it available again.
-    fn release(&mut self, index: usize);
+    /// # Safety
+    /// Same pool as `init`. The page at `index` has just lost its final
+    /// reference and must be exclusively available for insertion.
+    unsafe fn release(&mut self, states: &mut [FrameState], index: usize);
 }
 
 struct AllocatorState<A> {
@@ -72,10 +82,10 @@ struct AllocatorState<A> {
 impl<A: FrameAlgorithm> AllocatorState<A> {
     fn new(base: usize, states: &'static mut [FrameState]) -> Self {
         let total = states.len();
-        let free = states.iter().filter(|s| **s == FrameState::Free).count();
+        let free = states.iter().filter(|s| s.is_free()).count();
         let reserved = states
             .iter()
-            .filter(|s| **s == FrameState::Reserved)
+            .filter(|s| **s == FrameState::RESERVED)
             .count();
         let allocated = total - reserved - free;
         Self {
@@ -100,7 +110,7 @@ impl<A: FrameAlgorithm> AllocatorState<A> {
     }
 }
 
-type DefaultAlgorithm = first_fit::FirstFit;
+type DefaultAlgorithm = buddy::BuddyAllocator;
 
 /// Serializes placement, frame ownership and accounting in one critical section.
 pub struct GlobalFrameAllocator<A = DefaultAlgorithm> {
@@ -146,7 +156,7 @@ impl GlobalFrameAllocator {
         }
         let size = states.len().checked_mul(page_size)?;
         let end = base.checked_add(size)?;
-        states.fill(FrameState::Reserved);
+        states.fill(FrameState::RESERVED);
         for region in regions.iter().filter(|r| !r.is_reserved) {
             let start = region.base.into_raw();
             let region_end = start.checked_add(region.size)?;
@@ -158,11 +168,14 @@ impl GlobalFrameAllocator {
             let first = (start - base).div_ceil(page_size);
             let last = (region_end - base) / page_size;
             if first < last {
-                states[first..last].fill(FrameState::Free);
+                states[first..last].fill(FrameState::FREE);
             }
         }
 
-        *state = Some(AllocatorState::new(base, states));
+        let pool = state.insert(AllocatorState::new(base, states));
+        // SAFETY: GLOBAL never moves or replaces this initialized pool.
+        // The caller guarantees exclusive direct-map access to free pages.
+        unsafe { pool.algorithm.init(pool.states) };
         Some(())
     }
 }
@@ -185,7 +198,7 @@ impl<A: FrameAlgorithm> GlobalFrameAllocator<A> {
         let mut largest = 0;
         let mut run = 0;
         for frame in state.states.iter() {
-            if *frame == FrameState::Free {
+            if frame.is_free() {
                 run += 1;
                 largest = largest.max(run);
             } else {
@@ -220,14 +233,15 @@ impl<A: FrameAlgorithm> GlobalFrameAllocator<A> {
             return None;
         }
         align_pages.checked_mul(PAGE_SIZE)?;
-        let first = state.algorithm.allocate(state.states, count, align_pages)?;
+        // SAFETY: the lock protects the initialized pool and its free index.
+        let first = unsafe { state.algorithm.allocate(state.states, count, align_pages)? };
         // A policy may choose placement, but cannot grant ownership of a
         // reserved or live page, even if its free index is inconsistent.
         let run = &mut state.states[first..first + count];
-        assert!(run.iter().all(|s| *s == FrameState::Free));
+        assert!(run.iter().all(|s| *s == FrameState::FREE));
         let address = state.base + first * PAGE_SIZE;
         assert_eq!(address / PAGE_SIZE % align_pages, 0);
-        run.fill(FrameState::Allocated(1));
+        run.fill(FrameState::allocated(1));
         state.stats.allocated += count;
         state.stats.free -= count;
         state.stats.peak_allocated = state.stats.peak_allocated.max(state.stats.allocated);
@@ -266,23 +280,15 @@ impl<A: FrameAlgorithm> GlobalFrameAllocator<A> {
             .filter(|end| count != 0 && *end <= state.states.len())
             .ok_or(FrameDeallocationError::InvalidRange)?;
         for frame in &state.states[first..end] {
-            match frame {
-                FrameState::Reserved => return Err(FrameDeallocationError::Reserved),
-                FrameState::Free => return Err(FrameDeallocationError::NotAllocated),
-                FrameState::Allocated(_) => {}
-            }
+            frame.validate_release()?;
         }
-        for (offset, frame) in state.states[first..end].iter_mut().enumerate() {
-            let FrameState::Allocated(references) = frame else {
-                unreachable!("validated allocated frame");
-            };
-            if *references == 1 {
-                *frame = FrameState::Free;
-                state.algorithm.release(first + offset);
+        for index in first..end {
+            if state.states[index].release() {
+                // SAFETY: the caller retired all users of this last reference.
+                // Only the locked policy can now access the page.
+                unsafe { state.algorithm.release(state.states, index) };
                 state.stats.allocated -= 1;
                 state.stats.free += 1;
-            } else {
-                *references -= 1;
             }
         }
         Ok(())
@@ -298,10 +304,11 @@ impl<A: FrameAlgorithm> GlobalFrameAllocator<A> {
         let Some(index) = state.index(frame) else {
             return false;
         };
-        matches!(state.states.get(index), Some(FrameState::Allocated(1)))
+        state.states.get(index) == Some(&FrameState::allocated(1))
     }
 
     /// Add one owner to a live frame shared by multiple mappings.
+    /// At 2^31 - 1 references, return `InvalidRange` without changing the count.
     pub(super) fn retain_frame(
         &self,
         frame: PhysicalAddress,
@@ -313,13 +320,11 @@ impl<A: FrameAlgorithm> GlobalFrameAllocator<A> {
         let index = state
             .index(frame)
             .ok_or(FrameDeallocationError::InvalidRange)?;
-        let Some(FrameState::Allocated(references)) = state.states.get_mut(index) else {
-            return Err(FrameDeallocationError::NotAllocated);
-        };
-        *references = references
-            .checked_add(1)
-            .ok_or(FrameDeallocationError::InvalidRange)?;
-        Ok(())
+        state
+            .states
+            .get_mut(index)
+            .ok_or(FrameDeallocationError::NotAllocated)?
+            .retain()
     }
 
     /// Allocate an owned run which is automatically released on failure paths.
