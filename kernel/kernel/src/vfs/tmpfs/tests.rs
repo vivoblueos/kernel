@@ -129,3 +129,20 @@ fn tmpfs_regular_file_read_write_and_growth() {
     assert_eq!(inode.read_at(6, &mut buf, false), Ok(0));
     assert_eq!(inode.inner.read().attr.size, 6);
 }
+
+#[test]
+fn tmpfs_failed_resize_preserves_file() {
+    let inode = TmpInode::new_file(&Weak::new(), 2, InodeMode::from(0o600), 0, 0);
+    assert_eq!(inode.write_at(0, b"abc", false), Ok(3));
+
+    // Exceed Vec's capacity limit without requesting a large allocation.
+    assert_eq!(inode.resize(usize::MAX), Err(code::ENOMEM));
+    assert_eq!(inode.size(), 3);
+    let mut buf = [0; 3];
+    assert_eq!(inode.read_at(0, &mut buf, false), Ok(3));
+    assert_eq!(&buf, b"abc");
+
+    assert_eq!(inode.resize(4), Ok(()));
+    assert_eq!(inode.read_at(3, &mut buf, false), Ok(1));
+    assert_eq!(buf[0], 0);
+}
