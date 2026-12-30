@@ -355,8 +355,7 @@ impl<
             if new_size <= block_size {
                 return Some(ptr);
             }
-            let new_layout =
-                unsafe { Layout::from_size_align_unchecked(new_size, mem::size_of::<usize>()) };
+            let new_layout = Layout::from_size_align(new_size, mem::size_of::<usize>()).ok()?;
             let new_ptr = self.allocate(&new_layout)?;
             unsafe { core::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_ptr(), block_size) };
             unsafe { self.deallocate(ptr, &new_layout) };
