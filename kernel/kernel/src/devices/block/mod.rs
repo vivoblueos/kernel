@@ -12,11 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{
-    devices::{Device, DeviceClass, DeviceId, DeviceManager},
-    sync::RwSpinLock,
-};
-use alloc::{string::String, sync::Arc, vec};
+use crate::devices::{io_lock::DeviceLock, Device, DeviceClass, DeviceId, DeviceManager};
+use alloc::{boxed::Box, string::String, sync::Arc, vec};
 use core::cmp::min;
 use embedded_io::{Error as IOError, ErrorKind};
 
@@ -87,7 +84,9 @@ pub trait ErrorType {
     type Error: embedded_io::Error;
 }
 
-pub trait BlockDriverOps: Send + Sync + ErrorType {
+/// The driver is owned by a DeviceLock. It moves between lock holders
+/// but is never shared directly.
+pub trait BlockDriverOps: Send + ErrorType {
     /// Gets the capacity of the block device, in 512 byte ([`SECTOR_SIZE`]) sectors.
     fn capacity(&self) -> u64;
     /// Get the sector size in bytes.
@@ -141,15 +140,13 @@ impl<H: Hal> BlockDriverOps for VirtIOBlk<H, SomeTransport<'static>> {
 pub fn init_virtio_block(
     driver: VirtIOBlk<VirtioHal, SomeTransport<'static>>,
 ) -> Result<(), ErrorKind> {
-    let block = Block::<BlockError<virtio_drivers::Error>, SECTOR_SIZE>::new(
-        VIRTUAL_STORAGE_NAME,
-        Arc::new(RwSpinLock::new(driver)),
-    )?;
+    let block =
+        Block::<BlockError<virtio_drivers::Error>, SECTOR_SIZE>::new(VIRTUAL_STORAGE_NAME, driver)?;
     DeviceManager::get().register_device(String::from(VIRTUAL_STORAGE_NAME), Arc::new(block))
 }
 
 pub struct Block<E: embedded_io::Error, const SECTOR_SIZE: usize> {
-    driver: Arc<RwSpinLock<dyn BlockDriverOps<Error = E>>>,
+    driver: Box<DeviceLock<dyn BlockDriverOps<Error = E>>>,
     name: String,
     total_size: u64, // in bytes
 }
@@ -157,15 +154,14 @@ pub struct Block<E: embedded_io::Error, const SECTOR_SIZE: usize> {
 impl<E: embedded_io::Error, const SECTOR_SIZE: usize> Block<E, SECTOR_SIZE> {
     pub fn new(
         name: &str,
-        driver: Arc<RwSpinLock<dyn BlockDriverOps<Error = E>>>,
+        driver: impl BlockDriverOps<Error = E> + 'static,
     ) -> Result<Self, ErrorKind> {
         let total_size = driver
-            .lock()
             .capacity()
             .checked_mul(SECTOR_SIZE as u64)
             .ok_or(ErrorKind::InvalidInput)?;
         Ok(Block {
-            driver,
+            driver: Box::new(DeviceLock::new(driver)),
             name: String::from(name),
             total_size,
         })
@@ -212,57 +208,34 @@ impl<E: embedded_io::Error, const SECTOR_SIZE: usize> Device for Block<E, SECTOR
             return Ok(0);
         }
         let mut data = &buf[..total_write_size];
-        let mut start_sector = (pos / SECTOR_SIZE as u64) as usize;
-        let sector_offset = (pos % SECTOR_SIZE as u64) as usize;
-
-        // 1. Write first sector
-        let mut write_size = min(SECTOR_SIZE - sector_offset, total_write_size);
-        let mut sector_buf = [0u8; SECTOR_SIZE];
-        if sector_offset != 0 || write_size != SECTOR_SIZE {
-            // If the content to be written cannot completely cover the sector, it needs to be read out first
-            self.driver
-                .lock()
-                .read_blocks(start_sector, &mut sector_buf)
-                .map_err(|e| IOError::kind(&e))?;
-        }
-        // Update the parts that need to be modified
-        sector_buf[sector_offset..sector_offset + write_size].copy_from_slice(&data[..write_size]);
-        // Write back to the modified sectors
-        self.driver
-            .lock()
-            .write_blocks(start_sector, &sector_buf)
-            .map_err(|e| IOError::kind(&e))?;
-        data = &data[write_size..];
-        start_sector += 1;
-        // 2. Write continuous sectors
-        let continuous_sectors = data.len() / SECTOR_SIZE;
-        if continuous_sectors != 0 {
-            write_size = SECTOR_SIZE * continuous_sectors;
-            let mut sector_buf = vec![0u8; write_size];
-            sector_buf[..write_size].copy_from_slice(&data[..write_size]);
-            // Write back to the modified sectors
-            self.driver
-                .lock()
-                .write_blocks(start_sector, &sector_buf)
-                .map_err(|e| IOError::kind(&e))?;
-            data = &data[write_size..];
-            start_sector += continuous_sectors;
-        }
-        // 3. Write last sector
-        write_size = data.len();
-        if write_size > 0 {
-            let mut sector_buf = [0u8; SECTOR_SIZE];
-            self.driver
-                .lock()
-                .read_blocks(start_sector, &mut sector_buf)
-                .map_err(|e| IOError::kind(&e))?;
-            // Update the parts that need to be modified
-            sector_buf[..write_size].copy_from_slice(&data[..write_size]);
-            // Write back to the modified sectors
-            self.driver
-                .lock()
-                .write_blocks(start_sector, &sector_buf)
-                .map_err(|e| IOError::kind(&e))?;
+        let mut sector = (pos / SECTOR_SIZE as u64) as usize;
+        let mut offset = (pos % SECTOR_SIZE as u64) as usize;
+        // Serialize the entire request. Dropping the guard between the read
+        // and write of a partial sector could lose an adjacent writer's data.
+        let mut driver = self.driver.lock();
+        while !data.is_empty() {
+            if offset == 0 && data.len() >= SECTOR_SIZE {
+                let count = data.len() / SECTOR_SIZE;
+                let (full, tail) = data.split_at(count * SECTOR_SIZE);
+                driver
+                    .write_blocks(sector, full)
+                    .map_err(|e| IOError::kind(&e))?;
+                sector += count;
+                data = tail;
+            } else {
+                let mut block = [0; SECTOR_SIZE];
+                let len = min(SECTOR_SIZE - offset, data.len());
+                driver
+                    .read_blocks(sector, &mut block)
+                    .map_err(|e| IOError::kind(&e))?;
+                block[offset..offset + len].copy_from_slice(&data[..len]);
+                driver
+                    .write_blocks(sector, &block)
+                    .map_err(|e| IOError::kind(&e))?;
+                sector += 1;
+                offset = 0;
+                data = &data[len..];
+            }
         }
         Ok(total_write_size)
     }
@@ -329,8 +302,69 @@ mod block_tests {
     }
 
     #[test]
+    fn partial_writes_preserve_adjacent_bytes() {
+        use crate::{scheduler, sync, thread, time::Tick};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Ram {
+            bytes: [u8; 4],
+            start: core::cell::Cell<Option<Arc<AtomicUsize>>>,
+        }
+        impl ErrorType for Ram {
+            type Error = TestError;
+        }
+        impl BlockDriverOps for Ram {
+            fn capacity(&self) -> u64 {
+                1
+            }
+            fn sector_size(&self) -> u16 {
+                4
+            }
+            fn read_blocks(&mut self, i: usize, buf: &mut [u8]) -> Result<(), Self::Error> {
+                assert_eq!(i, 0);
+                buf.copy_from_slice(&self.bytes);
+                if let Some(start) = self.start.take() {
+                    // Let the peer queue its write while the first snapshot is live.
+                    start.store(1, Ordering::Release);
+                    sync::wake(&start);
+                    scheduler::suspend_me_for::<()>(Tick(2), None);
+                }
+                Ok(())
+            }
+            fn write_blocks(&mut self, i: usize, buf: &[u8]) -> Result<(), Self::Error> {
+                assert_eq!(i, 0);
+                self.bytes.copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+        let start = Arc::new(AtomicUsize::new(0));
+        let ram = Ram {
+            bytes: [0; 4],
+            start: core::cell::Cell::new(Some(start.clone())),
+        };
+        let block = Arc::new(Block::<TestError, 4>::new("ram", ram).unwrap());
+        let peer = block.clone();
+        let done = Arc::new(AtomicUsize::new(0));
+        let finished = done.clone();
+        thread::spawn(move || {
+            sync::wait_until(1, &start);
+            assert_eq!(peer.write(1, &[2], false), Ok(1));
+            finished.store(1, Ordering::Release);
+            sync::wake(&finished);
+        })
+        .unwrap();
+        assert_eq!(block.write(0, &[1], false), Ok(1));
+        sync::wait_until(1, &done);
+        let mut bytes = [0; 4];
+        assert_eq!(block.read(0, &mut bytes, false), Ok(4));
+        assert_eq!(bytes, [1, 2, 0, 0]);
+    }
+
+    #[test]
     fn test_block_new_rejects_total_size_overflow() {
-        let driver = Arc::new(RwSpinLock::new(CapacityDriver(u64::MAX)));
+        let driver = CapacityDriver(u64::MAX);
         let result = Block::<TestError, 2>::new("overflow", driver);
         assert_eq!(result.err(), Some(ErrorKind::InvalidInput));
     }
