@@ -15,6 +15,7 @@
 use crate::{
     devices::{Device, DeviceManager},
     error::{code, Error},
+    sync::{SpinLock, SpinLockGuard},
     vfs::{
         dcache::Dcache,
         dirent::DirBufferReader,
@@ -33,6 +34,7 @@ use alloc::{
 };
 use blueos_infra::no_let_underscore::IgnoreResult;
 use core::{
+    mem::ManuallyDrop,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -40,7 +42,7 @@ use delegate::delegate;
 use embedded_io::ErrorKind;
 use fatfs::{DefaultTimeProvider, IoBase, LossyOemCpConverter, Read, Seek, SeekFrom, Write};
 use log::{debug, error, info, trace, warn};
-use spin::{mutex::Mutex, MutexGuard, RwLock};
+use spin::RwLock;
 
 static MAGIC: usize = 0x16914836;
 const ROOT_INO: InodeNo = 1;
@@ -110,7 +112,7 @@ impl FatFileSystem {
         });
         let wrapper = Box::new(InternalFsWrapper {
             fs: Box::leak(internal_fs),
-            lock: Arc::new(Mutex::new(())),
+            lock: Arc::new(SpinLock::new(())),
         });
         let internal_fs_wrapper: &'static InternalFsWrapper = Box::leak(wrapper);
         let (internal_fs, _) = internal_fs_wrapper.get();
@@ -280,7 +282,7 @@ impl FileSystem for FatFileSystem {
     }
 
     fn sync(&self) -> Result<(), Error> {
-        let (internal_fs, _) = get_internal_fs_with_guard(&self.device_name);
+        let (internal_fs, _guard) = get_internal_fs_with_guard(&self.device_name);
         internal_fs.flush_fs_info()?;
         Ok(())
     }
@@ -471,7 +473,7 @@ impl FatInode {
         }
         // Delete the on-disk FAT entry, then sync the in-memory cache.
         {
-            let (internal_dir, _) = dir.internal_dir.get();
+            let (internal_dir, _guard) = dir.internal_dir.get();
             internal_dir.remove(new_name)?;
         }
         dir.remove(new_name);
@@ -541,8 +543,10 @@ impl InodeOps for FatInode {
         if dir.find(name).is_some() {
             return Err(code::EEXIST);
         }
+        // Not to be the last reference dropped under the lock below.
+        let fs = self.fs.upgrade().ok_or(code::EAGAIN)?;
         let inode = {
-            let (internal_dir, _) = dir.internal_dir.get();
+            let (internal_dir, _guard) = dir.internal_dir.get();
             match type_ {
                 InodeFileType::Directory => {
                     // Check: The dir should not exist
@@ -551,7 +555,7 @@ impl InodeOps for FatInode {
                     FatInode::new_dir(
                         name,
                         &self.fs,
-                        self.fs.upgrade().unwrap().alloc_inode_no(),
+                        fs.alloc_inode_no(),
                         mode,
                         0,
                         0,
@@ -566,7 +570,7 @@ impl InodeOps for FatInode {
                     FatInode::new_file(
                         name,
                         &self.fs,
-                        self.fs.upgrade().unwrap().alloc_inode_no(),
+                        fs.alloc_inode_no(),
                         mode,
                         0,
                         0,
@@ -600,12 +604,12 @@ impl InodeOps for FatInode {
         #[cfg(debug)]
         {
             let inner = self.inner.read();
-            let (file, _) = inner.as_file().ok_or(code::EIO)?.internal_file.get();
+            let (file, _guard) = inner.as_file().ok_or(code::EIO)?.internal_file.get();
             let file = file.as_ref().ok_or(code::EIO)?;
             assert_eq!(file.size().unwrap(), inner.attr.size.try_into().unwrap());
         }
         let mut inner = self.inner.write();
-        let (file, _) = inner
+        let (file, _guard) = inner
             .as_file_mut()
             .ok_or(code::EIO)?
             .internal_file
@@ -636,7 +640,7 @@ impl InodeOps for FatInode {
         }
         let (write_size, new_size, extents) = {
             let mut inner = self.inner.write();
-            let (file, _) = inner
+            let (file, _guard) = inner
                 .as_file_mut()
                 .ok_or(code::EIO)?
                 .internal_file
@@ -695,7 +699,7 @@ impl InodeOps for FatInode {
             return Err(code::EPERM);
         }
         {
-            let (internal_dir, _) = dir.internal_dir.get();
+            let (internal_dir, _guard) = dir.internal_dir.get();
             internal_dir.remove(name)?;
         }
         dir.remove(name);
@@ -720,7 +724,7 @@ impl InodeOps for FatInode {
             return Err(code::ENOTDIR);
         }
         {
-            let (internal_dir, _) = dir.internal_dir.get();
+            let (internal_dir, _guard) = dir.internal_dir.get();
             internal_dir.remove(name)?;
         }
         dir.remove(name);
@@ -768,7 +772,7 @@ impl InodeOps for FatInode {
             let (internal_dir, guard) = dir.internal_dir.get();
             if let Err(error) = internal_dir.rename(old_name, internal_dir, new_name) {
                 if is_file {
-                    child_inner
+                    *child_inner
                         .as_file_mut()
                         .ok_or(code::EIO)?
                         .internal_file
@@ -779,7 +783,7 @@ impl InodeOps for FatInode {
             if is_file {
                 match internal_dir.open_file(new_name) {
                     Ok(file) => {
-                        child_inner
+                        *child_inner
                             .as_file_mut()
                             .ok_or(code::EIO)?
                             .internal_file
@@ -789,7 +793,7 @@ impl InodeOps for FatInode {
                         internal_dir
                             .rename(new_name, internal_dir, old_name)
                             .ignore_result();
-                        child_inner
+                        *child_inner
                             .as_file_mut()
                             .ok_or(code::EIO)?
                             .internal_file
@@ -826,7 +830,7 @@ impl InodeOps for FatInode {
         let target_internal = &target_dir.internal_dir.content;
         if let Err(error) = source_internal.rename(old_name, target_internal, new_name) {
             if is_file {
-                child_inner
+                *child_inner
                     .as_file_mut()
                     .ok_or(code::EIO)?
                     .internal_file
@@ -837,7 +841,7 @@ impl InodeOps for FatInode {
         if is_file {
             match target_internal.open_file(new_name) {
                 Ok(file) => {
-                    child_inner
+                    *child_inner
                         .as_file_mut()
                         .ok_or(code::EIO)?
                         .internal_file
@@ -847,7 +851,7 @@ impl InodeOps for FatInode {
                     target_internal
                         .rename(new_name, source_internal, old_name)
                         .ignore_result();
-                    child_inner
+                    *child_inner
                         .as_file_mut()
                         .ok_or(code::EIO)?
                         .internal_file
@@ -934,7 +938,7 @@ impl InodeOps for FatInode {
         }
         let (new_size, extents) = {
             let mut inner = self.inner.write();
-            let (file, _) = inner
+            let (file, _guard) = inner
                 .as_file_mut()
                 .ok_or(code::EIO)?
                 .internal_file
@@ -996,7 +1000,7 @@ impl InodeOps for FatInode {
             return Err(code::ENOTSUP);
         }
         let mut inner = self.inner.write();
-        let (file, _) = inner
+        let (file, _guard) = inner
             .as_file_mut()
             .ok_or(code::EIO)?
             .internal_file
@@ -1047,7 +1051,7 @@ impl core::fmt::Debug for FatInode {
 
 struct InternalFsWrapper {
     fs: &'static fatfs::FileSystem<FatStorage>,
-    lock: Arc<Mutex<()>>,
+    lock: Arc<SpinLock<()>>,
 }
 
 impl Drop for InternalFsWrapper {
@@ -1060,13 +1064,18 @@ impl Drop for InternalFsWrapper {
 }
 
 impl InternalFsWrapper {
-    fn get(&self) -> (&'static fatfs::FileSystem<FatStorage>, MutexGuard<'_, ()>) {
+    fn get(
+        &self,
+    ) -> (
+        &'static fatfs::FileSystem<FatStorage>,
+        SpinLockGuard<'_, ()>,
+    ) {
         (self.fs, self.lock.lock())
     }
 
     fn wrap<T>(&self, content: T) -> InternalFsLock<T> {
         InternalFsLock {
-            content,
+            content: ManuallyDrop::new(content),
             lock: self.lock.clone(),
         }
     }
@@ -1077,24 +1086,35 @@ static INTERNAL_FS_INSTANCES: RwLock<BTreeMap<String, &'static InternalFsWrapper
 
 fn get_internal_fs_with_guard(
     name: &String,
-) -> (&'static fatfs::FileSystem<FatStorage>, MutexGuard<'_, ()>) {
+) -> (
+    &'static fatfs::FileSystem<FatStorage>,
+    SpinLockGuard<'_, ()>,
+) {
     let internal_fs_wrapper: &'static InternalFsWrapper =
         INTERNAL_FS_INSTANCES.read().get(name).unwrap();
     internal_fs_wrapper.get()
 }
 
-#[derive(Debug)]
 struct InternalFsLock<T> {
-    content: T,
-    lock: Arc<Mutex<()>>,
+    content: ManuallyDrop<T>,
+    lock: Arc<SpinLock<()>>,
+}
+
+// Dropping a `File`, or a `Dir` that is not the root, writes to the disk.
+impl<T> Drop for InternalFsLock<T> {
+    fn drop(&mut self) {
+        let _guard = self.lock.lock();
+        // SAFETY: `content` is not used after this.
+        unsafe { ManuallyDrop::drop(&mut self.content) };
+    }
 }
 
 impl<T> InternalFsLock<T> {
-    fn get(&self) -> (&T, MutexGuard<'_, ()>) {
+    fn get(&self) -> (&T, SpinLockGuard<'_, ()>) {
         (&self.content, self.lock.lock())
     }
 
-    fn get_mut(&mut self) -> (&mut T, MutexGuard<'_, ()>) {
+    fn get_mut(&mut self) -> (&mut T, SpinLockGuard<'_, ()>) {
         (&mut self.content, self.lock.lock())
     }
 }
