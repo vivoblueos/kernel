@@ -14,7 +14,10 @@
 
 //! Private anonymous and file mappings, heap growth, and user fault dispatch.
 
-use super::{AddressSpace, AddressSpaceState, Backing, PageEntry, Vma};
+use super::{
+    vma::{MemoryBackend, Vma},
+    AddressSpace, AddressSpaceState, PageEntry,
+};
 use crate::{
     arch::mmu::flush_tlb_all_inner_shareable,
     error,
@@ -54,7 +57,7 @@ impl AddressSpace {
             },
             len,
             flags,
-            Backing::Anonymous,
+            MemoryBackend::Anonymous,
         )
     }
 
@@ -63,7 +66,7 @@ impl AddressSpace {
         placement: Placement,
         len: usize,
         flags: MemFlags,
-        backing: Backing,
+        backing: MemoryBackend,
     ) -> Result<Vma, error::Error> {
         validate_private_flags(flags)?;
         let page = PageEntry::PAGE_SIZE;
@@ -71,7 +74,7 @@ impl AddressSpace {
             return Err(error::code::EINVAL);
         }
         #[cfg(enable_vfs)]
-        if let Backing::File { offset, .. } = &backing
+        if let MemoryBackend::File { offset, .. } = &backing
             && (!offset.is_multiple_of(page) || offset.checked_add(len).is_none())
         {
             return Err(error::code::EINVAL);
@@ -103,7 +106,7 @@ impl AddressSpace {
                 .ok_or(error::code::ENOMEM)?,
         };
         let mut vma = Vma::new(start, start + len, flags)?;
-        vma.backing = backing;
+        vma.backend = backing;
         state.vmas.insert(start, vma.clone());
         Ok(vma)
     }
@@ -218,7 +221,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 return old;
             }
             if let Some(vma) = self.vmas.get(&self.heap_start) {
-                if vma.backing != Backing::Anonymous || vma.end() != old_end {
+                if vma.backend != MemoryBackend::Anonymous || vma.end() != old_end {
                     return old;
                 }
                 if self
@@ -238,7 +241,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 ) else {
                     return old;
                 };
-                vma.backing = Backing::Anonymous;
+                vma.backend = MemoryBackend::Anonymous;
                 self.vmas.insert(self.heap_start, vma);
             }
         } else if new_end < old_end {
@@ -315,7 +318,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         );
         if overlaps
             .iter()
-            .any(|(_, vma)| vma.backing == Backing::Reserved)
+            .any(|(_, vma)| vma.backend == MemoryBackend::Reserved)
         {
             return Err(error::code::EINVAL);
         }
@@ -346,7 +349,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             if vma.end() > end {
                 let mut right = vma;
                 #[cfg(enable_vfs)]
-                if let Backing::File { offset, .. } = &mut right.backing {
+                if let MemoryBackend::File { offset, .. } = &mut right.backend {
                     *offset += end - vstart;
                 }
                 right.set_start(end)?;
@@ -421,7 +424,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             self.stack_pages.push(base);
             return Ok(FaultAction::Resolved);
         }
-        if vma.backing == Backing::Reserved {
+        if vma.backend == MemoryBackend::Reserved {
             return Err(UserFaultError::Unsupported);
         }
         if self.mapper.translate(base).is_some() {
@@ -508,6 +511,8 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
 #[cfg(test)]
 mod tests {
+    use crate::mm::address_space::vma::MemoryBackend;
+
     use super::*;
     use blueos_test_macro::test;
 
@@ -612,7 +617,7 @@ mod tests {
         let mut state = AddressSpaceState::new(allocator).unwrap();
         let p = PageEntry::PAGE_SIZE;
         let mut vma = Vma::new(p, 2 * p, MemFlags::USER | MemFlags::READ).unwrap();
-        vma.backing = Backing::Anonymous;
+        vma.backend = MemoryBackend::Anonymous;
         state.vmas.insert(p, vma);
         let free = allocator.frame_stats().unwrap().free;
         assert_eq!(
