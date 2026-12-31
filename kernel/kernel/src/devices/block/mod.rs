@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(any(ramdisk, test))]
+pub(crate) mod ramdisk;
+
 use crate::{
     devices::{Device, DeviceClass, DeviceId, DeviceManager},
     sync::RwSpinLock,
@@ -88,6 +91,11 @@ pub trait ErrorType {
 }
 
 pub trait BlockDriverOps: Send + Sync + ErrorType {
+    /// Device number exposed by stat. Zero denotes an unassigned number.
+    fn id(&self) -> DeviceId {
+        DeviceId::new(0, 0)
+    }
+
     /// Gets the capacity of the block device, in 512 byte ([`SECTOR_SIZE`]) sectors.
     fn capacity(&self) -> u64;
     /// Get the sector size in bytes.
@@ -182,7 +190,7 @@ impl<E: embedded_io::Error, const SECTOR_SIZE: usize> Device for Block<E, SECTOR
     }
 
     fn id(&self) -> DeviceId {
-        todo!()
+        self.driver.lock().id()
     }
 
     fn read(&self, pos: u64, buf: &mut [u8], _is_nonblocking: bool) -> Result<usize, ErrorKind> {

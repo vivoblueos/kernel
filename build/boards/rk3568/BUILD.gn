@@ -49,6 +49,9 @@ blueos_board("rk3568") {
     ]
   }
 
-  default = [ "//shell" ]
+  default = [
+    "//kernel/kernel:boot_rootfs",
+    "//shell",
+  ]
   check_all = []
 }

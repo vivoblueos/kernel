@@ -29,6 +29,9 @@ use heapless::Vec;
 
 const MAX_REGIONS: usize = 128;
 
+pub(crate) type MemoryRegions = Vec<MemoryRegion, MAX_REGIONS>;
+
+#[derive(Debug)]
 pub enum MemoryBank {
     MMIO((PhysicalAddress, PhysicalAddress)),
     RAM((PhysicalAddress, PhysicalAddress)),
@@ -48,9 +51,7 @@ pub struct MemoryRegion {
 ///
 /// Returned regions are sorted and disjoint. Available RAM excludes the boot
 /// image, boot data and MMIO, so consumers can use each region directly.
-pub fn create_memory_region_from_memory_bank(
-    banks: &[MemoryBank],
-) -> Vec<MemoryRegion, MAX_REGIONS> {
+pub fn create_memory_region_from_memory_bank(banks: &[MemoryBank]) -> MemoryRegions {
     let mut all_regions = Vec::new();
     let mut push = |r: MemoryRegion| {
         if r.size > 0 {
