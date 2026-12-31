@@ -63,7 +63,7 @@ pub struct FatFileSystem {
     is_mounted: AtomicBool,
     fat_type: &'static str,
     next_inode_no: AtomicUsize,
-    device_name: String,
+    internal_fs: Arc<InternalFsWrapper>,
 }
 
 // SAFETY: fatfs::FileSystem/Dir/File is not thread-safe, but we use a global lock to ensure safety when calling its function
@@ -71,6 +71,7 @@ unsafe impl Send for FatFileSystem {}
 unsafe impl Sync for FatFileSystem {}
 unsafe impl Send for FatInode {}
 unsafe impl Sync for FatInode {}
+unsafe impl Send for InternalFsWrapper {}
 unsafe impl Sync for InternalFsWrapper {}
 
 impl FatFileSystem {
@@ -81,7 +82,12 @@ impl FatFileSystem {
     }
 
     pub fn new(device_name: &str) -> Result<Arc<Self>, Error> {
-        if INTERNAL_FS_INSTANCES.read().contains_key(device_name) {
+        // An unmounted file system is still in use while one of its files is open.
+        if INTERNAL_FS_INSTANCES
+            .read()
+            .get(device_name)
+            .is_some_and(|fs| fs.strong_count() > 0)
+        {
             error!("[FatFileSystem] A file system on the same device already exists.");
             return Err(code::EAGAIN);
         }
@@ -108,11 +114,10 @@ impl FatFileSystem {
                 }
             }
         });
-        let wrapper = Box::new(InternalFsWrapper {
+        let internal_fs_wrapper = Arc::new(InternalFsWrapper {
             fs: Box::leak(internal_fs),
-            lock: Arc::new(Mutex::new(())),
+            lock: Mutex::new(()),
         });
-        let internal_fs_wrapper: &'static InternalFsWrapper = Box::leak(wrapper);
         let (internal_fs, _) = internal_fs_wrapper.get();
         let cluster_size = internal_fs.cluster_size();
         let total_clusters = internal_fs.total_clusters();
@@ -162,12 +167,13 @@ impl FatFileSystem {
                     fatfs::FatType::Fat32 => TYPE_FAT_32,
                 },
                 next_inode_no: AtomicUsize::new(ROOT_INO),
-                device_name: String::from(device_name),
+                internal_fs: internal_fs_wrapper.clone(),
             }
         });
-        INTERNAL_FS_INSTANCES
-            .write()
-            .insert(String::from(device_name), internal_fs_wrapper);
+        INTERNAL_FS_INSTANCES.write().insert(
+            String::from(device_name),
+            Arc::downgrade(&internal_fs_wrapper),
+        );
         Ok(fs)
     }
 
@@ -249,7 +255,7 @@ impl FatFileSystem {
 
     pub fn build_root_dcache(&self, root_dcache: Arc<Dcache>) -> Result<(), Error> {
         // Build the dcache tree based on the data stored on disk
-        let (internal_fs, guard) = get_internal_fs_with_guard(&self.device_name);
+        let (internal_fs, guard) = self.internal_fs.get();
         let root_dir = internal_fs.root_dir();
         drop(guard);
         debug!("[FatFileSystem] build FatInode tree start");
@@ -280,7 +286,7 @@ impl FileSystem for FatFileSystem {
     }
 
     fn sync(&self) -> Result<(), Error> {
-        let (internal_fs, _) = get_internal_fs_with_guard(&self.device_name);
+        let (internal_fs, _) = self.internal_fs.get();
         internal_fs.flush_fs_info()?;
         Ok(())
     }
@@ -295,18 +301,6 @@ impl FileSystem for FatFileSystem {
 
     fn fs_type(&self) -> &str {
         self.fat_type
-    }
-}
-
-impl Drop for FatFileSystem {
-    fn drop(&mut self) {
-        trace!("[FatFileSystem] drop");
-        let internal_fs = INTERNAL_FS_INSTANCES.write().remove(&self.device_name);
-        if let Some(internal_fs) = internal_fs {
-            let internal_fs =
-                unsafe { Box::from_raw(internal_fs as *const _ as *mut InternalFsWrapper) };
-            drop(internal_fs);
-        }
     }
 }
 
@@ -385,10 +379,7 @@ impl FatInode {
         parent: &Weak<FatInode>,
         internal_file: File,
     ) -> Result<Arc<Self>, Error> {
-        let internal_fs_wrapper: &'static InternalFsWrapper = INTERNAL_FS_INSTANCES
-            .read()
-            .get(&fs.clone().upgrade().unwrap().device_name)
-            .unwrap();
+        let internal_fs_wrapper = fs.upgrade().unwrap().internal_fs.clone();
         Ok(Arc::new_cyclic(|weak_inode| {
             let mut attr = InodeAttr::new(
                 inode_no,
@@ -423,10 +414,7 @@ impl FatInode {
         parent: &Weak<FatInode>,
         internal_dir: Dir,
     ) -> Result<Arc<Self>, Error> {
-        let internal_fs_wrapper: &'static InternalFsWrapper = INTERNAL_FS_INSTANCES
-            .read()
-            .get(&fs.clone().upgrade().unwrap().device_name)
-            .unwrap();
+        let internal_fs_wrapper = fs.upgrade().unwrap().internal_fs.clone();
         Ok(Arc::new_cyclic(|weak_inode| Self {
             inner: RwLock::new(InnerNode {
                 attr: InodeAttr::new(
@@ -1045,9 +1033,11 @@ impl core::fmt::Debug for FatInode {
     }
 }
 
+/// Owns the `fatfs::FileSystem`. `FatFileSystem` and every `File` and `Dir`
+/// that borrows from it hold an `Arc` of this, and the last one frees it.
 struct InternalFsWrapper {
     fs: &'static fatfs::FileSystem<FatStorage>,
-    lock: Arc<Mutex<()>>,
+    lock: Mutex<()>,
 }
 
 impl Drop for InternalFsWrapper {
@@ -1064,38 +1054,31 @@ impl InternalFsWrapper {
         (self.fs, self.lock.lock())
     }
 
-    fn wrap<T>(&self, content: T) -> InternalFsLock<T> {
+    fn wrap<T>(self: &Arc<Self>, content: T) -> InternalFsLock<T> {
         InternalFsLock {
             content,
-            lock: self.lock.clone(),
+            internal_fs: self.clone(),
         }
     }
 }
 
-static INTERNAL_FS_INSTANCES: RwLock<BTreeMap<String, &'static InternalFsWrapper>> =
+static INTERNAL_FS_INSTANCES: RwLock<BTreeMap<String, Weak<InternalFsWrapper>>> =
     RwLock::new(BTreeMap::new());
 
-fn get_internal_fs_with_guard(
-    name: &String,
-) -> (&'static fatfs::FileSystem<FatStorage>, MutexGuard<'_, ()>) {
-    let internal_fs_wrapper: &'static InternalFsWrapper =
-        INTERNAL_FS_INSTANCES.read().get(name).unwrap();
-    internal_fs_wrapper.get()
-}
-
-#[derive(Debug)]
 struct InternalFsLock<T> {
+    // Borrows from `internal_fs`. Fields drop in declaration order, so this is
+    // dropped before the file system can be freed.
     content: T,
-    lock: Arc<Mutex<()>>,
+    internal_fs: Arc<InternalFsWrapper>,
 }
 
 impl<T> InternalFsLock<T> {
     fn get(&self) -> (&T, MutexGuard<'_, ()>) {
-        (&self.content, self.lock.lock())
+        (&self.content, self.internal_fs.lock.lock())
     }
 
     fn get_mut(&mut self) -> (&mut T, MutexGuard<'_, ()>) {
-        (&mut self.content, self.lock.lock())
+        (&mut self.content, self.internal_fs.lock.lock())
     }
 }
 

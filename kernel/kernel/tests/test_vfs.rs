@@ -517,6 +517,40 @@ fn test_fatfs_mount_unmount() {
     close(fd);
 }
 
+// The open file keeps the unmounted file system alive, so the device can only
+// be mounted again after the file is closed.
+#[cfg(all(virtio, fatfs))]
+#[test]
+fn test_fatfs_unmount_with_open_file() {
+    let mount_fat = || {
+        mount(
+            c"virt-storage".as_ptr(),
+            c"/fat".as_ptr(),
+            c"fatfs".as_ptr(),
+            0,
+            core::ptr::null(),
+        )
+    };
+    let path = c"/fat/open.txt".as_ptr();
+    let data = b"written after umount";
+
+    let fd = open(path, O_CREAT | O_RDWR, 0o644);
+    assert!(fd >= 0);
+    assert_eq!(umount(c"/fat".as_ptr()), 0);
+    assert!(mount_fat() < 0);
+    assert_eq!(write(fd, data.as_ptr(), data.len()), data.len() as isize);
+    assert_eq!(close(fd), 0);
+
+    assert_eq!(mount_fat(), 0);
+    let fd = open(path, O_RDONLY, 0);
+    assert!(fd >= 0);
+    let mut buf = [0u8; 32];
+    assert_eq!(read(fd, buf.as_mut_ptr(), buf.len()), data.len() as isize);
+    assert_eq!(&buf[..data.len()], data);
+    assert_eq!(close(fd), 0);
+    assert_eq!(unlink(path), 0);
+}
+
 #[cfg(procfs)]
 #[test]
 fn test_procfs_reject_creation() {
