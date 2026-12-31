@@ -66,6 +66,10 @@ pub(crate) enum UserFaultError {
     AccessDenied,
     Unsupported,
     OutOfMemory,
+    #[cfg(enable_vfs)]
+    BeyondEof,
+    #[cfg(enable_vfs)]
+    FileIo,
 }
 
 #[cfg(all(paging, enable_process))]
