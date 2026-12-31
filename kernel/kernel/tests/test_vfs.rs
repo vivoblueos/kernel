@@ -517,6 +517,54 @@ fn test_fatfs_mount_unmount() {
     close(fd);
 }
 
+// Different files share the state of the file system, which only its lock protects.
+#[cfg(all(virtio, fatfs))]
+#[test]
+fn test_fatfs_concurrent_files() {
+    static READY: AtomicUsize = AtomicUsize::new(0);
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    fn write_and_read(path: &CStr, byte: u8) {
+        let fd = open(path.as_ptr(), O_CREAT | O_RDWR, 0o644);
+        assert!(fd >= 0);
+        let data = [byte; 64];
+        // Start together, so that the two threads overlap.
+        READY.fetch_add(1, Ordering::AcqRel);
+        while READY.load(Ordering::Acquire) < 2 {
+            scheduler::yield_me();
+        }
+        for _ in 0..200 {
+            assert_eq!(lseek(fd, 0, SEEK_SET), 0);
+            assert_eq!(write(fd, data.as_ptr(), data.len()), data.len() as isize);
+            let mut buf = [0u8; 64];
+            assert_eq!(lseek(fd, 0, SEEK_SET), 0);
+            assert_eq!(read(fd, buf.as_mut_ptr(), buf.len()), buf.len() as isize);
+            assert_eq!(buf, data);
+        }
+        assert_eq!(close(fd), 0);
+    }
+
+    let t = ThreadBuilder::new(Entry::Closure(Box::new(|| {
+        write_and_read(c"/fat/thread.txt", b't');
+        DONE.store(1, Ordering::Release);
+    })))
+    .build();
+    // File descriptors belong to the process.
+    #[cfg(enable_process)]
+    assert!(blueos::process::current_process()
+        .unwrap()
+        .add_thread(t.clone()));
+    assert_eq!(
+        scheduler::queue_ready_thread(blueos::thread::IDLE, t),
+        Ok(())
+    );
+    write_and_read(c"/fat/main.txt", b'm');
+    while DONE.load(Ordering::Acquire) == 0 {
+        scheduler::yield_me();
+    }
+    assert_eq!(unlink(c"/fat/thread.txt".as_ptr()), 0);
+    assert_eq!(unlink(c"/fat/main.txt".as_ptr()), 0);
+}
+
 #[cfg(procfs)]
 #[test]
 fn test_procfs_reject_creation() {
