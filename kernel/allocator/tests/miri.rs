@@ -137,6 +137,42 @@ fn tlsf_allocate_reallocate_and_coalesce() {
 }
 
 #[test]
+fn tlsf_reallocate_unknown_align_moves_an_over_aligned_block() {
+    let mut arena = [MaybeUninit::uninit(); SMALL_ARENA_SIZE];
+    let mut heap: Tlsf<'_, u32, u32, 16, 16> = Tlsf::new();
+    heap.insert_free_block(&mut arena);
+    let initial_largest = heap.get_max_free_block_size();
+
+    // An alignment of at least `GRANULARITY` leaves padding between the block
+    // header and the payload. The neighbour keeps the block from growing in
+    // place, so `reallocate_unknown_align` has to move it and free the old one.
+    let old_layout = layout(64, 64);
+    let pointer = heap.allocate(&old_layout).expect("TLSF allocation failed");
+    let neighbour_layout = layout(64, 8);
+    let neighbour = heap
+        .allocate(&neighbour_layout)
+        .expect("TLSF allocation failed");
+    let allocation = LiveAllocation {
+        ptr: pointer,
+        layout: old_layout,
+        tag: 0x6b,
+    };
+    unsafe { fill(&allocation) };
+
+    let new_pointer =
+        unsafe { heap.reallocate_unknown_align(pointer, 1024) }.expect("TLSF reallocation failed");
+    assert_ne!(new_pointer, pointer, "the block was expected to move");
+    for offset in 0..old_layout.size() {
+        assert_eq!(unsafe { new_pointer.as_ptr().add(offset).read() }, 0x6b);
+    }
+
+    unsafe { heap.deallocate_unknown_align(new_pointer) };
+    unsafe { heap.deallocate(neighbour, neighbour_layout.align()) };
+    assert_eq!(heap.allocated(), 0);
+    assert_eq!(heap.get_max_free_block_size(), initial_largest);
+}
+
+#[test]
 fn tlsf_deterministic_stress() {
     for seed in [0xc0ff_ee11, 0xdead_beef] {
         let mut arena = [MaybeUninit::uninit(); SMALL_ARENA_SIZE];
