@@ -466,8 +466,23 @@ unsafe fn inner_scanf(
                     }
                 }
                 b'n' => {
+                    macro_rules! store_count {
+                        ($type:ty) => {
+                            unsafe { *ap.arg::<*mut $type>() = count as $type }
+                        };
+                    }
+
                     if !ignore {
-                        unsafe { *ap.arg::<*mut c_int>() = count as c_int };
+                        match kind {
+                            IntKind::Byte => store_count!(c_char),
+                            IntKind::Short => store_count!(c_short),
+                            IntKind::Int => store_count!(c_int),
+                            IntKind::Long => store_count!(c_long),
+                            IntKind::LongLong => store_count!(c_longlong),
+                            IntKind::IntMax => store_count!(intmax_t),
+                            IntKind::PtrDiff => store_count!(ptrdiff_t),
+                            IntKind::Size => store_count!(ssize_t),
+                        }
                     }
                 }
                 _ => return Err(-1),

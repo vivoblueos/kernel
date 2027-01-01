@@ -26,8 +26,8 @@ use crate::{
 use blueos_header::syscalls::NR::{Fcntl, Open};
 use blueos_scal::bk_syscall;
 use libc::{
-    c_char, c_int, c_long, c_ulonglong, mode_t, F_DUPFD, F_GETLK, F_SETFD, F_SETFL, F_SETLK,
-    F_SETLKW, O_CREAT, O_TRUNC, O_WRONLY,
+    c_char, c_int, c_long, c_void, mode_t, F_DUPFD, F_GETLK, F_SETFD, F_SETFL, F_SETLK, F_SETLKW,
+    O_CREAT, O_TRUNC, O_WRONLY,
 };
 
 #[unsafe(no_mangle)]
@@ -37,15 +37,14 @@ pub unsafe extern "C" fn creat(path: *const c_char, mode: mode_t) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fcntl(fildes: c_int, cmd: c_int, mut __valist: ...) -> c_int {
-    // c_ulonglong
+    // The type of the third argument depends on the command.
     let arg = match cmd {
-        F_DUPFD | F_SETFD | F_SETFL | F_SETLK | F_SETLKW | F_GETLK => unsafe {
-            __valist.arg::<c_ulonglong>()
-        },
+        F_DUPFD | F_SETFD | F_SETFL => unsafe { __valist.arg::<c_int>() as usize },
+        F_SETLK | F_SETLKW | F_GETLK => unsafe { __valist.arg::<*mut c_void>() as usize },
         _ => 0,
     };
 
-    Sys::fcntl(fildes, cmd, arg as usize)
+    Sys::fcntl(fildes, cmd, arg)
         .map(|e| e as c_int)
         .syscall_failed()
 }
@@ -70,4 +69,24 @@ pub unsafe extern "C" fn open(path: *const c_char, oflag: c_int, mut __valist: .
         return -1;
     }
     fd
+}
+
+#[cfg(all(test, enable_vfs))]
+mod tests {
+    use super::{fcntl, open};
+    use blueos_test_macro::test;
+    use libc::{c_int, mode_t, FD_CLOEXEC, F_DUPFD, F_GETFD, F_SETFD, O_CREAT, O_RDWR};
+
+    #[test]
+    fn check_fcntl_int_argument() {
+        let file = unsafe { open(c"/fcntl_test".as_ptr(), O_CREAT | O_RDWR, 0o644 as mode_t) };
+        assert!(file >= 0);
+        let fd = unsafe { fcntl(file, F_DUPFD, 10 as c_int) };
+        assert!(fd >= 10);
+        assert_eq!(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) }, 0);
+        assert_eq!(unsafe { fcntl(fd, F_GETFD) }, FD_CLOEXEC);
+        assert_eq!(crate::unistd::close(fd), 0);
+        assert_eq!(crate::unistd::close(file), 0);
+        assert_eq!(unsafe { crate::unistd::unlink(c"/fcntl_test".as_ptr()) }, 0);
+    }
 }

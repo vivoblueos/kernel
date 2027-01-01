@@ -33,9 +33,8 @@ use blueos_header::syscalls::NR::{Lseek, Open};
 use blueos_scal::bk_syscall;
 use core::{fmt, ops::Deref, ptr};
 use libc::{
-    c_char, c_int, c_ulonglong, c_void, off_t, size_t, EINVAL, FD_CLOEXEC, F_GETFL, F_SETFD,
-    F_SETFL, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR,
-    SEEK_END, SEEK_SET,
+    c_char, c_int, c_void, off_t, size_t, EINVAL, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 
 use crate::unistd::{close, io::write as unistd_write, read};
@@ -83,13 +82,13 @@ pub unsafe fn _fdopen(fd: c_int, mode: *const c_char) -> Option<*mut FILE> {
     }
 
     if !unsafe { strchr(mode, b'e' as i32) }.is_null() {
-        unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC as c_ulonglong) };
+        unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
     }
 
     if unsafe { *mode } == 'a' as i8 {
         let f = unsafe { fcntl(fd, F_GETFL, 0) };
         if (f & O_APPEND) == 0 {
-            unsafe { fcntl(fd, F_SETFL, (f | O_APPEND) as c_ulonglong) };
+            unsafe { fcntl(fd, F_SETFL, f | O_APPEND) };
         }
         flags |= F_APP;
     }

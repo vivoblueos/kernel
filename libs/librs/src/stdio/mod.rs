@@ -38,8 +38,8 @@ use core::{
     ptr, slice, str,
 };
 use libc::{
-    c_char, c_int, c_long, c_ulonglong, c_void, off_t, size_t, EINVAL, FD_CLOEXEC, F_SETFD,
-    O_CLOEXEC, O_CREAT, SEEK_CUR, SEEK_SET,
+    c_char, c_int, c_long, c_void, off_t, size_t, EINVAL, FD_CLOEXEC, F_SETFD, O_CLOEXEC, O_CREAT,
+    SEEK_CUR, SEEK_SET,
 };
 mod constants;
 pub use self::default::*;
@@ -445,7 +445,7 @@ pub unsafe extern "C" fn fopen(filename: *const c_char, mode: *const c_char) -> 
     }
 
     if flags & O_CLOEXEC > 0 {
-        unsafe { fcntl::fcntl(fd, F_SETFD, FD_CLOEXEC as c_ulonglong) };
+        unsafe { fcntl::fcntl(fd, F_SETFD, FD_CLOEXEC) };
     }
 
     if let Some(f) = unsafe { helpers::_fdopen(fd, mode) } {
@@ -881,7 +881,7 @@ mod tests {
     use super::{printf, snprintf, sscanf};
     use crate::c_str::CStr;
     use blueos_test_macro::test;
-    use libc::{c_char, c_double, c_float, c_int, c_longlong, size_t};
+    use libc::{c_char, c_double, c_float, c_int, c_longlong, c_short, c_uint, size_t};
 
     #[test]
     fn check_snprintf() {
@@ -979,6 +979,46 @@ mod tests {
     }
 
     #[test]
+    fn check_printf_wide_char() {
+        let mut buffer = [0 as c_char; 16];
+        // The argument after %lc must still be read correctly.
+        let ret = unsafe {
+            snprintf(
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                c"%lc %d".as_ptr(),
+                'A' as c_uint,
+                42 as c_int,
+            )
+        };
+        assert_eq!(ret, 4);
+        assert_eq!(
+            unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_bytes(),
+            b"A 42"
+        );
+    }
+
+    #[test]
+    fn check_printf_precision_unterminated_string() {
+        let mut buffer = [0 as c_char; 8];
+        // With a precision, the array does not need a terminating NUL.
+        let source = [b'a' as c_char, b'b' as c_char, b'c' as c_char];
+        let ret = unsafe {
+            snprintf(
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                c"%.3s".as_ptr(),
+                source.as_ptr(),
+            )
+        };
+        assert_eq!(ret, 3);
+        assert_eq!(
+            unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_bytes(),
+            b"abc"
+        );
+    }
+
+    #[test]
     fn check_scanf() {
         let mut first = 0;
         let mut second = 0;
@@ -1051,5 +1091,29 @@ mod tests {
         };
         assert_eq!(ret, 1);
         assert_eq!(unsafe { CStr::from_ptr(tail.as_ptr()) }.to_bytes(), b"xyz");
+    }
+
+    #[test]
+    fn check_scanf_count_length_modifiers() {
+        let mut chars = [-1 as c_char; 4];
+        let ret = unsafe { sscanf(c"ab".as_ptr(), c"ab%hhn".as_ptr(), chars.as_mut_ptr()) };
+        assert_eq!(ret, 0);
+        assert_eq!(chars, [2, -1, -1, -1]);
+
+        let mut shorts = [-1 as c_short; 2];
+        let ret = unsafe { sscanf(c"ab".as_ptr(), c"ab%hn".as_ptr(), shorts.as_mut_ptr()) };
+        assert_eq!(ret, 0);
+        assert_eq!(shorts, [2, -1]);
+
+        let mut wide: c_longlong = -1;
+        let ret = unsafe {
+            sscanf(
+                c"ab".as_ptr(),
+                c"ab%lln".as_ptr(),
+                &mut wide as *mut c_longlong,
+            )
+        };
+        assert_eq!(ret, 0);
+        assert_eq!(wide, 2);
     }
 }

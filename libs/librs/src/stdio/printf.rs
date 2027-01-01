@@ -32,6 +32,11 @@ use libc::{
     c_char, c_double, c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulong, c_ulonglong,
     c_ushort, c_void, intmax_t, ptrdiff_t, size_t, ssize_t, uintmax_t, wchar_t, EILSEQ,
 };
+
+// C's wint_t is unsigned int on the supported targets; libc does not define it.
+#[allow(non_camel_case_types)]
+type wint_t = c_uint;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum IntKind {
     Byte,
@@ -105,7 +110,7 @@ enum VaArg {
     pointer(*const c_void),
     ptrdiff_t(ptrdiff_t),
     ssize_t(ssize_t),
-    wint_t(c_longlong),
+    wint_t(wint_t),
 }
 impl VaArg {
     unsafe fn arg_from(fmtkind: FmtKind, intkind: IntKind, ap: &mut VaList) -> VaArg {
@@ -121,7 +126,7 @@ impl VaArg {
                 (FmtKind::Percent, _) => panic!("Can't call arg_from on %"),
 
                 (FmtKind::Char, IntKind::Long) | (FmtKind::Char, IntKind::LongLong) => {
-                    VaArg::wint_t(ap.arg::<c_longlong>())
+                    VaArg::wint_t(ap.arg::<wint_t>())
                 }
 
                 (FmtKind::Char, _)
@@ -179,7 +184,7 @@ impl VaArg {
             pointer: *const c_void,
             ptrdiff_t: ptrdiff_t,
             ssize_t: ssize_t,
-            wint_t: c_longlong,
+            wint_t: wint_t,
         }
         let untyped = match *self {
             VaArg::c_char(i) => Untyped { c_char: i },
@@ -966,7 +971,7 @@ unsafe fn inner_printf<W: Write>(w: W, format: *const c_char, mut ap: VaList) ->
                         pad(w, left, b' ', string.len()..pad_space)?;
                     } else {
                         let mut len = 0;
-                        while unsafe { *ptr.add(len) } != 0 && len < max {
+                        while len < max && unsafe { *ptr.add(len) } != 0 {
                             len += 1;
                         }
 
